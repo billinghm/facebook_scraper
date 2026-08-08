@@ -230,3 +230,4 @@ gql_session.json
 static/listing_photos/
 
 logs/
+.claude/
