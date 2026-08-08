@@ -1,0 +1,25 @@
+{% extends "facebook_scraper/base.html" %}
+{% block title %}Review — Marketplace Scraper{% endblock %}
+
+{% block content %}
+<div class="page-header d-flex justify-content-between align-items-end flex-wrap gap-2">
+    <div>
+        <h1>Review queue</h1>
+        <p>
+            Listings that scored close to a model but not close enough to assign automatically.
+            Adding a keyword here teaches the matcher — the next rebuild catches every similar
+            listing on its own.
+        </p>
+    </div>
+    <div class="d-flex gap-2">
+        <a class="btn btn-soft {{ 'active' if state == 'pending' }}"
+           href="{{ url_for('facebook.review', state='pending') }}">Pending {{ counts.pending }}</a>
+        <a class="btn btn-soft {{ 'active' if state == 'dismissed' }}"
+           href="{{ url_for('facebook.review', state='dismissed') }}">Cleared {{ counts.dismissed }}</a>
+    </div>
+</div>
+
+<div id="review-list">
+    {% include "facebook_scraper/_review_items.html" %}
+</div>
+{% endblock %}

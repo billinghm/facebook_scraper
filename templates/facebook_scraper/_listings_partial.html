@@ -1,0 +1,101 @@
+{% macro page_url(page) -%}
+{{ url_for('facebook.home', page=page, q=filters.q or None, model_id=filters.model_id,
+           price_min=filters.price_min, price_max=filters.price_max,
+           year_min=filters.year_min, year_max=filters.year_max, km_max=filters.km_max,
+           state=filters.state or None, status=filters.status, sort=filters.sort) }}
+{%- endmacro %}
+
+<div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
+    <span class="mono text-dim" style="font-size:.78rem;">
+        {{ pagination.total }} listing{{ '' if pagination.total == 1 else 's' }}
+        {% if pagination.pages > 1 %} · page {{ pagination.page }} of {{ pagination.pages }}{% endif %}
+    </span>
+
+    {# Deliberately only offered while you're looking at the unmatched set —
+       deleting what you can see beats a button that acts on an unseen query. #}
+    {% if filters.status == 'unmatched' and pagination.total %}
+    <form method="post" action="{{ url_for('facebook.purge_unmatched') }}"
+          onsubmit="return confirm('Permanently delete {{ pagination.total }} unmatched listing(s) and their cached images?\n\nListings awaiting review are NOT affected.\n\nThis cannot be undone.');">
+        <button class="btn btn-soft btn-sm" type="submit" style="color:var(--fb-red);border-color:#FFCDC9;">
+            <i class="bi bi-trash me-1"></i>Delete all {{ pagination.total }} unmatched
+        </button>
+    </form>
+    {% endif %}
+</div>
+
+{% if filters.status == 'unmatched' %}
+<div class="fb-card mb-2"><div class="fb-card-body py-2 text-dim" style="font-size:.8rem;">
+    <i class="bi bi-info-circle me-1"></i>
+    Listings that matched no model in your taxonomy — usually cars you aren't hunting for.
+    Anything <a href="{{ url_for('facebook.review') }}">awaiting review</a> is excluded, and
+    adding a model or keyword under <a href="{{ url_for('facebook.cars') }}">Cars</a> will
+    reclaim the relevant ones on the next rematch.
+</div></div>
+{% endif %}
+
+{% if not pagination.items %}
+<div class="fb-card"><div class="empty-state">
+    <i class="bi bi-inbox"></i>
+    {% if pagination.total == 0 and not filters.q and not filters.model_id %}
+        <p class="mb-1">Nothing scraped yet.</p>
+        <p class="text-faint mb-0" style="font-size:.8rem;">
+            Set up your cars under <a href="{{ url_for('facebook.cars') }}">Cars</a>, then run
+            <span class="mono">python tasks.py all</span> — or hit <strong>Scrape now</strong>.
+        </p>
+    {% else %}
+        <p class="mb-0">No listings match those filters.</p>
+    {% endif %}
+</div></div>
+{% else %}
+
+<div class="row g-3">
+    {% for l in pagination.items %}
+    <div class="col-sm-6 col-lg-4 col-xxl-3">
+        <a class="fb-card h-100 d-block text-decoration-none text-reset"
+           href="{{ url_for('facebook.listing_detail', fb_id=l.fb_id) }}">
+            <div style="position:relative;">
+                {% if l.thumbnail_path %}
+                    <img src="{{ url_for('facebook.static', filename=l.thumbnail_path) }}"
+                         alt="" loading="lazy" style="width:100%;height:180px;object-fit:cover;">
+                {% else %}
+                    <div style="height:180px;background:var(--bg-inset);display:flex;align-items:center;
+                                justify-content:center;color:var(--text-muted);"><i class="bi bi-image fs-3"></i></div>
+                {% endif %}
+                {% if l.is_sold or not l.is_active %}
+                    <span class="band band-none" style="position:absolute;top:8px;left:8px;background:rgba(5,5,5,.75);color:#fff;">
+                        {{ 'SOLD' if l.is_sold else 'GONE' }}
+                    </span>
+                {% endif %}
+            </div>
+            <div class="fb-card-body">
+                <div style="font-weight:700;font-size:1.05rem;">{{ l.formatted_price or '—' }}</div>
+                <div style="font-size:.85rem;line-height:1.3;" class="mb-1">{{ l.title or '(untitled)' }}</div>
+                <div class="text-dim" style="font-size:.76rem;">
+                    {{ l.location_text or '—' }}
+                    {% if l.odometer_km %} · {{ '{:,}'.format(l.odometer_km) }} km{% endif %}
+                    {% if l.age_days is not none %} · {{ l.age_days }}d ago{% endif %}
+                </div>
+                {% if l.car_model %}
+                    <span class="chip chip-pos mt-2">
+                        {{ l.car_model.display_name }}
+                        {% if l.match_source == 'manual' %}<i class="bi bi-hand-index-thumb" title="assigned by hand"></i>{% endif %}
+                    </span>
+                {% endif %}
+            </div>
+        </a>
+    </div>
+    {% endfor %}
+</div>
+
+{% if pagination.pages > 1 %}
+<div class="d-flex justify-content-center align-items-center gap-2 mt-3">
+    <a class="btn btn-soft btn-sm {{ 'disabled' if not pagination.has_prev }}"
+       hx-get="{{ page_url(pagination.prev_num or 1) }}" hx-target="#listing-results" hx-push-url="true"
+       href="{{ page_url(pagination.prev_num or 1) }}">← Previous</a>
+    <span class="mono text-dim" style="font-size:.78rem;">{{ pagination.page }} / {{ pagination.pages }}</span>
+    <a class="btn btn-soft btn-sm {{ 'disabled' if not pagination.has_next }}"
+       hx-get="{{ page_url(pagination.next_num or pagination.pages) }}" hx-target="#listing-results" hx-push-url="true"
+       href="{{ page_url(pagination.next_num or pagination.pages) }}">Next →</a>
+</div>
+{% endif %}
+{% endif %}

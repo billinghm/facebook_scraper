@@ -1,0 +1,238 @@
+{% extends "facebook_scraper/base.html" %}
+{% block title %}Cars — Marketplace Scraper{% endblock %}
+
+{% block head_extra %}
+<style>
+    /* Tag input — a comma-separated field that behaves like the keyword chips
+       rather than making you punctuate a list by hand. */
+    .tag-input {
+        background: #fff;
+        border: 1px solid var(--border);
+        border-radius: var(--radius-sm);
+        padding: .2rem .3rem;
+        display: flex; flex-wrap: wrap; align-items: center; gap: .2rem;
+        min-height: 31px;
+        cursor: text;
+    }
+    .tag-input:focus-within {
+        border-color: var(--fb-blue);
+        box-shadow: 0 0 0 3px rgba(24,119,242,.12);
+    }
+    .tag-input .chip { margin: 0; }
+    .tag-input .tag-entry {
+        border: none; outline: none; flex: 1; min-width: 88px;
+        font-size: .8rem; padding: .1rem .15rem; background: transparent;
+    }
+    .tag-input .tag-entry::placeholder { color: var(--text-muted); font-size: .76rem; }
+    .tag-preview { font-size: .7rem; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="page-header d-flex justify-content-between align-items-end flex-wrap gap-2">
+    <div>
+        <h1>Car taxonomy</h1>
+        <p>Brands drive what gets searched; keywords decide what the results actually are.</p>
+    </div>
+    <form method="post" action="{{ url_for('facebook.rematch') }}">
+        <button class="btn btn-soft" type="submit">
+            <i class="bi bi-arrow-repeat me-1"></i>Rematch all listings
+        </button>
+    </form>
+</div>
+
+<div class="row g-3">
+    <!-- ── Test box ───────────────────────────────────────────────────────── -->
+    <div class="col-lg-4">
+        <div class="fb-card" style="position: sticky; top: 1rem;">
+            <div class="fb-card-header">
+                <h2 class="fb-card-title"><i class="bi bi-magic me-1"></i>Test a title</h2>
+            </div>
+            <div class="fb-card-body">
+                <p class="text-dim mb-2" style="font-size:.78rem;">
+                    Paste a real Marketplace title to see how it scores against every model —
+                    the fastest way to work out why something did or didn't match.
+                </p>
+                <form hx-post="{{ url_for('facebook.cars_test') }}"
+                      hx-target="#test-results" hx-swap="innerHTML">
+                    <div class="input-group input-group-sm mb-2">
+                        <input class="form-control" name="title" required
+                               placeholder="2015 Toyota Camry Altise Sedan Auto">
+                        <button class="btn btn-fb" type="submit">Score</button>
+                    </div>
+                </form>
+                <div id="test-results"></div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ── Taxonomy tree ──────────────────────────────────────────────────── -->
+    <div class="col-lg-8">
+        <div class="fb-card mb-3">
+            <div class="fb-card-body py-2" style="font-size:.79rem;">
+                <div class="row g-3">
+                    <div class="col-md-4">
+                        <strong><i class="bi bi-search me-1"></i>Search terms</strong>
+                        <span class="text-faint">— what Facebook is asked</span>
+                        <div class="text-dim mt-1">
+                            One search per term, comma separated. Use these when a car is
+                            listed under genuinely different names:
+                            <span class="mono">mazda mx-5, mazda miata</span>.
+                            Each one costs a request, so keep the list short and broad.
+                        </div>
+                    </div>
+                    <div class="col-md-4">
+                        <strong><i class="bi bi-type me-1"></i>Name variants</strong>
+                        <span class="text-faint">— how sellers spell it</span>
+                        <div class="text-dim mt-1">
+                            Never searched — matched against the titles that come back.
+                            <span class="mono">MX-5</span> tokenises as <span class="mono">mx</span> +
+                            <span class="mono">5</span>, so a title saying <span class="mono">MX5</span>
+                            won't match until you add it here. Free — add every spelling you see.
+                        </div>
+                    </div>
+                    <div class="col-md-4">
+                        <strong><i class="bi bi-funnel me-1"></i>Keywords</strong>
+                        <span class="text-faint">— the specifics</span>
+                        <div class="text-dim mt-1">
+                            Trim levels and features to <span class="mono">include</span>
+                            (<span class="mono">sr5</span>, <span class="mono">altise</span>), or things
+                            to <span class="mono">exclude</span> outright
+                            (<span class="mono">wtb</span>, <span class="mono">rear seats</span>).
+                            An exclusion always wins.
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="fb-card mb-3">
+            <div class="fb-card-body py-2">
+                <form class="row g-2 align-items-end" method="post" action="{{ url_for('facebook.brand_add') }}">
+                    <div class="col-sm-4">
+                        <label class="form-label">New brand</label>
+                        <input class="form-control form-control-sm" name="name" required placeholder="Ford">
+                    </div>
+                    <div class="col-sm-6">
+                        <label class="form-label">Aliases <span class="text-faint">(comma separated)</span></label>
+                        <input class="form-control form-control-sm" name="aliases" placeholder="frod, forde">
+                    </div>
+                    <div class="col-sm-2">
+                        <button class="btn btn-fb w-100" type="submit">Add</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+
+        <div id="brand-tree">
+            {% include "facebook_scraper/_brands.html" %}
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+/* Turns <div class="tag-input"> into a chip editor backed by a hidden input.
+ *
+ * The hidden field still holds a plain comma-separated string, so the server,
+ * the model properties and the existing forms are all unchanged — this is
+ * purely how the value gets typed. Tags commit with the row's Save button,
+ * like every other field on that line.
+ */
+(function () {
+    function build(box) {
+        if (box.dataset.ready) return;
+        box.dataset.ready = '1';
+
+        const hidden = box.querySelector('input[type=hidden]');
+        const entry = box.querySelector('.tag-entry');
+        const tone = box.dataset.tone || 'chip-pos';
+
+        const read = () => (hidden.value || '')
+            .split(',').map(s => s.trim()).filter(Boolean);
+
+        function write(tags) {
+            // Case-insensitive dedupe, first spelling wins.
+            const seen = new Set(), out = [];
+            for (const t of tags) {
+                const k = t.toLowerCase();
+                if (!seen.has(k)) { seen.add(k); out.push(t); }
+            }
+            hidden.value = out.join(', ');
+            render();
+        }
+
+        function render() {
+            box.querySelectorAll('.chip').forEach(c => c.remove());
+            read().forEach((tag, i) => {
+                const chip = document.createElement('span');
+                chip.className = 'chip ' + tone;
+                chip.textContent = tag;
+                const x = document.createElement('button');
+                x.type = 'button';
+                x.className = 'btn-icon';
+                x.innerHTML = '<i class="bi bi-x"></i>';
+                x.title = 'Remove';
+                x.addEventListener('click', e => {
+                    e.stopPropagation();
+                    const tags = read(); tags.splice(i, 1); write(tags);
+                });
+                chip.appendChild(x);
+                box.insertBefore(chip, entry);
+            });
+            if (box.dataset.preview) refreshPreview();
+        }
+
+        function refreshPreview() {
+            const el = document.querySelector('#' + box.dataset.preview);
+            if (!el) return;
+            const brandBox = box.closest('form');
+            const withBrand = brandBox && brandBox.querySelector('input[name=search_with_brand]');
+            const brand = box.dataset.brand || '';
+            let tags = read();
+            if (!tags.length) tags = [box.dataset.fallback || ''];
+            if (withBrand && withBrand.checked && brand) {
+                tags = tags.map(t => t.toLowerCase().includes(brand.toLowerCase()) ? t : brand + ' ' + t);
+            }
+            el.textContent = tags.filter(Boolean).join('  ·  ');
+        }
+
+        function commit() {
+            const value = entry.value.trim().replace(/,$/, '');
+            if (!value) return;
+            write(read().concat(value.split(',').map(s => s.trim())));
+            entry.value = '';
+        }
+
+        entry.addEventListener('keydown', e => {
+            if (e.key === 'Enter' || e.key === ',') {
+                // Enter must not submit the row — it adds a tag.
+                e.preventDefault();
+                commit();
+            } else if (e.key === 'Backspace' && !entry.value) {
+                const tags = read(); tags.pop(); write(tags);
+            }
+        });
+        // Typing a tag and clicking Save straight away should keep the tag.
+        entry.addEventListener('blur', commit);
+        box.addEventListener('click', () => entry.focus());
+
+        const form = box.closest('form');
+        if (form) form.addEventListener('change', e => {
+            if (e.target.name === 'search_with_brand') refreshPreview();
+        });
+
+        render();
+    }
+
+    function initAll(root) {
+        (root || document).querySelectorAll('.tag-input').forEach(build);
+    }
+
+    document.addEventListener('DOMContentLoaded', () => initAll());
+    // The brand tree is swapped wholesale by HTMX after every edit.
+    document.body.addEventListener('htmx:afterSwap', e => initAll(e.target));
+})();
+</script>
+{% endblock %}

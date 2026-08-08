@@ -1,0 +1,585 @@
+from flask import flash, jsonify, redirect, render_template, request, url_for
+from sqlalchemy import func
+from sqlalchemy.orm import joinedload, selectinload
+
+from . import facebook_bp
+from .db_instance import db
+from .logging_setup import logger
+from .matcher import normalize, score_title
+from .models import CarBrand, CarModel, Listing, ModelKeyword, SearchLocation
+from .refresh import get_status, start_refresh
+
+
+# ── Shared helpers ────────────────────────────────────────────────────────────
+@facebook_bp.context_processor
+def inject_review_count():
+    """Navbar badge. Wrapped defensively so a pre-migration database (table not
+    yet created) renders the nav instead of 500ing."""
+    try:
+        count = Listing.query.filter_by(review_state="pending").count()
+    except Exception:
+        db.session.rollback()
+        count = 0
+    return {"pending_review_count": count}
+
+
+def _brand_tree_context() -> dict:
+    brands = (CarBrand.query
+              .options(selectinload(CarBrand.models).selectinload(CarModel.keywords))
+              .order_by(CarBrand.name)
+              .all())
+    counts = dict(
+        db.session.query(Listing.car_model_id, func.count(Listing.fb_id))
+        .filter(Listing.car_model_id.isnot(None))
+        .group_by(Listing.car_model_id)
+        .all()
+    )
+    # Per-brand totals, so the delete confirmation can state what's at stake.
+    brand_counts = dict(
+        db.session.query(CarModel.brand_id, func.count(Listing.fb_id))
+        .join(Listing, Listing.car_model_id == CarModel.id)
+        .group_by(CarModel.brand_id).all()
+    )
+    return {"brands": brands, "match_counts": counts,
+            "brand_listing_counts": brand_counts}
+
+
+def _render_brand_tree():
+    """HTMX responses swap just the tree, so every mutation returns this."""
+    return render_template("facebook_scraper/_brands.html", **_brand_tree_context())
+
+
+def _checkbox(name: str) -> bool:
+    # Unchecked boxes are simply absent from the form body.
+    return request.form.get(name) is not None
+
+
+def _int_or_none(name: str):
+    raw = (request.form.get(name) or "").strip()
+    try:
+        return int(raw) if raw else None
+    except ValueError:
+        return None
+
+
+# ── Listings ──────────────────────────────────────────────────────────────────
+PER_PAGE = 48
+
+
+def unassigned_filter(query):
+    """Listings that resolved to no model AND aren't waiting on a decision.
+
+    One definition, shared by the grid, the delete button and the CLI, so they
+    can never disagree about what's about to be removed.
+
+    Review-pending listings are deliberately excluded: those are queued for
+    *your* judgement, and sweeping them up with the junk would throw away work
+    you haven't done yet. Dismissed ones are fair game — you already said no.
+    """
+    return query.filter(
+        Listing.car_model_id.is_(None),
+        db.or_(Listing.review_state.is_(None), Listing.review_state != "pending"),
+    )
+
+# Sort key → column expression. NULLs always last, so listings missing a field
+# sink rather than heading the list.
+_SORTS = {
+    "newest":     lambda: Listing.first_seen_at.desc(),
+    "oldest":     lambda: Listing.first_seen_at.asc(),
+    "price_asc":  lambda: Listing.price_amount.asc().nulls_last(),
+    "price_desc": lambda: Listing.price_amount.desc().nulls_last(),
+    "km_asc":     lambda: Listing.odometer_km.asc().nulls_last(),
+    "year_desc":  lambda: Listing.year.desc().nulls_last(),
+}
+
+
+def _listing_filters() -> dict:
+    return {
+        "q":         (request.args.get("q") or "").strip(),
+        "brand_id":  request.args.get("brand_id", type=int),
+        "model_id":  request.args.get("model_id", type=int),
+        "price_min": request.args.get("price_min", type=int),
+        "price_max": request.args.get("price_max", type=int),
+        "year_min":  request.args.get("year_min", type=int),
+        "year_max":  request.args.get("year_max", type=int),
+        "km_max":    request.args.get("km_max", type=int),
+        "state":     (request.args.get("state") or "").strip(),
+        "status":    request.args.get("status") or "active",
+        "sort":      request.args.get("sort") or "newest",
+    }
+
+
+def _listings_context() -> dict:
+    f = _listing_filters()
+    query = Listing.query.options(joinedload(Listing.car_model).joinedload(CarModel.brand))
+
+    if f["status"] == "active":
+        query = query.filter(Listing.is_active.is_(True), Listing.is_sold.is_(False))
+    elif f["status"] == "sold":
+        query = query.filter(db.or_(Listing.is_sold.is_(True), Listing.is_active.is_(False)))
+    elif f["status"] == "unmatched":
+        query = unassigned_filter(query)
+
+    if f["q"]:
+        like = f"%{f['q']}%"
+        query = query.filter(db.or_(Listing.title.ilike(like),
+                                    Listing.description.ilike(like)))
+    if f["model_id"]:
+        query = query.filter(Listing.car_model_id == f["model_id"])
+    elif f["brand_id"]:
+        query = query.filter(Listing.car_model_id.in_(
+            db.session.query(CarModel.id).filter(CarModel.brand_id == f["brand_id"])))
+
+    if f["price_min"] is not None:
+        query = query.filter(Listing.price_amount >= f["price_min"])
+    if f["price_max"] is not None:
+        query = query.filter(Listing.price_amount <= f["price_max"])
+    if f["year_min"] is not None:
+        query = query.filter(Listing.year >= f["year_min"])
+    if f["year_max"] is not None:
+        query = query.filter(Listing.year <= f["year_max"])
+    if f["km_max"] is not None:
+        query = query.filter(Listing.odometer_km <= f["km_max"])
+    if f["state"]:
+        query = query.filter(Listing.location_state == f["state"])
+
+    query = query.order_by(_SORTS.get(f["sort"], _SORTS["newest"])())
+    pagination = query.paginate(page=request.args.get("page", 1, type=int),
+                                per_page=PER_PAGE, error_out=False)
+
+    states = [s for (s,) in db.session.query(Listing.location_state)
+              .filter(Listing.location_state.isnot(None))
+              .distinct().order_by(Listing.location_state)]
+    return {
+        "pagination": pagination, "filters": f, "states": states,
+        "brands": CarBrand.query.order_by(CarBrand.name).all(),
+        "models": (CarModel.query.options(joinedload(CarModel.brand))
+                   .order_by(CarModel.name).all()),
+    }
+
+
+@facebook_bp.route("/")
+def home():
+    context = _listings_context()
+    if request.headers.get("HX-Request"):
+        return render_template("facebook_scraper/_listings_partial.html", **context)
+    return render_template("facebook_scraper/listings.html", **context)
+
+
+@facebook_bp.route("/listings/purge-unmatched", methods=["POST"])
+def purge_unmatched():
+    """Delete every listing that resolved to no model.
+
+    This is the one place the app deletes data — everywhere else a listing that
+    disappears just flips ``is_active``, because sold history is signal. Here
+    the rows are genuinely worthless: cars that aren't in your taxonomy at all.
+
+    Cached images are removed too; they live on disk, outside the cascade, and
+    would otherwise pile up as orphans forever.
+    """
+    from .scrapers.images import delete_images
+
+    doomed = unassigned_filter(Listing.query).all()
+    if not doomed:
+        flash("Nothing to delete — every listing is either matched or awaiting review.", "info")
+        return redirect(request.referrer or url_for("facebook.home"))
+
+    # Guard against the taxonomy-collapse footgun. Deleting a brand unassigns
+    # every listing that matched it, so a mis-click on /cars can turn thousands
+    # of perfectly good rows "unmatched" — at which point this button looks
+    # entirely reasonable and would destroy the lot. A near-total wipe almost
+    # always means the taxonomy is broken, not that the data is junk.
+    total = Listing.query.count()
+    if total and len(doomed) / total > 0.8 and not request.form.get("force"):
+        flash(
+            f"Refusing to delete {len(doomed)} of {total} listings ({len(doomed) / total:.0%}) "
+            f"in one go. That usually means a brand or model was removed from the taxonomy "
+            f"rather than that the listings are junk — check the Cars page, re-add anything "
+            f"missing and rematch first. Re-submit to override if you're certain.",
+            "error",
+        )
+        return redirect(request.referrer or url_for("facebook.home", status="unmatched"))
+
+    paths = [l.thumbnail_path for l in doomed]
+    for listing in doomed:
+        paths.extend(p.local_path for p in listing.photos)
+
+    count = len(doomed)
+    for listing in doomed:
+        db.session.delete(listing)
+    db.session.commit()
+
+    files = delete_images(paths)
+    logger.info("Purged %d unmatched listings and %d cached images", count, files)
+    flash(f"Deleted {count} unmatched listing{'' if count == 1 else 's'} "
+          f"and {files} cached image{'' if files == 1 else 's'}. "
+          f"Review-pending listings were left alone.", "info")
+    return redirect(request.referrer or url_for("facebook.home"))
+
+
+@facebook_bp.route("/listing/<path:fb_id>")
+def listing_detail(fb_id):
+    listing = (Listing.query
+               .options(joinedload(Listing.car_model).joinedload(CarModel.brand),
+                        selectinload(Listing.photos),
+                        selectinload(Listing.price_history))
+               .filter_by(fb_id=fb_id).first())
+    if listing is None:
+        return render_template("facebook_scraper/404.html"), 404
+
+    # Gallery images are fetched on first view rather than at scrape time.
+    # Facebook's photo URLs expire, so this also refreshes them when stale.
+    try:
+        from .scrapers.detail import ensure_gallery
+        ensure_gallery(listing)
+    except Exception:
+        logger.debug("Gallery fetch failed for %s", fb_id, exc_info=True)
+
+    similar = []
+    if listing.car_model_id:
+        similar_q = Listing.query.filter(
+            Listing.car_model_id == listing.car_model_id,
+            Listing.fb_id != listing.fb_id,
+            Listing.is_active.is_(True),
+        )
+        if listing.year:
+            similar_q = similar_q.filter(Listing.year.between(listing.year - 2, listing.year + 2))
+        similar = similar_q.order_by(Listing.price_amount.asc().nulls_last()).limit(6).all()
+
+    return render_template(
+        "facebook_scraper/listing_detail.html",
+        listing=listing, similar=similar,
+        models=(CarModel.query.options(joinedload(CarModel.brand))
+                .filter(CarModel.enabled.is_(True)).order_by(CarModel.name).all()),
+    )
+
+
+@facebook_bp.route("/listing/<path:fb_id>/assign", methods=["POST"])
+def listing_assign(fb_id):
+    """Manually set (or clear) a listing's model.
+
+    Setting one marks it ``manual``, which every future rebuild skips — the
+    matcher will never quietly undo the decision. Clearing hands it back.
+    """
+    listing = db.session.get(Listing, fb_id)
+    if listing:
+        model_id = _int_or_none("model_id")
+        if model_id:
+            listing.car_model_id = model_id
+            listing.match_source = "manual"
+            listing.review_state = None
+            listing.suggested_model_id = None
+            flash("Assigned. Rebuilds will leave this listing alone from now on.", "info")
+        else:
+            # Hand back to the matcher: clear everything and let it re-score.
+            listing.car_model_id = None
+            listing.match_source = None
+            listing.match_score = None
+            listing.matched_keyword = None
+            flash("Handed back to the matcher — it'll be re-scored on the next rematch.", "info")
+        db.session.commit()
+    return redirect(url_for("facebook.listing_detail", fb_id=fb_id))
+
+
+# ── Taxonomy management ───────────────────────────────────────────────────────
+@facebook_bp.route("/cars")
+def cars():
+    return render_template("facebook_scraper/cars.html", **_brand_tree_context())
+
+
+@facebook_bp.route("/cars/test", methods=["POST"])
+def cars_test():
+    title = (request.form.get("title") or "").strip()
+    candidates = score_title(title) if title else []
+    return render_template("facebook_scraper/_test_results.html",
+                           candidates=candidates, normalized=normalize(title))
+
+
+@facebook_bp.route("/cars/brand", methods=["POST"])
+def brand_add():
+    name = (request.form.get("name") or "").strip()
+    if not name:
+        flash("Brand name is required.", "error")
+    elif CarBrand.query.filter(func.lower(CarBrand.name) == name.lower()).first():
+        flash(f"Brand '{name}' already exists.", "warning")
+    else:
+        aliases = (request.form.get("aliases") or "").replace(",", "\n")
+        db.session.add(CarBrand(name=name, aliases=aliases.strip(), enabled=True))
+        db.session.commit()
+    return redirect(url_for("facebook.cars"))
+
+
+@facebook_bp.route("/cars/brand/<int:brand_id>/update", methods=["POST"])
+def brand_update(brand_id):
+    brand = db.session.get(CarBrand, brand_id)
+    if brand:
+        name = (request.form.get("name") or "").strip()
+        if name:
+            brand.name = name
+        brand.aliases = (request.form.get("aliases") or "").replace(",", "\n").strip()
+        brand.enabled = _checkbox("enabled")
+        db.session.commit()
+    return _render_brand_tree()
+
+
+@facebook_bp.route("/cars/brand/<int:brand_id>/delete", methods=["POST"])
+def brand_delete(brand_id):
+    brand = db.session.get(CarBrand, brand_id)
+    if brand:
+        # Listings keep their row and history; SET NULL on the FK just unassigns
+        # them, and the next rebuild re-scores against whatever taxonomy remains.
+        # Say how many that is — losing a brand quietly orphans everything it
+        # matched, which is easy to do and hard to notice.
+        orphaned = Listing.query.filter(Listing.car_model_id.in_(
+            db.session.query(CarModel.id).filter(CarModel.brand_id == brand.id))).count()
+        name = brand.name
+        db.session.delete(brand)
+        db.session.commit()
+        if orphaned:
+            flash(f"Deleted {name}. {orphaned} listing(s) are now unmatched — they're "
+                  f"still stored, and re-adding the brand plus a rematch will reclaim them.",
+                  "warning")
+    return _render_brand_tree()
+
+
+@facebook_bp.route("/cars/model", methods=["POST"])
+def model_add():
+    brand = db.session.get(CarBrand, _int_or_none("brand_id") or 0)
+    name = (request.form.get("name") or "").strip()
+    if brand and name:
+        search_term = (request.form.get("search_term") or "").strip()
+        db.session.add(CarModel(
+            brand_id=brand.id, name=name,
+            # A sensible default beats an empty field: the broad
+            # "<brand> <model>" search is what you want nine times in ten.
+            search_term=search_term or f"{brand.name} {name}".lower(),
+            enabled=True,
+        ))
+        db.session.commit()
+    return _render_brand_tree()
+
+
+@facebook_bp.route("/cars/model/<int:model_id>/update", methods=["POST"])
+def model_update(model_id):
+    model = db.session.get(CarModel, model_id)
+    if model:
+        name = (request.form.get("name") or "").strip()
+        search_term = (request.form.get("search_term") or "").strip()
+        if name:
+            model.name = name
+        if search_term:
+            model.search_term = search_term
+        model.aliases = (request.form.get("aliases") or "").replace(",", "\n").strip()
+        model.search_with_brand = _checkbox("search_with_brand")
+        model.match_threshold = _int_or_none("match_threshold")
+        model.review_threshold = _int_or_none("review_threshold")
+        model.priority = _int_or_none("priority") or 1
+        model.require_brand = _checkbox("require_brand")
+        model.enabled = _checkbox("enabled")
+        db.session.commit()
+    return _render_brand_tree()
+
+
+@facebook_bp.route("/cars/model/<int:model_id>/delete", methods=["POST"])
+def model_delete(model_id):
+    model = db.session.get(CarModel, model_id)
+    if model:
+        db.session.delete(model)
+        db.session.commit()
+    return _render_brand_tree()
+
+
+@facebook_bp.route("/cars/keyword", methods=["POST"])
+def keyword_add():
+    model = db.session.get(CarModel, _int_or_none("model_id") or 0)
+    keyword = (request.form.get("keyword") or "").strip()
+    if model and keyword:
+        exists = ModelKeyword.query.filter_by(model_id=model.id, keyword=keyword).first()
+        if not exists:
+            db.session.add(ModelKeyword(
+                model_id=model.id, keyword=keyword,
+                is_negative=bool(request.form.get("is_negative")),
+            ))
+            db.session.commit()
+    return _render_brand_tree()
+
+
+@facebook_bp.route("/cars/keyword/<int:keyword_id>/delete", methods=["POST"])
+def keyword_delete(keyword_id):
+    keyword = db.session.get(ModelKeyword, keyword_id)
+    if keyword:
+        db.session.delete(keyword)
+        db.session.commit()
+    return _render_brand_tree()
+
+
+@facebook_bp.route("/cars/rematch", methods=["POST"])
+def rematch():
+    """Full re-classification.
+
+    Fast enough to run inline, but it rewrites every listing row — so it goes
+    through the same lock as a scrape rather than racing one.
+    """
+    if start_refresh("rematch"):
+        flash("Rematching every listing — manual assignments are left untouched.", "info")
+    else:
+        flash("A run is already in progress; the rematch will follow it.", "warning")
+    return redirect(request.referrer or url_for("facebook.cars"))
+
+
+# ── Scrape control ────────────────────────────────────────────────────────────
+@facebook_bp.route("/refresh", methods=["POST"])
+def refresh():
+    started = start_refresh(request.form.get("job") or "all")
+    if not started:
+        return jsonify({"started": False, **get_status()}), 409
+    return jsonify({"started": True, **get_status()})
+
+
+@facebook_bp.route("/refresh/status")
+def refresh_status():
+    return jsonify(get_status())
+
+
+# ── Review queue ──────────────────────────────────────────────────────────────
+def _review_context(state: str) -> dict:
+    listings = (Listing.query
+                .options(joinedload(Listing.suggested_model).joinedload(CarModel.brand))
+                .filter(Listing.review_state == state)
+                .order_by(Listing.match_score.desc(), Listing.first_seen_at.desc())
+                .limit(200).all())
+    models = (CarModel.query
+              .options(joinedload(CarModel.brand))
+              .filter(CarModel.enabled.is_(True))
+              .order_by(CarModel.name).all())
+    counts = dict(
+        db.session.query(Listing.review_state, func.count(Listing.fb_id))
+        .filter(Listing.review_state.isnot(None))
+        .group_by(Listing.review_state).all()
+    )
+    return {
+        "listings": listings, "models": models, "state": state,
+        "counts": {"pending": counts.get("pending", 0),
+                   "dismissed": counts.get("dismissed", 0)},
+    }
+
+
+@facebook_bp.route("/review")
+def review():
+    state = request.args.get("state", "pending")
+    if state not in ("pending", "dismissed"):
+        state = "pending"
+    return render_template("facebook_scraper/review.html", **_review_context(state))
+
+
+@facebook_bp.route("/review/<path:fb_id>/assign", methods=["POST"])
+def review_assign(fb_id):
+    """Assign to a model, optionally teaching the matcher a keyword on the way.
+
+    The keyword is what makes this converge: one added phrase means the next
+    rebuild catches every similar listing without any further clicking.
+    """
+    listing = db.session.get(Listing, fb_id)
+    model = db.session.get(CarModel, _int_or_none("model_id") or 0)
+    if listing and model:
+        keyword = (request.form.get("keyword") or "").strip()
+        if keyword and not ModelKeyword.query.filter_by(model_id=model.id, keyword=keyword).first():
+            db.session.add(ModelKeyword(model_id=model.id, keyword=keyword))
+
+        listing.car_model_id = model.id
+        listing.match_source = "manual"     # rebuilds must never undo this
+        listing.review_state = None
+        listing.suggested_model_id = None
+        db.session.commit()
+        logger.info("Manually assigned %s -> %s", fb_id, model.display_name)
+
+    return render_template("facebook_scraper/_review_items.html",
+                           **_review_context(request.args.get("state", "pending")))
+
+
+@facebook_bp.route("/review/<path:fb_id>/dismiss", methods=["POST"])
+def review_dismiss(fb_id):
+    """Clear an item, or put a cleared one back. A dismissal survives rebuilds
+    while the matcher keeps suggesting the same model."""
+    listing = db.session.get(Listing, fb_id)
+    target = request.form.get("state") or "dismissed"
+    if listing and target in ("dismissed", "pending"):
+        listing.review_state = target
+        db.session.commit()
+
+    current = "dismissed" if target == "pending" else "pending"
+    return render_template("facebook_scraper/_review_items.html", **_review_context(current))
+
+
+# ── Coverage anchors ──────────────────────────────────────────────────────────
+@facebook_bp.route("/locations")
+def locations():
+    anchors = SearchLocation.query.order_by(SearchLocation.sort_order, SearchLocation.name).all()
+    counts = dict(
+        db.session.query(Listing.found_via_location_id, func.count(Listing.fb_id))
+        .filter(Listing.found_via_location_id.isnot(None))
+        .group_by(Listing.found_via_location_id).all()
+    )
+    enabled_models = CarModel.query.filter_by(enabled=True).count()
+    enabled_anchors = sum(1 for a in anchors if a.enabled)
+    return render_template(
+        "facebook_scraper/locations.html",
+        anchors=anchors, counts=counts,
+        pair_count=enabled_models * enabled_anchors,
+    )
+
+
+@facebook_bp.route("/locations/add", methods=["POST"])
+def location_add():
+    name = (request.form.get("name") or "").strip()
+    try:
+        lat = float(request.form.get("latitude"))
+        lng = float(request.form.get("longitude"))
+    except (TypeError, ValueError):
+        flash("Latitude and longitude must be numbers.", "error")
+        return redirect(url_for("facebook.locations"))
+
+    if not name:
+        flash("Anchor name is required.", "error")
+    elif SearchLocation.query.filter(func.lower(SearchLocation.name) == name.lower()).first():
+        flash(f"An anchor named '{name}' already exists.", "warning")
+    else:
+        db.session.add(SearchLocation(
+            name=name, latitude=lat, longitude=lng,
+            radius_km=_int_or_none("radius_km") or 500,
+            sort_order=_int_or_none("sort_order") or 0,
+            enabled=True,
+        ))
+        db.session.commit()
+    return redirect(url_for("facebook.locations"))
+
+
+@facebook_bp.route("/locations/<int:location_id>/update", methods=["POST"])
+def location_update(location_id):
+    anchor = db.session.get(SearchLocation, location_id)
+    if anchor:
+        anchor.radius_km = _int_or_none("radius_km") or anchor.radius_km
+        anchor.enabled = _checkbox("enabled")
+        db.session.commit()
+    return redirect(url_for("facebook.locations"))
+
+
+@facebook_bp.route("/locations/<int:location_id>/delete", methods=["POST"])
+def location_delete(location_id):
+    anchor = db.session.get(SearchLocation, location_id)
+    if anchor:
+        db.session.delete(anchor)
+        db.session.commit()
+    return redirect(url_for("facebook.locations"))
+
+
+# ── Errors ────────────────────────────────────────────────────────────────────
+@facebook_bp.errorhandler(404)
+def not_found(e):
+    return render_template("facebook_scraper/404.html"), 404
+
+
+@facebook_bp.errorhandler(500)
+def server_error(e):
+    db.session.rollback()
+    return render_template("facebook_scraper/500.html"), 500

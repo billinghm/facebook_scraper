@@ -1,0 +1,110 @@
+{% extends "facebook_scraper/base.html" %}
+{% block title %}Locations — Marketplace Scraper{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <h1>Coverage anchors</h1>
+    <p>
+        Marketplace limits how far a single search reaches, so national coverage is the union of
+        several anchors at max radius, deduped by listing ID. Interior anchors return little on
+        their own but close the gaps between the coastal circles.
+    </p>
+</div>
+
+<div class="fb-card mb-3">
+    <div class="fb-card-body py-2">
+        <div class="d-flex align-items-center gap-2 flex-wrap" style="font-size:.82rem;">
+            <i class="bi bi-info-circle text-dim"></i>
+            <span class="text-dim">Sweep grid is</span>
+            <span class="mono"><strong>{{ pair_count }}</strong> model × anchor pairs</span>
+            <span class="text-faint">
+                — each run scans only the stalest few, so adding models slows revisits rather than
+                overrunning the schedule.
+            </span>
+        </div>
+    </div>
+</div>
+
+<div class="row g-3">
+    <div class="col-lg-8">
+        <div class="fb-card">
+            <div class="table-responsive">
+                <table class="fb-table">
+                    <thead>
+                        <tr>
+                            <th>Anchor</th><th>Latitude</th><th>Longitude</th>
+                            <th>Radius</th><th>Found here</th><th></th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                    {% for a in anchors %}
+                        <tr class="{{ '' if a.enabled else 'opacity-50' }}">
+                            <td><strong>{{ a.name }}</strong></td>
+                            <td class="mono">{{ '%.4f'|format(a.latitude) }}</td>
+                            <td class="mono">{{ '%.4f'|format(a.longitude) }}</td>
+                            <td>
+                                <form class="d-flex gap-1 align-items-center" method="post"
+                                      action="{{ url_for('facebook.location_update', location_id=a.id) }}">
+                                    <input class="form-control form-control-sm mono" type="number" name="radius_km"
+                                           value="{{ a.radius_km }}" min="1" max="500" style="width:78px;">
+                                    <label class="d-flex align-items-center gap-1 mb-0 text-dim" style="font-size:.75rem;">
+                                        <input type="checkbox" name="enabled" {{ 'checked' if a.enabled }}> on
+                                    </label>
+                                    <button class="btn btn-soft btn-sm" type="submit">Save</button>
+                                </form>
+                            </td>
+                            <td class="mono text-dim">{{ counts.get(a.id, 0) }}</td>
+                            <td class="text-end">
+                                <form method="post" action="{{ url_for('facebook.location_delete', location_id=a.id) }}"
+                                      onsubmit="return confirm('Delete the {{ a.name }} anchor?');">
+                                    <button class="btn-icon" type="submit" title="Delete"><i class="bi bi-trash"></i></button>
+                                </form>
+                            </td>
+                        </tr>
+                    {% else %}
+                        <tr><td colspan="6"><div class="empty-state">
+                            <i class="bi bi-geo-alt"></i>No anchors yet — run <span class="mono">seed.py</span> for the Australian defaults.
+                        </div></td></tr>
+                    {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-lg-4">
+        <div class="fb-card">
+            <div class="fb-card-header"><h2 class="fb-card-title">Add an anchor</h2></div>
+            <div class="fb-card-body">
+                <form method="post" action="{{ url_for('facebook.location_add') }}">
+                    <div class="mb-2">
+                        <label class="form-label">Name</label>
+                        <input class="form-control form-control-sm" name="name" required placeholder="Newcastle">
+                    </div>
+                    <div class="row g-2 mb-2">
+                        <div class="col-6">
+                            <label class="form-label">Latitude</label>
+                            <input class="form-control form-control-sm mono" name="latitude" required placeholder="-32.9283">
+                        </div>
+                        <div class="col-6">
+                            <label class="form-label">Longitude</label>
+                            <input class="form-control form-control-sm mono" name="longitude" required placeholder="151.7817">
+                        </div>
+                    </div>
+                    <div class="row g-2 mb-3">
+                        <div class="col-6">
+                            <label class="form-label">Radius (km)</label>
+                            <input class="form-control form-control-sm mono" name="radius_km" type="number" value="500" min="1" max="500">
+                        </div>
+                        <div class="col-6">
+                            <label class="form-label">Sort order</label>
+                            <input class="form-control form-control-sm mono" name="sort_order" type="number" value="0">
+                        </div>
+                    </div>
+                    <button class="btn btn-fb w-100" type="submit">Add anchor</button>
+                </form>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

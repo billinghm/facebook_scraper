@@ -216,3 +216,17 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ── facebook_scraper ──────────────────────────────────────────────────────────
+# Live database + scrape coordination files (lock, status, manual marker).
+instance/
+
+# Session credentials. storage_state.json holds real Facebook cookies and
+# gql_session.json holds a live fb_dtsg token — never commit either.
+storage_state.json
+gql_session.json
+
+# Downloaded listing images (regenerable, and large).
+static/listing_photos/
+
+logs/

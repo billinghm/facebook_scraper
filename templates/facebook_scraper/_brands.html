@@ -1,0 +1,190 @@
+{% if not brands %}
+    <div class="fb-card"><div class="empty-state">
+        <i class="bi bi-tags"></i>
+        No brands yet. Add one above, then give it the models you're hunting for.
+    </div></div>
+{% endif %}
+
+{% for brand in brands %}
+<div class="fb-card mb-3">
+    <div class="fb-card-header">
+        <form class="d-flex align-items-center gap-2 flex-grow-1"
+              hx-post="{{ url_for('facebook.brand_update', brand_id=brand.id) }}"
+              hx-target="#brand-tree" hx-swap="innerHTML">
+            <input class="form-control form-control-sm" name="name" value="{{ brand.name }}"
+                   style="max-width:150px; font-weight:600;">
+            <div class="tag-input" data-tone="chip-pos" style="max-width:300px;flex:1;">
+                <input type="hidden" name="aliases" value="{{ brand.aliases|replace('\n', ', ') }}">
+                <input type="text" class="tag-entry" placeholder="misspellings, then Enter">
+            </div>
+            <label class="d-flex align-items-center gap-1 text-dim mb-0" style="font-size:.78rem;">
+                <input type="checkbox" name="enabled" {{ 'checked' if brand.enabled }}
+                       onchange="this.form.requestSubmit()"> enabled
+            </label>
+            <button class="btn btn-soft btn-sm" type="submit">Save</button>
+        </form>
+        <form hx-post="{{ url_for('facebook.brand_delete', brand_id=brand.id) }}"
+              hx-target="#brand-tree" hx-swap="innerHTML"
+              hx-confirm="Delete {{ brand.name }}, its {{ brand.models|length }} model(s) and all their keywords?&#10;&#10;{{ brand_listing_counts.get(brand.id, 0) }} listing(s) currently matched to it will become UNMATCHED. They stay in the database — re-adding the brand and rematching reclaims them.">
+            <button class="btn-icon" type="submit" title="Delete brand"><i class="bi bi-trash"></i></button>
+        </form>
+    </div>
+
+    <div class="fb-card-body">
+        {% for model in brand.models %}
+        <div class="border rounded p-2 mb-2" style="border-color: var(--border-subtle) !important; background: var(--bg-inset);">
+            <form class="row g-2 align-items-end mb-2"
+                  hx-post="{{ url_for('facebook.model_update', model_id=model.id) }}"
+                  hx-target="#brand-tree" hx-swap="innerHTML">
+                <div class="col-6 col-md-2">
+                    <label class="form-label">Model</label>
+                    <input class="form-control form-control-sm" name="name" value="{{ model.name }}" required>
+                </div>
+                <div class="col-12 col-md-3">
+                    <label class="form-label">
+                        <i class="bi bi-search"></i> Search terms
+                        <span class="text-faint" title="Sent to Facebook. Each term is a separate search — Facebook has no OR syntax.">(sent to FB)</span>
+                    </label>
+                    <div class="tag-input" data-tone="chip-pos"
+                         data-preview="preview-{{ model.id }}"
+                         data-brand="{{ brand.name }}" data-fallback="{{ model.name }}">
+                        <input type="hidden" name="search_term" value="{{ model.search_term }}">
+                        <input type="text" class="tag-entry" placeholder="mx-5, then Enter">
+                    </div>
+                    <label class="d-flex align-items-center gap-1 text-dim mb-0 mt-1" style="font-size:.74rem;"
+                           title="Prepends the brand to every term, so you type “mx-5” instead of “mazda mx-5”">
+                        <input type="checkbox" name="search_with_brand" {{ 'checked' if model.search_with_brand }}>
+                        search with brand
+                    </label>
+                    <div class="text-faint tag-preview mt-1">
+                        will search: <span class="mono" id="preview-{{ model.id }}">{{ model.search_terms | join('  ·  ') }}</span>
+                    </div>
+                </div>
+                <div class="col-12 col-md-2">
+                    <label class="form-label">
+                        <i class="bi bi-type"></i> Name variants
+                        <span class="text-faint" title="Other spellings of this model as they appear in listing titles. Matched against results — never searched.">(title matching)</span>
+                    </label>
+                    <div class="tag-input" data-tone="chip-pos">
+                        <input type="hidden" name="aliases" value="{{ model.aliases or '' }}">
+                        <input type="text" class="tag-entry" placeholder="mx5, then Enter">
+                    </div>
+                </div>
+                <div class="col-3 col-md-1">
+                    <label class="form-label" title="Auto-assign at or above this score">Match</label>
+                    <input class="form-control form-control-sm mono" name="match_threshold" type="number" min="0" max="100"
+                           value="{{ model.match_threshold if model.match_threshold is not none }}" placeholder="90">
+                </div>
+                <div class="col-3 col-md-1">
+                    <label class="form-label" title="Send to the review queue at or above this score">Review</label>
+                    <input class="form-control form-control-sm mono" name="review_threshold" type="number" min="0" max="100"
+                           value="{{ model.review_threshold if model.review_threshold is not none }}" placeholder="80">
+                </div>
+                <div class="col-3 col-md-1">
+                    <label class="form-label" title="Scan frequency weight — higher is revisited sooner">Priority</label>
+                    <input class="form-control form-control-sm mono" name="priority" type="number" min="1" max="99"
+                           value="{{ model.priority }}">
+                </div>
+                <div class="col-md-2 d-flex flex-column gap-1">
+                    <label class="d-flex align-items-center gap-1 text-dim mb-0" style="font-size:.75rem;"
+                           title="Require the brand name to appear in the title before any keyword can match">
+                        <input type="checkbox" name="require_brand" {{ 'checked' if model.require_brand }}> needs brand
+                    </label>
+                    <label class="d-flex align-items-center gap-1 text-dim mb-0" style="font-size:.75rem;">
+                        <input type="checkbox" name="enabled" {{ 'checked' if model.enabled }}> enabled
+                    </label>
+                </div>
+                <div class="col-md-1 d-flex gap-1">
+                    <button class="btn btn-soft btn-sm flex-grow-1" type="submit">Save</button>
+                </div>
+            </form>
+
+            <div class="d-flex justify-content-between align-items-start gap-2 flex-wrap">
+                {# Positives carry the signal; the exclusions are mostly the same
+                   boilerplate on every model, so they get collapsed out of the way. #}
+                {% set positives = model.keywords | rejectattr('is_negative') | list %}
+                {% set negatives = model.keywords | selectattr('is_negative') | list %}
+                <div class="flex-grow-1">
+                    {% for kw in positives %}
+                        <span class="chip chip-pos">
+                            + {{ kw.keyword }}
+                            <button class="btn-icon" type="button"
+                                    hx-post="{{ url_for('facebook.keyword_delete', keyword_id=kw.id) }}"
+                                    hx-target="#brand-tree" hx-swap="innerHTML"><i class="bi bi-x"></i></button>
+                        </span>
+                    {% else %}
+                        <span class="text-faint" style="font-size:.76rem;">
+                            No keywords — matching falls back to the model name alone.
+                        </span>
+                    {% endfor %}
+                    <div class="text-faint" style="font-size:.7rem;">
+                        Keywords don't search — they decide which of the returned
+                        listings really are this model.
+                    </div>
+
+                    {% if negatives %}
+                    <details class="mt-1">
+                        <summary class="text-faint" style="font-size:.74rem; cursor:pointer;">
+                            {{ negatives|length }} exclusion{{ '' if negatives|length == 1 else 's' }}
+                        </summary>
+                        <div class="mt-1">
+                            {% for kw in negatives %}
+                                <span class="chip chip-neg">
+                                    − {{ kw.keyword }}
+                                    <button class="btn-icon" type="button"
+                                            hx-post="{{ url_for('facebook.keyword_delete', keyword_id=kw.id) }}"
+                                            hx-target="#brand-tree" hx-swap="innerHTML"><i class="bi bi-x"></i></button>
+                                </span>
+                            {% endfor %}
+                        </div>
+                    </details>
+                    {% endif %}
+                </div>
+                <div class="text-end">
+                    <span class="mono text-dim" style="font-size:.74rem;">{{ match_counts.get(model.id, 0) }} matched</span>
+                </div>
+            </div>
+
+            <div class="d-flex gap-1 mt-2 align-items-center">
+                <form class="d-flex gap-1 flex-grow-1"
+                      hx-post="{{ url_for('facebook.keyword_add') }}"
+                      hx-target="#brand-tree" hx-swap="innerHTML">
+                    <input type="hidden" name="model_id" value="{{ model.id }}">
+                    <input class="form-control form-control-sm" name="keyword" required
+                           placeholder="add keyword, e.g. camry altise" style="max-width:280px;">
+                    <select class="form-select form-select-sm" name="is_negative" style="max-width:110px;">
+                        <option value="">include</option>
+                        <option value="1">exclude</option>
+                    </select>
+                    <button class="btn btn-soft btn-sm" type="submit">Add</button>
+                </form>
+                <form hx-post="{{ url_for('facebook.model_delete', model_id=model.id) }}"
+                      hx-target="#brand-tree" hx-swap="innerHTML"
+                      hx-confirm="Delete the {{ model.name }} model and its keywords?">
+                    <button class="btn-icon" type="submit" title="Delete model"><i class="bi bi-trash"></i></button>
+                </form>
+            </div>
+        </div>
+        {% else %}
+            <p class="text-faint mb-2" style="font-size:.8rem;">No models yet for {{ brand.name }}.</p>
+        {% endfor %}
+
+        <form class="row g-2 align-items-end mt-1"
+              hx-post="{{ url_for('facebook.model_add') }}"
+              hx-target="#brand-tree" hx-swap="innerHTML">
+            <input type="hidden" name="brand_id" value="{{ brand.id }}">
+            <div class="col-sm-4">
+                <label class="form-label">New model</label>
+                <input class="form-control form-control-sm" name="name" required placeholder="Corolla">
+            </div>
+            <div class="col-sm-5">
+                <label class="form-label">Search term</label>
+                <input class="form-control form-control-sm" name="search_term" placeholder="defaults to “{{ brand.name }} <model>”">
+            </div>
+            <div class="col-sm-3">
+                <button class="btn btn-fb btn-sm w-100" type="submit">Add model</button>
+            </div>
+        </form>
+    </div>
+</div>
+{% endfor %}

@@ -1,0 +1,10 @@
+{% extends "facebook_scraper/base.html" %}
+{% block title %}Not found — Marketplace Scraper{% endblock %}
+{% block content %}
+<div class="fb-card mt-4"><div class="empty-state">
+    <i class="bi bi-signpost-split"></i>
+    <h1 style="font-size:1.2rem;font-weight:700;">Not found</h1>
+    <p class="text-dim">That listing or page doesn't exist here.</p>
+    <a class="btn btn-fb mt-2" href="{{ url_for('facebook.home') }}">Back to listings</a>
+</div></div>
+{% endblock %}

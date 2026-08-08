@@ -1,0 +1,25 @@
+[Unit]
+Description=Run the Marketplace sweep every 25-35 minutes
+
+[Timer]
+Unit=fb-scrape.service
+
+# First run shortly after boot, once the network has settled.
+OnBootSec=10min
+
+# Then 25 minutes after the previous run FINISHED — not after it started.
+# Measuring from the finish means a slow run (lock contention, a big backfill)
+# can never queue up behind itself.
+OnUnitInactiveSec=25min
+
+# Up to 10 minutes of jitter on top, giving a real interval of 25-35 minutes.
+# Two reasons this matters: a perfectly regular request pattern is a poor look
+# from a personal account, and it stops this firing in lockstep with the
+# congressional_trading timers every half hour.
+RandomizedDelaySec=10min
+
+# Don't wake the machine early just to be punctual about a scrape.
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

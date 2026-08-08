@@ -1,0 +1,233 @@
+"""Single-writer scrape runner shared by every entry point.
+
+All scrapes — the dashboard buttons, the systemd timers and the ``tasks.py``
+CLI — funnel through :func:`run_job`, which holds a cross-process file lock for
+the whole run. That guarantees only ONE process writes the (shared, WAL-mode)
+SQLite database at a time, regardless of who triggered it.
+
+Coordination happens entirely through files in ``instance/`` (next to the DB,
+computed relative to this package so standalone and portal resolve to the same
+paths):
+
+* ``scrape.lock``            — OS-level exclusive lock (auto-released on crash)
+* ``scrape_status.json``     — current/last run state, read by the dashboard
+* ``manual_refresh.pending`` — marker so repeated button clicks / multiple
+                               gunicorn workers coalesce into one queued run
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+from datetime import datetime, timezone
+
+from .logging_setup import logger
+from .matcher import run_matching
+from .scrapers.detail import main as run_detail
+from .scrapers.search import main as run_search
+
+# Cross-process lock. Imported defensively (this codebase keeps optional deps
+# soft so the app still imports), but scraping FAILS CLOSED without it rather
+# than risk two writers corrupting the DB — see run_job.
+try:
+    from filelock import FileLock, Timeout
+    _HAVE_FILELOCK = True
+except Exception:  # pragma: no cover - depends on the environment
+    FileLock = None
+    Timeout = Exception
+    _HAVE_FILELOCK = False
+
+
+_INSTANCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "instance")
+LOCK_PATH = os.path.join(_INSTANCE, "scrape.lock")
+STATUS_PATH = os.path.join(_INSTANCE, "scrape_status.json")
+MARKER_PATH = os.path.join(_INSTANCE, "manual_refresh.pending")
+
+# Longest a queued run waits for the active one before giving up. A full sweep
+# with pacing can take many minutes; a queued manual refresh waits it out.
+LOCK_TIMEOUT = 3600
+# A manual marker older than this is treated as stale (its subprocess died
+# without clearing it) so the button can never wedge permanently.
+MARKER_STALE_AFTER = 3600
+
+
+# ── Pipeline definition ───────────────────────────────────────────────────────
+STEPS = {
+    "search": ("Marketplace sweep", run_search),
+    "detail": ("Listing enrichment", run_detail),
+    "match":  ("Taxonomy matching", run_matching),
+}
+
+# Named jobs = ordered lists of steps.
+#   search  → sweep + classify, without the per-listing enrichment cost
+#   detail  → enrichment + reclassify (attributes sharpen the match)
+#   rematch → DB-only rebuild, for after a keyword edit
+#   all     → the full pipeline; what the timers run
+JOBS = {
+    "search":  ["search", "match"],
+    "detail":  ["detail", "match"],
+    "rematch": ["match"],
+    "all":     ["search", "detail", "match"],
+}
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# ── Status file (read by the dashboard, written only by the lock holder) ──────
+def _atomic_write(path: str, data: dict) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+    os.replace(tmp, path)   # atomic on POSIX and Windows
+
+
+def _write_status(**fields) -> None:
+    try:
+        _atomic_write(STATUS_PATH, fields)
+    except Exception:
+        logger.exception("Failed to write scrape status file")
+
+
+def read_status() -> dict:
+    """Current run state for the dashboard. Never raises."""
+    try:
+        with open(STATUS_PATH, encoding="utf-8") as fh:
+            status = json.load(fh)
+    except (FileNotFoundError, ValueError):
+        status = {"running": False, "result": None}
+    # A fresh manual marker means a run is queued even before its subprocess has
+    # taken the lock and written running=True — reflect that so the UI keeps
+    # spinning instead of briefly reporting idle.
+    status["running"] = bool(status.get("running")) or manual_marker_active()
+    status.setdefault("result", None)
+    return status
+
+
+# ── Manual marker (dedupe button clicks across the gunicorn workers) ──────────
+def create_manual_marker() -> bool:
+    """Atomically claim the single manual-refresh slot.
+
+    Returns True if THIS caller created the marker (and should launch the run),
+    False if one is already pending/active. Atomic via O_EXCL, so concurrent
+    workers and double-clicks can't double-spawn.
+    """
+    os.makedirs(_INSTANCE, exist_ok=True)
+    if manual_marker_active():
+        return False
+    try:
+        fd = os.open(MARKER_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(_now_iso())
+    return True
+
+
+def manual_marker_active() -> bool:
+    try:
+        age = time.time() - os.path.getmtime(MARKER_PATH)
+    except OSError:
+        return False
+    if age > MARKER_STALE_AFTER:
+        clear_manual_marker()
+        return False
+    return True
+
+
+def clear_manual_marker() -> None:
+    try:
+        os.remove(MARKER_PATH)
+    except OSError:
+        pass
+
+
+# ── The single entry point every scrape goes through ──────────────────────────
+def run_job(job_name: str, source: str = "scheduled") -> dict:
+    """Run a named pipeline under the cross-process lock.
+
+    Must be called inside an active Flask application context (the steps use
+    db). ``source`` is free-text for logging; use "manual" for dashboard runs so
+    the marker is cleared on completion.
+    """
+    steps = JOBS.get(job_name)
+    if steps is None:
+        raise ValueError(f"Unknown job '{job_name}'. Valid: {', '.join(JOBS)}")
+
+    result = {"success": True, "new_listings": 0, "error": None,
+              "warnings": [], "job": job_name, "steps": {}}
+
+    if not _HAVE_FILELOCK:
+        result["success"] = False
+        result["error"] = ("filelock is not installed — refusing to scrape to avoid "
+                           "concurrent DB corruption. Run `pip install -r requirements.txt`.")
+        logger.error(result["error"])
+        _write_status(running=False, result=result, finished_at=_now_iso())
+        if source == "manual":
+            clear_manual_marker()
+        return result
+
+    os.makedirs(_INSTANCE, exist_ok=True)
+    lock = FileLock(LOCK_PATH)
+    acquired = False
+    try:
+        logger.info("Job '%s' (%s) waiting for scrape lock...", job_name, source)
+        lock.acquire(timeout=LOCK_TIMEOUT)
+        acquired = True
+        logger.info("=== Scrape job '%s' started (%s) ===", job_name, source)
+        _write_status(running=True, job=job_name, source=source,
+                      started_at=_now_iso(), result=None)
+
+        for key in steps:
+            label, fn = STEPS[key]
+            try:
+                logger.info("--- %s ---", label)
+                ret = fn() or {}
+                result["steps"][key] = ret
+                if key == "search":
+                    result["new_listings"] = ret.get("new", 0)
+            except Exception as exc:
+                # One failing step shouldn't lose the others' work.
+                logger.exception("%s failed", label)
+                result["warnings"].append(f"{label}: {exc}")
+
+        if result["warnings"]:
+            result["success"] = False
+            result["error"] = result["warnings"][0]
+        logger.info("=== Scrape job '%s' complete: %s ===", job_name, result)
+        return result
+
+    except Timeout:
+        # Never acquired → do NOT touch the status file (the active run owns it).
+        result["success"] = False
+        result["error"] = (f"another scrape held the lock for over {LOCK_TIMEOUT}s; "
+                           f"job '{job_name}' skipped")
+        logger.error(result["error"])
+        return result
+    finally:
+        if acquired:
+            _write_status(running=False, result=result, finished_at=_now_iso())
+            lock.release()
+        if source == "manual":
+            clear_manual_marker()
+
+
+def wait_until_idle(timeout: float = LOCK_TIMEOUT) -> bool:
+    """Block until no scrape holds the lock, then return True. Used by deploy
+    scripts to wait out an in-flight scrape before pulling code."""
+    if not _HAVE_FILELOCK:
+        logger.warning("wait_until_idle: filelock unavailable — assuming idle")
+        return True
+    os.makedirs(_INSTANCE, exist_ok=True)
+    lock = FileLock(LOCK_PATH)
+    try:
+        logger.info("wait_until_idle: waiting for any running scrape to finish...")
+        lock.acquire(timeout=timeout)
+        lock.release()
+        logger.info("wait_until_idle: no scrape running")
+        return True
+    except Timeout:
+        logger.error("wait_until_idle: a scrape held the lock for over %ss", timeout)
+        return False

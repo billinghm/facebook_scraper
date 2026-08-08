@@ -1,0 +1,21 @@
+# Runtime deps for the Marketplace scraper. The portal's own requirements.txt is
+# the superset used on the server — this file documents what THIS app needs.
+Flask
+Flask-SQLAlchemy
+SQLAlchemy
+python-dotenv
+
+# Cross-process scrape lock. Scraping FAILS CLOSED without it rather than risk
+# two writers on the shared SQLite file — see runner.py.
+filelock
+
+# Browser-fingerprint-matching HTTP client for the GraphQL harvest.
+curl_cffi
+requests
+
+# One-time session bootstrap: drives a real browser to capture live GraphQL
+# credentials. Needs `playwright install chromium` after pip install.
+playwright
+
+# Fuzzy title → car model matching (token_set_ratio).
+rapidfuzz

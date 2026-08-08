@@ -1,0 +1,10 @@
+{% extends "facebook_scraper/base.html" %}
+{% block title %}Error — Marketplace Scraper{% endblock %}
+{% block content %}
+<div class="fb-card mt-4"><div class="empty-state">
+    <i class="bi bi-exclamation-triangle"></i>
+    <h1 style="font-size:1.2rem;font-weight:700;">Something went wrong</h1>
+    <p class="text-dim">The details are in <span class="mono">logs/app.log</span>.</p>
+    <a class="btn btn-fb mt-2" href="{{ url_for('facebook.home') }}">Back to listings</a>
+</div></div>
+{% endblock %}

@@ -1,0 +1,179 @@
+{% extends "facebook_scraper/base.html" %}
+{% block title %}{{ listing.title or 'Listing' }} — Marketplace Scraper{% endblock %}
+
+{% block content %}
+<div class="d-flex align-items-center gap-2 py-3">
+    <a class="btn btn-soft btn-sm" href="{{ url_for('facebook.home') }}">
+        <i class="bi bi-arrow-left me-1"></i>Listings
+    </a>
+    {% if listing.is_sold or not listing.is_active %}
+        <span class="band band-none">{{ 'SOLD' if listing.is_sold else 'NO LONGER LISTED' }}</span>
+    {% endif %}
+</div>
+
+<div class="row g-3">
+    <!-- ── Gallery + description ──────────────────────────────────────────── -->
+    <div class="col-lg-7">
+        <div class="fb-card mb-3">
+            {% set cached = listing.photos | selectattr('local_path') | list %}
+            {% if cached %}
+                <img id="hero" src="{{ url_for('facebook.static', filename=cached[0].local_path) }}"
+                     alt="" style="width:100%;max-height:460px;object-fit:contain;background:#000;">
+                {% if cached|length > 1 %}
+                <div class="d-flex gap-1 p-2 flex-wrap">
+                    {% for p in cached %}
+                        <img src="{{ url_for('facebook.static', filename=p.local_path) }}" alt=""
+                             onclick="document.getElementById('hero').src=this.src;"
+                             style="width:68px;height:52px;object-fit:cover;border-radius:4px;cursor:pointer;">
+                    {% endfor %}
+                </div>
+                {% endif %}
+            {% elif listing.thumbnail_path %}
+                <img src="{{ url_for('facebook.static', filename=listing.thumbnail_path) }}"
+                     alt="" style="width:100%;max-height:460px;object-fit:contain;background:#000;">
+            {% else %}
+                <div style="height:300px;background:var(--bg-inset);display:flex;align-items:center;
+                            justify-content:center;color:var(--text-muted);"><i class="bi bi-image fs-1"></i></div>
+            {% endif %}
+        </div>
+
+        {% if listing.description %}
+        <div class="fb-card">
+            <div class="fb-card-header"><h2 class="fb-card-title">Description</h2></div>
+            <div class="fb-card-body" style="white-space:pre-wrap;font-size:.86rem;line-height:1.5;">{{ listing.description }}</div>
+        </div>
+        {% elif listing.detail_fetched_at is none %}
+        <div class="fb-card"><div class="fb-card-body text-faint" style="font-size:.82rem;">
+            Not enriched yet — the description and full specs arrive on the next
+            <span class="mono">detail</span> pass.
+        </div></div>
+        {% endif %}
+    </div>
+
+    <!-- ── Facts + classification ─────────────────────────────────────────── -->
+    <div class="col-lg-5">
+        <div class="fb-card mb-3">
+            <div class="fb-card-body">
+                <div style="font-size:1.6rem;font-weight:700;line-height:1;">{{ listing.formatted_price or '—' }}</div>
+                <h1 style="font-size:1.05rem;font-weight:600;margin:.5rem 0 .35rem;">{{ listing.title or '(untitled)' }}</h1>
+                <div class="text-dim" style="font-size:.82rem;">
+                    {{ listing.location_text or '—' }}
+                    {% if listing.age_days is not none %} · listed {{ listing.age_days }} days ago{% endif %}
+                </div>
+                {% if listing.price_drop_summary %}
+                    <div class="mt-2" style="font-size:.82rem;color:var(--fb-green);font-weight:600;">
+                        <i class="bi bi-graph-down-arrow me-1"></i>{{ listing.price_drop_summary }}
+                    </div>
+                {% endif %}
+                {% if listing.url %}
+                <a class="btn btn-fb w-100 mt-3" href="{{ listing.url }}" target="_blank" rel="noopener noreferrer">
+                    <i class="bi bi-box-arrow-up-right me-1"></i>Open on Facebook
+                </a>
+                {% endif %}
+            </div>
+        </div>
+
+        <div class="fb-card mb-3">
+            <div class="fb-card-header"><h2 class="fb-card-title">Vehicle</h2></div>
+            <table class="fb-table">
+                <tbody>
+                {% set rows = [('Year', listing.year), ('Make', listing.make), ('Model', listing.model),
+                               ('Variant', listing.variant), ('Body', listing.body_style),
+                               ('Odometer', '{:,} km'.format(listing.odometer_km) if listing.odometer_km else None),
+                               ('Transmission', listing.transmission), ('Fuel', listing.fuel_type),
+                               ('Drivetrain', listing.drivetrain), ('Engine', listing.engine),
+                               ('Colour', listing.colour_ext), ('Condition', listing.condition),
+                               ('Seller', listing.seller_name)] %}
+                {% for label, value in rows %}{% if value %}
+                    <tr><td class="text-dim" style="width:42%;">{{ label }}</td><td>{{ value }}</td></tr>
+                {% endif %}{% endfor %}
+                </tbody>
+            </table>
+        </div>
+
+        <div class="fb-card mb-3">
+            <div class="fb-card-header"><h2 class="fb-card-title">Classification</h2></div>
+            <div class="fb-card-body">
+                <div class="mb-2" style="font-size:.82rem;">
+                    {% if listing.car_model %}
+                        <strong>{{ listing.car_model.display_name }}</strong>
+                        {% if listing.match_source == 'manual' %}
+                            <span class="band band-match ms-1">by hand</span>
+                        {% else %}
+                            <span class="band band-match ms-1">{{ '%.0f'|format(listing.match_score or 0) }}</span>
+                            {% if listing.matched_keyword %}
+                                <div class="text-faint mt-1" style="font-size:.75rem;">
+                                    via <span class="mono">{{ listing.matched_keyword }}</span>
+                                </div>
+                            {% endif %}
+                        {% endif %}
+                    {% else %}
+                        <span class="text-faint">Unclassified</span>
+                        {% if listing.review_state == 'pending' %}
+                            <span class="band band-review ms-1">in review</span>
+                        {% endif %}
+                    {% endif %}
+                </div>
+
+                {# Works for a wrong auto-match as much as an unresolved one. #}
+                <form method="post" action="{{ url_for('facebook.listing_assign', fb_id=listing.fb_id) }}"
+                      class="d-flex gap-1">
+                    <select class="form-select form-select-sm" name="model_id">
+                        <option value="">— hand back to matcher —</option>
+                        {% for m in models %}
+                            <option value="{{ m.id }}" {{ 'selected' if m.id == listing.car_model_id }}>{{ m.display_name }}</option>
+                        {% endfor %}
+                    </select>
+                    <button class="btn btn-soft btn-sm" type="submit">Set</button>
+                </form>
+                <p class="text-faint mb-0 mt-2" style="font-size:.73rem;">
+                    A manual choice is never overwritten by a rematch.
+                </p>
+            </div>
+        </div>
+
+        {% if listing.price_history | length > 1 %}
+        <div class="fb-card mb-3">
+            <div class="fb-card-header"><h2 class="fb-card-title">Price history</h2></div>
+            <table class="fb-table">
+                <tbody>
+                {% for p in listing.price_history %}
+                    <tr>
+                        <td class="mono text-dim">{{ p.seen_at.strftime('%d %b %Y') }}</td>
+                        <td class="mono">{{ '${:,.0f}'.format(p.price_amount) if p.price_amount else '—' }}</td>
+                    </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% endif %}
+    </div>
+</div>
+
+{% if similar %}
+<div class="fb-card mt-3">
+    <div class="fb-card-header">
+        <h2 class="fb-card-title">Similar {{ listing.car_model.display_name }}s</h2>
+        <span class="text-faint" style="font-size:.75rem;">cheapest first, within 2 model years</span>
+    </div>
+    <div class="fb-card-body">
+        <div class="row g-2">
+            {% for s in similar %}
+            <div class="col-6 col-md-4 col-lg-2">
+                <a class="text-decoration-none text-reset" href="{{ url_for('facebook.listing_detail', fb_id=s.fb_id) }}">
+                    {% if s.thumbnail_path %}
+                        <img src="{{ url_for('facebook.static', filename=s.thumbnail_path) }}" alt="" loading="lazy"
+                             style="width:100%;height:80px;object-fit:cover;border-radius:var(--radius-sm);">
+                    {% endif %}
+                    <div style="font-weight:600;font-size:.85rem;margin-top:.25rem;">{{ s.formatted_price or '—' }}</div>
+                    <div class="text-dim" style="font-size:.72rem;">
+                        {{ s.year or '' }}{% if s.odometer_km %} · {{ '{:,}'.format(s.odometer_km) }} km{% endif %}
+                    </div>
+                </a>
+            </div>
+            {% endfor %}
+        </div>
+    </div>
+</div>
+{% endif %}
+{% endblock %}

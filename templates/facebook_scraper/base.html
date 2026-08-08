@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>{% block title %}Marketplace Scraper{% endblock %}</title>
+
+    <!-- Fonts -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
+
+    <!-- Bootstrap 5 -->
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+
+    <!-- HTMX -->
+    <script src="https://unpkg.com/htmx.org@1.9.10" defer></script>
+
+    <!-- Bootstrap Icons -->
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
+
+    <style>
+        :root {
+            /* Facebook's own light palette — deliberately distinct from the
+               congressional_trading dark theme and the instagram gradient. */
+            --fb-blue:       #1877F2;
+            --fb-blue-dark:  #166FE5;
+            --fb-blue-soft:  #E7F3FF;
+            --fb-green:      #42B72A;
+            --fb-red:        #E41E3F;
+            --fb-amber:      #F7B928;
+
+            --bg-page:       #F0F2F5;
+            --bg-card:       #FFFFFF;
+            --bg-hover:      #F2F2F2;
+            --bg-inset:      #F7F8FA;
+            --border:        #CED0D4;
+            --border-subtle: #E4E6EB;
+
+            --text-primary:   #050505;
+            --text-secondary: #65676B;
+            --text-muted:     #8A8D91;
+
+            --font-body: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+            --font-mono: 'DM Mono', monospace;
+
+            --radius:    10px;
+            --radius-sm: 6px;
+            --shadow:    0 1px 2px rgba(0,0,0,.10), 0 1px 3px rgba(0,0,0,.06);
+        }
+
+        * { box-sizing: border-box; }
+
+        body {
+            background-color: var(--bg-page);
+            color: var(--text-primary);
+            font-family: var(--font-body);
+            font-size: 0.9rem;
+            min-height: 100vh;
+        }
+
+        /* ── Navbar ── */
+        .navbar {
+            background-color: var(--bg-card) !important;
+            border-bottom: 1px solid var(--border-subtle);
+            padding: 0.6rem 1.25rem;
+            box-shadow: var(--shadow);
+        }
+
+        .portal-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 0.4rem;
+            padding: 0.45rem 0.9rem;
+            margin-right: 1rem;
+            background: var(--fb-blue);
+            color: #fff !important;
+            font-weight: 600;
+            font-size: 0.85rem;
+            border-radius: var(--radius-sm);
+            text-decoration: none;
+            white-space: nowrap;
+            transition: background .12s ease, transform .12s ease;
+        }
+        .portal-btn:hover { background: var(--fb-blue-dark); transform: translateY(-1px); color:#fff !important; }
+
+        .navbar-brand {
+            font-weight: 700;
+            font-size: 0.98rem;
+            color: var(--text-primary) !important;
+            letter-spacing: -0.02em;
+            display: flex;
+            align-items: center;
+            gap: 0.5rem;
+        }
+        .navbar-brand .brand-icon {
+            width: 26px; height: 26px;
+            background: var(--fb-blue);
+            border-radius: 50%;
+            display: flex; align-items: center; justify-content: center;
+            color: #fff; font-size: 0.8rem;
+        }
+        .navbar-brand .brand-sub {
+            color: var(--text-secondary);
+            font-weight: 400;
+            font-size: 0.75rem;
+            font-family: var(--font-mono);
+        }
+
+        .nav-link {
+            font-weight: 500;
+            font-size: 0.85rem;
+            color: var(--text-secondary) !important;
+            padding: 0.4rem 0.8rem !important;
+            border-radius: var(--radius-sm);
+            transition: background .15s, color .15s;
+        }
+        .nav-link:hover { color: var(--fb-blue) !important; background: var(--bg-hover); }
+        .nav-link.active { color: var(--fb-blue) !important; background: var(--fb-blue-soft); font-weight: 600; }
+
+        /* ── Page header ── */
+        .page-header { padding: 1.5rem 0 1rem; }
+        .page-header h1 {
+            font-weight: 700; font-size: 1.5rem;
+            letter-spacing: -0.03em; margin: 0 0 0.2rem;
+        }
+        .page-header p { color: var(--text-secondary); font-size: 0.85rem; margin: 0; }
+
+        /* ── Cards ── */
+        .fb-card {
+            background: var(--bg-card);
+            border: 1px solid var(--border-subtle);
+            border-radius: var(--radius);
+            box-shadow: var(--shadow);
+            overflow: hidden;
+        }
+        .fb-card-header {
+            padding: 0.85rem 1.1rem;
+            border-bottom: 1px solid var(--border-subtle);
+            display: flex; align-items: center; justify-content: space-between; gap: 1rem;
+        }
+        .fb-card-title { font-weight: 600; font-size: 0.95rem; margin: 0; }
+        .fb-card-body { padding: 1.1rem; }
+
+        /* ── Buttons ── */
+        .btn-fb {
+            background: var(--fb-blue); border: none; color: #fff;
+            font-weight: 600; font-size: 0.82rem;
+            padding: 0.4rem 0.9rem; border-radius: var(--radius-sm);
+            transition: background .15s;
+        }
+        .btn-fb:hover { background: var(--fb-blue-dark); color: #fff; }
+        .btn-soft {
+            background: var(--bg-inset); border: 1px solid var(--border);
+            color: var(--text-secondary); font-weight: 500; font-size: 0.8rem;
+            padding: 0.35rem 0.75rem; border-radius: var(--radius-sm);
+            transition: background .15s, color .15s;
+        }
+        .btn-soft:hover { background: var(--bg-hover); color: var(--text-primary); }
+        .btn-icon {
+            background: none; border: none; color: var(--text-muted);
+            padding: 0 .3rem; line-height: 1; cursor: pointer;
+            transition: color .15s;
+        }
+        .btn-icon:hover { color: var(--fb-red); }
+
+        /* ── Keyword chips ── */
+        .chip {
+            display: inline-flex; align-items: center; gap: .3rem;
+            font-family: var(--font-mono); font-size: 0.74rem;
+            padding: 0.2rem 0.5rem; border-radius: 999px;
+            margin: 0 .25rem .35rem 0;
+            border: 1px solid transparent;
+        }
+        .chip-pos { background: var(--fb-blue-soft); color: var(--fb-blue-dark); border-color: #CCE0FF; }
+        .chip-neg { background: #FFEBE9; color: #B42318; border-color: #FFCDC9; }
+        .chip .btn-icon { font-size: .7rem; }
+
+        /* ── Bands ── */
+        .band { font-family: var(--font-mono); font-size: .7rem; font-weight: 500;
+                padding: .15rem .5rem; border-radius: var(--radius-sm); letter-spacing: .04em; }
+        .band-match  { background: #E3F7E8; color: #1A7F37; }
+        .band-review { background: #FFF4D6; color: #9A6700; }
+        .band-none   { background: var(--bg-inset); color: var(--text-muted); }
+
+        .score-bar { height: 4px; border-radius: 2px; background: var(--border-subtle); overflow: hidden; }
+        .score-bar > span { display: block; height: 100%; background: var(--fb-blue); }
+
+        /* ── Tables ── */
+        .fb-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 0.84rem; }
+        .fb-table thead th {
+            background: var(--bg-inset); color: var(--text-secondary);
+            font-family: var(--font-mono); font-size: 0.7rem; font-weight: 500;
+            text-transform: uppercase; letter-spacing: 0.07em;
+            padding: 0.6rem 0.9rem; border-bottom: 1px solid var(--border-subtle);
+            white-space: nowrap;
+        }
+        .fb-table tbody tr { border-bottom: 1px solid var(--border-subtle); }
+        .fb-table tbody tr:last-child { border-bottom: none; }
+        .fb-table tbody tr:hover { background: var(--bg-inset); }
+        .fb-table td { padding: 0.6rem 0.9rem; vertical-align: middle; }
+
+        .mono { font-family: var(--font-mono); font-size: 0.8rem; }
+        .text-dim { color: var(--text-secondary); }
+        .text-faint { color: var(--text-muted); }
+
+        /* ── Empty state ── */
+        .empty-state { text-align: center; padding: 3rem 1rem; color: var(--text-secondary); }
+        .empty-state i { font-size: 2rem; opacity: .3; display: block; margin-bottom: .75rem; }
+
+        /* ── Badge ── */
+        .count-badge {
+            background: var(--fb-red); color: #fff;
+            font-size: .68rem; font-weight: 700;
+            padding: .1rem .4rem; border-radius: 999px; margin-left: .3rem;
+        }
+
+        .form-control, .form-select {
+            font-size: .84rem; border-color: var(--border); border-radius: var(--radius-sm);
+        }
+        .form-control:focus, .form-select:focus {
+            border-color: var(--fb-blue); box-shadow: 0 0 0 3px rgba(24,119,242,.12);
+        }
+        .form-label { font-size: .78rem; font-weight: 600; color: var(--text-secondary); margin-bottom: .25rem; }
+
+        .container-fluid { max-width: 1400px; }
+        ::-webkit-scrollbar { width: 8px; height: 8px; }
+        ::-webkit-scrollbar-track { background: var(--bg-page); }
+        ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
+        ::-webkit-scrollbar-thumb:hover { background: var(--text-muted); }
+
+        .htmx-indicator { opacity: 0; transition: opacity .2s; }
+        .htmx-request .htmx-indicator { opacity: 1; }
+    </style>
+    {% block head_extra %}{% endblock %}
+</head>
+<body>
+
+<nav class="navbar navbar-expand-lg">
+    <div class="container-fluid">
+        {% if config.get('EMBEDDED') %}
+        <a class="portal-btn" href="{{ url_for('index') }}" title="Back to Portal">
+            <i class="bi bi-house-fill"></i><span>Portal</span>
+        </a>
+        {% endif %}
+        <a class="navbar-brand" href="{{ url_for('facebook.home') }}">
+            <span class="brand-icon"><i class="bi bi-car-front-fill"></i></span>
+            Marketplace
+            <span class="brand-sub">/ scraper</span>
+        </a>
+
+        <button class="navbar-toggler border-0" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav">
+            <span class="navbar-toggler-icon"></span>
+        </button>
+
+        <div class="collapse navbar-collapse" id="navbarNav">
+            <ul class="navbar-nav ms-3 gap-1">
+                <li class="nav-item">
+                    <a class="nav-link {{ 'active' if request.endpoint == 'facebook.home' }}"
+                       href="{{ url_for('facebook.home') }}"><i class="bi bi-grid-3x3-gap me-1"></i>Listings</a>
+                </li>
+                <li class="nav-item">
+                    <a class="nav-link {{ 'active' if request.endpoint == 'facebook.cars' }}"
+                       href="{{ url_for('facebook.cars') }}"><i class="bi bi-tags me-1"></i>Cars</a>
+                </li>
+                <li class="nav-item">
+                    <a class="nav-link {{ 'active' if request.endpoint == 'facebook.review' }}"
+                       href="{{ url_for('facebook.review') }}">
+                        <i class="bi bi-question-circle me-1"></i>Review
+                        {% if pending_review_count %}<span class="count-badge">{{ pending_review_count }}</span>{% endif %}
+                    </a>
+                </li>
+                <li class="nav-item">
+                    <a class="nav-link {{ 'active' if request.endpoint == 'facebook.locations' }}"
+                       href="{{ url_for('facebook.locations') }}"><i class="bi bi-geo-alt me-1"></i>Locations</a>
+                </li>
+            </ul>
+            <div class="ms-auto d-flex align-items-center gap-2">
+                {% block navbar_actions %}{% endblock %}
+                <button id="refresh-btn" class="btn-soft d-inline-flex align-items-center gap-1" type="button">
+                    <i class="bi bi-arrow-clockwise"></i>
+                    <span class="refresh-label">Scrape now</span>
+                </button>
+            </div>
+        </div>
+    </div>
+</nav>
+
+<div class="container-fluid py-3 px-3">
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% if messages %}
+        {% for category, message in messages %}
+        <div class="alert alert-{{ 'danger' if category == 'error' else category }} py-2 px-3 mb-3" style="font-size:.85rem;">
+            {{ message }}
+        </div>
+        {% endfor %}
+      {% endif %}
+    {% endwith %}
+    {% block content %}{% endblock %}
+</div>
+
+<!-- Scrape result toast -->
+<div class="toast-container position-fixed top-0 end-0 p-3" style="z-index:1080;">
+    <div id="scrape-toast" class="toast" role="status" aria-live="polite" aria-atomic="true" data-bs-delay="7000">
+        <div class="toast-header">
+            <i class="bi bi-car-front-fill me-2" style="color:var(--fb-blue);"></i>
+            <strong class="me-auto">Marketplace</strong>
+            <button type="button" class="btn-close" data-bs-dismiss="toast" aria-label="Close"></button>
+        </div>
+        <div class="toast-body" id="scrape-toast-body"></div>
+    </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js"></script>
+
+<script>
+(function () {
+    var btn = document.getElementById('refresh-btn');
+    if (!btn) return;
+    var icon = btn.querySelector('.bi-arrow-clockwise');
+    var label = btn.querySelector('.refresh-label');
+    var toastEl = document.getElementById('scrape-toast');
+    var toastBody = document.getElementById('scrape-toast-body');
+    var toast = new bootstrap.Toast(toastEl);
+    var refreshUrl = "{{ url_for('facebook.refresh') }}";
+    var statusUrl = "{{ url_for('facebook.refresh_status') }}";
+
+    function setRunning(on) {
+        btn.disabled = on;
+        icon.style.animation = on ? 'spin 1s linear infinite' : '';
+        label.textContent = on ? 'Scraping…' : 'Scrape now';
+    }
+
+    function show(msg, ok) {
+        toastEl.classList.remove('text-bg-danger', 'text-bg-success');
+        toastEl.classList.add(ok ? 'text-bg-success' : 'text-bg-danger');
+        toastBody.textContent = msg;
+        toast.show();
+    }
+
+    function describe(result) {
+        if (!result) return 'Run finished.';
+        if (!result.success) return 'Run failed: ' + (result.error || 'unknown error');
+        var parts = [];
+        var s = result.steps || {};
+        if (s.search) parts.push(s.search.new + ' new of ' + s.search.seen + ' seen across ' + s.search.pairs + ' pairs');
+        if (s.detail) parts.push(s.detail.enriched + ' enriched');
+        if (s.match) parts.push(s.match.auto_matched + ' matched, ' + s.match.review_pending + ' to review');
+        return parts.length ? parts.join(' · ') : 'Run finished.';
+    }
+
+    function poll() {
+        fetch(statusUrl).then(function (r) { return r.json(); }).then(function (data) {
+            if (data.running) { setTimeout(poll, 2500); return; }
+            setRunning(false);
+            if (data.result) show(describe(data.result), data.result.success);
+        }).catch(function () {
+            setRunning(false);
+            show('Could not reach the server.', false);
+        });
+    }
+
+    btn.addEventListener('click', function () {
+        setRunning(true);
+        fetch(refreshUrl, { method: 'POST' })
+            .then(function () { poll(); })
+            .catch(function () { setRunning(false); show('Failed to start the run.', false); });
+    });
+
+    // Reflect a run started elsewhere (another tab, a timer, another worker).
+    fetch(statusUrl).then(function (r) { return r.json(); }).then(function (data) {
+        if (data.running) { setRunning(true); poll(); }
+    }).catch(function () {});
+})();
+</script>
+<style>@keyframes spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }</style>
+
+{% block scripts %}{% endblock %}
+</body>
+</html>

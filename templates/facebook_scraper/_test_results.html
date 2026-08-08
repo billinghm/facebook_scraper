@@ -1,0 +1,34 @@
+{% if not candidates %}
+    <p class="text-faint mb-0" style="font-size:.8rem;">No models in the taxonomy yet.</p>
+{% else %}
+<div class="mb-2" style="font-size:.75rem;">
+    <span class="text-dim">Normalized:</span>
+    <span class="mono">{{ normalized or '—' }}</span>
+</div>
+<table class="fb-table">
+    <thead><tr><th>Model</th><th style="width:60px;">Score</th><th>Result</th></tr></thead>
+    <tbody>
+    {% for c in candidates %}
+        <tr>
+            <td>
+                <div style="font-weight:{{ '600' if loop.first and c.band != 'none' else '400' }};">{{ c.display_name }}</div>
+                <div class="score-bar mt-1"><span style="width: {{ c.score }}%;"></span></div>
+            </td>
+            <td class="mono">{{ '%.0f'|format(c.score) }}</td>
+            <td>
+                <span class="band band-{{ c.band }}">{{ c.band }}</span>
+                {% if c.excluded_by %}
+                    <div class="text-faint mt-1" style="font-size:.72rem;">
+                        vetoed: <span class="mono">{{ c.excluded_by }}</span>
+                    </div>
+                {% elif c.keyword %}
+                    <div class="text-faint mt-1" style="font-size:.72rem;">
+                        via <span class="mono">{{ c.keyword }}</span>
+                    </div>
+                {% endif %}
+            </td>
+        </tr>
+    {% endfor %}
+    </tbody>
+</table>
+{% endif %}

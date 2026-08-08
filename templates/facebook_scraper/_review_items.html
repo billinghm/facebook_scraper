@@ -1,0 +1,74 @@
+{% if not listings %}
+    <div class="fb-card"><div class="empty-state">
+        <i class="bi bi-check2-circle"></i>
+        {% if state == 'pending' %}
+            Nothing waiting. Every listing either matched a model confidently or scored too low to be a candidate.
+        {% else %}
+            Nothing cleared yet.
+        {% endif %}
+    </div></div>
+{% endif %}
+
+{% for listing in listings %}
+<div class="fb-card mb-2">
+    <div class="fb-card-body d-flex gap-3 flex-wrap align-items-start">
+
+        {% if listing.thumbnail_path %}
+            <img src="{{ url_for('facebook.static', filename=listing.thumbnail_path) }}"
+                 alt="" style="width:110px;height:82px;object-fit:cover;border-radius:var(--radius-sm);">
+        {% else %}
+            <div style="width:110px;height:82px;background:var(--bg-inset);border-radius:var(--radius-sm);
+                        display:flex;align-items:center;justify-content:center;color:var(--text-muted);">
+                <i class="bi bi-image"></i>
+            </div>
+        {% endif %}
+
+        <div class="flex-grow-1" style="min-width:260px;">
+            <div class="d-flex align-items-center gap-2 mb-1 flex-wrap">
+                <span class="band band-review mono">{{ '%.0f'|format(listing.match_score or 0) }}</span>
+                <strong style="font-size:.9rem;">{{ listing.title or '(untitled)' }}</strong>
+            </div>
+            <div class="text-dim" style="font-size:.78rem;">
+                {{ listing.formatted_price or '—' }}
+                {% if listing.location_text %} · {{ listing.location_text }}{% endif %}
+                {% if listing.url %}
+                    · <a href="{{ listing.url }}" target="_blank" rel="noopener noreferrer">open on Facebook</a>
+                {% endif %}
+            </div>
+            <div class="text-faint mt-1" style="font-size:.75rem;">
+                closest match <strong>{{ listing.suggested_model.display_name if listing.suggested_model else '—' }}</strong>
+                {% if listing.matched_keyword %} via <span class="mono">{{ listing.matched_keyword }}</span>{% endif %}
+            </div>
+        </div>
+
+        <div class="d-flex flex-column gap-1" style="min-width:330px;">
+            <!-- Assign, optionally teaching the matcher a new keyword on the way. -->
+            <form class="d-flex gap-1 align-items-center"
+                  hx-post="{{ url_for('facebook.review_assign', fb_id=listing.fb_id) }}"
+                  hx-target="#review-list" hx-swap="innerHTML">
+                <select class="form-select form-select-sm" name="model_id" style="max-width:170px;">
+                    {% for m in models %}
+                        <option value="{{ m.id }}" {{ 'selected' if m.id == listing.suggested_model_id }}>
+                            {{ m.display_name }}
+                        </option>
+                    {% endfor %}
+                </select>
+                <input class="form-control form-control-sm" name="keyword"
+                       placeholder="also add keyword (optional)" style="max-width:170px;">
+                <button class="btn btn-fb btn-sm" type="submit">Assign</button>
+            </form>
+            <form hx-post="{{ url_for('facebook.review_dismiss', fb_id=listing.fb_id) }}"
+                  hx-target="#review-list" hx-swap="innerHTML">
+                <input type="hidden" name="state" value="{{ 'pending' if state == 'dismissed' else 'dismissed' }}">
+                <button class="btn btn-soft btn-sm w-100" type="submit">
+                    {% if state == 'dismissed' %}
+                        <i class="bi bi-arrow-counterclockwise me-1"></i>Return to queue
+                    {% else %}
+                        <i class="bi bi-x-lg me-1"></i>Clear — not one of my cars
+                    {% endif %}
+                </button>
+            </form>
+        </div>
+    </div>
+</div>
+{% endfor %}

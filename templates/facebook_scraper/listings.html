@@ -1,0 +1,87 @@
+{% extends "facebook_scraper/base.html" %}
+{% block title %}Listings — Marketplace Scraper{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <h1>Listings</h1>
+    <p>Every car the sweep has found, Australia-wide, deduped by Facebook's own listing ID.</p>
+</div>
+
+<div class="fb-card mb-3">
+    <div class="fb-card-body py-2">
+        {# One GET form drives every filter; HTMX swaps just the results grid. #}
+        <form id="filter-form" hx-get="{{ url_for('facebook.home') }}"
+              hx-target="#listing-results" hx-swap="innerHTML"
+              hx-trigger="change, submit, keyup from:input[name='q'] delay:400ms"
+              hx-push-url="true" class="row g-2 align-items-end">
+
+            <div class="col-6 col-md-3 col-xl-2">
+                <label class="form-label">Search</label>
+                <input class="form-control form-control-sm" name="q" value="{{ filters.q }}"
+                       placeholder="title or description">
+            </div>
+            <div class="col-6 col-md-3 col-xl-2">
+                <label class="form-label">Model</label>
+                <select class="form-select form-select-sm" name="model_id">
+                    <option value="">All models</option>
+                    {% for m in models %}
+                        <option value="{{ m.id }}" {{ 'selected' if filters.model_id == m.id }}>{{ m.display_name }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="col-6 col-md-2 col-xl-1">
+                <label class="form-label">Min $</label>
+                <input class="form-control form-control-sm mono" type="number" name="price_min" value="{{ filters.price_min if filters.price_min is not none }}">
+            </div>
+            <div class="col-6 col-md-2 col-xl-1">
+                <label class="form-label">Max $</label>
+                <input class="form-control form-control-sm mono" type="number" name="price_max" value="{{ filters.price_max if filters.price_max is not none }}">
+            </div>
+            <div class="col-6 col-md-2 col-xl-1">
+                <label class="form-label">Year ≥</label>
+                <input class="form-control form-control-sm mono" type="number" name="year_min" value="{{ filters.year_min if filters.year_min is not none }}">
+            </div>
+            <div class="col-6 col-md-2 col-xl-1">
+                <label class="form-label">Max km</label>
+                <input class="form-control form-control-sm mono" type="number" name="km_max" value="{{ filters.km_max if filters.km_max is not none }}">
+            </div>
+            <div class="col-6 col-md-2 col-xl-1">
+                <label class="form-label">State</label>
+                <select class="form-select form-select-sm" name="state">
+                    <option value="">All</option>
+                    {% for s in states %}
+                        <option value="{{ s }}" {{ 'selected' if filters.state == s }}>{{ s }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="col-6 col-md-2 col-xl-1">
+                <label class="form-label">Status</label>
+                <select class="form-select form-select-sm" name="status">
+                    <option value="active"    {{ 'selected' if filters.status == 'active' }}>Available</option>
+                    <option value="sold"      {{ 'selected' if filters.status == 'sold' }}>Gone / sold</option>
+                    <option value="unmatched" {{ 'selected' if filters.status == 'unmatched' }}>Unmatched</option>
+                    <option value="all"       {{ 'selected' if filters.status == 'all' }}>All</option>
+                </select>
+            </div>
+            <div class="col-6 col-md-3 col-xl-2">
+                <label class="form-label">Sort</label>
+                <select class="form-select form-select-sm" name="sort">
+                    <option value="newest"     {{ 'selected' if filters.sort == 'newest' }}>Newest found</option>
+                    <option value="oldest"     {{ 'selected' if filters.sort == 'oldest' }}>Oldest found</option>
+                    <option value="price_asc"  {{ 'selected' if filters.sort == 'price_asc' }}>Price: low to high</option>
+                    <option value="price_desc" {{ 'selected' if filters.sort == 'price_desc' }}>Price: high to low</option>
+                    <option value="km_asc"     {{ 'selected' if filters.sort == 'km_asc' }}>Fewest km</option>
+                    <option value="year_desc"  {{ 'selected' if filters.sort == 'year_desc' }}>Newest model year</option>
+                </select>
+            </div>
+            <div class="col-6 col-md-2 col-xl-1">
+                <a class="btn btn-soft btn-sm w-100" href="{{ url_for('facebook.home') }}">Clear</a>
+            </div>
+        </form>
+    </div>
+</div>
+
+<div id="listing-results">
+    {% include "facebook_scraper/_listings_partial.html" %}
+</div>
+{% endblock %}

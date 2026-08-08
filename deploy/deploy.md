@@ -1,0 +1,240 @@
+# Deploying the Marketplace scraper on nexus
+
+Two files: `fb-scrape.service` does the work, `fb-scrape.timer` decides when.
+Same shape as the `ct-scrape-*` units already on the box, with one deliberate
+difference — an irregular interval instead of a fixed clock time.
+
+---
+
+## How it works
+
+```
+fb-scrape.timer  ──fires every 25-35 min──▶  fb-scrape.service
+                                                    │
+                                          tasks.py all
+                                                    │
+                                     ┌──────────────┴──────────────┐
+                                     │   takes the scrape lock     │
+                                     └──────────────┬──────────────┘
+                                                    │
+                    1. sweep     reads /cars + /locations, searches Facebook
+                    2. enrich    fills in description, odometer, photos
+                    3. match     re-scores every listing against the taxonomy
+```
+
+Everything runs **outside gunicorn** as a short-lived process. The web app never
+scrapes; it only reads the database and, when you press *Scrape now*, launches
+this same `tasks.py` as a detached subprocess. One code path, whether the
+trigger was a timer or a button.
+
+### What gets scraped is configured in the browser, not here
+
+This is the part worth internalising: **the units contain no cars, no search
+terms and no locations.** Every run reads them from the database:
+
+| Page | Supplies |
+|---|---|
+| `/facebook/cars` | Which models are enabled, each one's search term, price bounds, match thresholds and **priority** |
+| `/facebook/locations` | Which anchors are enabled and their radius |
+
+Add a Nissan Patrol on the Cars page and the next run picks it up. No file edit,
+no `daemon-reload`, no restart. Disable a model and it stops being searched.
+That's why there is nothing to keep in sync between the UI and the server.
+
+### Why the interval is irregular
+
+`OnUnitInactiveSec=25min` + `RandomizedDelaySec=10min` gives a real gap of
+**25-35 minutes, measured from when the previous run finished**.
+
+- *From the finish, not the start* — a slow run (waiting on the lock, or a
+  deliberate backfill) can never queue up behind itself.
+- *Jittered* — a perfectly regular request pattern is a poor look from a
+  personal account, and it stops this firing in lockstep with the
+  `ct-scrape-*` timers on the same box every half hour.
+
+### One writer, always
+
+Every scrape takes an exclusive lock on `instance/scrape.lock` before touching
+the database. The timer, the *Scrape now* button and a manual `tasks.py` run all
+go through it, so two writers on the shared SQLite file is structurally
+impossible. If a run starts while another is going, it waits rather than
+corrupting anything — you'll see `waiting for scrape lock` in the log.
+
+### The round-robin, and why a run doesn't scrape everything
+
+The sweep grid is *enabled models × enabled anchors*. Five models over twelve
+anchors is 60 pairs; thirty models is 360, which no 30-minute cadence can cover.
+
+So a run scans the **stalest `FB_SWEEP_BUDGET` pairs** and stamps them. Every
+pair comes round in rotation, and adding models stretches the revisit interval
+smoothly instead of overrunning the schedule.
+
+```
+full cycle ≈ (pairs ÷ FB_SWEEP_BUDGET) × 30 min
+```
+
+At the defaults, 360 pairs cycle about every 3 hours. If one car needs checking
+more often than the rotation allows, raise **its priority** on the Cars page —
+that weights the staleness sort — rather than raising the budget for everything.
+
+---
+
+## First-time setup
+
+```bash
+cd ~/Documents/projects/portal
+VENV=~/Documents/projects/portal/venv          # or .venv — check which you have
+
+# 1. Dependencies (adds playwright + rapidfuzz to the shared portal venv).
+"$VENV/bin/pip" install -r requirements.txt
+
+# 2. Chromium, for capturing Facebook's GraphQL credentials. ~400MB, one-off.
+#    It runs only when credentials go stale, never per search.
+"$VENV/bin/playwright" install chromium
+sudo "$VENV/bin/playwright" install-deps chromium     # shared libs, on a bare server
+
+cd apps/facebook_scraper
+
+# 3. Log in ONCE, by hand. This opens a real browser window, so it needs a
+#    desktop session — do it over VNC/X-forwarding, or run init_session.py on
+#    Windows and copy instance/storage_state.json to nexus.
+"$VENV/bin/python" init_session.py
+
+# 4. Anchors + a starter taxonomy (idempotent; skip if you'll add cars in the UI).
+"$VENV/bin/python" seed.py
+
+# 5. Capture credentials, then smoke-test ONE pair before enabling the timer.
+"$VENV/bin/python" tasks.py bootstrap
+"$VENV/bin/python" tasks.py all --limit 1
+sqlite3 instance/marketplace.db "PRAGMA integrity_check;"      # expect: ok
+```
+
+If a run logs `filelock is not installed — refusing to scrape`, step 1 didn't
+take. That guard is deliberate: it fails closed rather than risk two writers.
+
+## Install the units
+
+```bash
+cd ~/Documents/projects/portal/apps/facebook_scraper/deploy
+
+# Edit User=, WorkingDirectory= and ExecStart= first if your user or paths
+# differ from billinghm / the paths above.
+sudo cp fb-scrape.service fb-scrape.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now fb-scrape.timer
+```
+
+Note you enable the **timer**, not the service. The service is oneshot; enabling
+it would try to run it at boot and leave it "failed" afterwards.
+
+## Verify
+
+```bash
+systemctl list-timers fb-scrape.timer --all     # armed, with a next-fire time
+sudo systemctl start fb-scrape.service          # fire one now, don't wait
+journalctl -u fb-scrape.service -n 50 --no-pager
+tail -f logs/app.log                            # same log the web app writes
+```
+
+A healthy run looks like:
+
+```
+Job 'all' (scheduled) waiting for scrape lock...
+Sweeping 60 of 360 pairs (budget 60)
+  Toyota Hilux  @ Cairns   193 seen, 193 new
+Sweep complete: 60 pairs, 1204 seen, 87 new
+Enriching 40 listings (budget 40)
+Matching rebuild complete: {'auto_matched': 71, 'review_pending': 2, ...}
+```
+
+---
+
+## Tuning
+
+Everything is an environment variable, set per-unit in `fb-scrape.service`.
+Changing one needs `sudo systemctl daemon-reload`.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `FB_SWEEP_BUDGET` | 60 | Pairs scanned per run. **The main dial.** |
+| `FB_DETAIL_BUDGET` | 40 | Listings enriched per run. One request each. |
+| `FB_MIN_INTERVAL` | 1.5 | Seconds between requests. |
+| `FB_LOOKBACK_PAGES` | 0 | 0 = stop at the first page with nothing new. N forces N pages, for a backfill. |
+| `FB_MAX_PAGES` | 10 | Hard ceiling per search. |
+| `FB_MATCH_THRESHOLD` | 90 | Auto-assign at or above this score. |
+| `FB_REVIEW_THRESHOLD` | 80 | Send to the review queue at or above this score. |
+
+Thresholds are also settable **per model** on the Cars page, which is usually
+what you want — the env vars are only the fallback default.
+
+## Other commands
+
+```bash
+"$VENV/bin/python" tasks.py search              # sweep + match, skip enrichment
+"$VENV/bin/python" tasks.py detail              # enrich the backlog + match
+"$VENV/bin/python" tasks.py rematch             # re-classify only, no network
+"$VENV/bin/python" tasks.py bootstrap           # force a credential recapture
+"$VENV/bin/python" tasks.py purge-unmatched     # dry run: count listings matching no model
+"$VENV/bin/python" tasks.py purge-unmatched --yes   # actually delete them
+"$VENV/bin/python" tasks.py wait-idle           # block until no scrape is running
+```
+
+`wait-idle` is what a deploy script should call before pulling code, so a
+`git pull` never lands mid-scrape.
+
+---
+
+## Troubleshooting
+
+**`filelock is not installed — refusing to scrape`**
+Dependencies didn't install into the venv the unit uses. Re-run step 1 against
+the same venv as `ExecStart`.
+
+**Runs log a login redirect, or every search fails**
+The Facebook session expired. Re-run `init_session.py`. Sessions last months;
+if this happens weekly, the account is probably being challenged — check it by
+logging in normally.
+
+**`recapturing once` occasionally**
+Normal. Facebook rotates its GraphQL query ids and the client notices, captures
+a fresh one and carries on. A recapture cooldown means it can happen at most
+once every 10 minutes no matter how many searches fail.
+
+**`recapturing once` on every single run**
+Not normal. Either the session has expired (above), or Facebook changed the
+search request shape. Check `instance/sample_search_response.json` — it holds
+the last real response body, including error pages.
+
+**A run takes far longer than 35 minutes**
+It's waiting on the lock, which means something else is still going. Check with
+`systemctl status fb-scrape.service` and look for `waiting for scrape lock`. If
+nothing is actually running, delete `instance/scrape.lock`.
+
+**Everything suddenly shows as unmatched**
+A brand or model was deleted on the Cars page. Deleting a brand cascades to its
+models and unassigns every listing that matched them — the listings are still
+there. Re-add the brand and run `tasks.py rematch`. The *Delete all unmatched*
+button refuses to fire when it would remove more than 80% of the database, for
+exactly this reason.
+
+**Disk filling up**
+`static/listing_photos/` grows ~30-60KB per listing. `tasks.py purge-unmatched
+--yes` removes junk listings and their images together. SQLite's WAL can also
+hold tens of MB after a large delete — reclaim it with:
+
+```bash
+sqlite3 instance/marketplace.db "PRAGMA wal_checkpoint(TRUNCATE); VACUUM;"
+```
+
+---
+
+## Notes
+
+- **Use a dedicated Facebook account.** Scraping Marketplace breaches
+  Facebook's terms; the realistic consequence is the account being restricted.
+- **nginx serves the images** on nexus, not Flask — `static/listing_photos/` is
+  under the blueprint's static folder for exactly that reason.
+- **Don't double-schedule.** Scraping lives only in this timer and the dashboard
+  button. Any leftover cron entry would fight the same lock.
+- **`instance/` and `static/listing_photos/` are gitignored**, so a `git pull`
+  never touches the live database, the session cookies or the cached images.

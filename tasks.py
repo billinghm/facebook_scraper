@@ -1,0 +1,120 @@
+"""CLI entry point for scheduled / manual scrapes.
+
+Runs one named pipeline as a standalone process — OUTSIDE gunicorn/gevent —
+under the shared cross-process lock in runner.py. Used by the systemd timers on
+the server, and launched as a detached subprocess by the dashboard buttons.
+
+Works whether invoked by absolute path (``python tasks.py all``, how systemd
+calls it) or as a module (``python -m facebook_scraper.tasks all``).
+
+Usage:
+    python tasks.py all              # sweep + enrich + match  (what the timers run)
+    python tasks.py search           # sweep + match only
+    python tasks.py detail           # enrich + match only
+    python tasks.py rematch          # re-classify, no network
+    python tasks.py bootstrap        # (re)capture the GraphQL credentials
+    python tasks.py all --manual     # also clears the dashboard marker
+    python tasks.py all --limit 1    # scan a single pair, for a first smoke test
+    python tasks.py purge-unmatched  # delete listings that match no model (dry run)
+    python tasks.py purge-unmatched --yes    # actually delete them
+    python tasks.py wait-idle        # block until no scrape is running, then exit
+"""
+import os
+import sys
+
+# Put apps/ on sys.path so `facebook_scraper` imports whether run standalone or
+# from within the portal tree (same trick as app.py).
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from facebook_scraper.logging_setup import logger
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+
+    source = "scheduled"
+    if "--manual" in argv:
+        argv.remove("--manual")
+        source = "manual"
+
+    # --limit N caps the sweep budget for this run. The reason it's an env var
+    # rather than a parameter: the budget is read at import time by search.py,
+    # and every entry point should honour the same knob.
+    if "--limit" in argv:
+        i = argv.index("--limit")
+        try:
+            os.environ["FB_SWEEP_BUDGET"] = str(int(argv[i + 1]))
+            del argv[i:i + 2]
+        except (IndexError, ValueError):
+            logger.error("--limit needs a number, e.g. --limit 1")
+            return 2
+
+    cmd = argv[0] if argv else "all"
+
+    # wait-idle deliberately does NOT build the Flask app or touch the DB.
+    if cmd == "wait-idle":
+        from facebook_scraper.runner import wait_until_idle
+        return 0 if wait_until_idle() else 1
+
+    # Credential capture needs no app context or DB either. Exposed here rather
+    # than as `python -m ...` because that only resolves when the *parent*
+    # directory is the working directory, which is a trap.
+    if cmd == "bootstrap":
+        from facebook_scraper.scrapers.bootstrap import main as run_bootstrap
+        return run_bootstrap()
+
+    # Bring an existing database up to date with columns added since it was
+    # created. Runs automatically on app startup; exposed here for the server,
+    # where the portal's own app.py is what boots the database.
+    if cmd == "migrate":
+        from facebook_scraper.app import app
+        from facebook_scraper.models import ensure_schema
+        with app.app_context():
+            applied = ensure_schema()
+        print(f"Added: {', '.join(applied)}" if applied else "Schema already up to date.")
+        return 0
+
+    # Deletion is the one irreversible thing here, so it reports first and acts
+    # only when explicitly told to.
+    if cmd == "purge-unmatched":
+        from facebook_scraper.app import app
+        from facebook_scraper.db_instance import db
+        from facebook_scraper.models import Listing
+        from facebook_scraper.routes import unassigned_filter
+        from facebook_scraper.scrapers.images import delete_images
+
+        with app.app_context():
+            doomed = unassigned_filter(Listing.query).all()
+            pending = Listing.query.filter_by(review_state="pending").count()
+            print(f"{len(doomed)} unmatched listing(s) would be deleted "
+                  f"({pending} awaiting review are excluded).")
+            if "--yes" not in argv:
+                print("Dry run. Re-run with --yes to delete.")
+                return 0
+
+            paths = [l.thumbnail_path for l in doomed]
+            for listing in doomed:
+                paths.extend(p.local_path for p in listing.photos)
+                db.session.delete(listing)
+            db.session.commit()
+            files = delete_images(paths)
+            print(f"Deleted {len(doomed)} listing(s) and {files} cached image(s).")
+        return 0
+
+    from facebook_scraper.runner import JOBS, run_job
+    if cmd not in JOBS:
+        logger.error("Unknown command '%s'. Valid: %s, wait-idle", cmd, ", ".join(JOBS))
+        return 2
+
+    # Build the app (and DB) only for a real run.
+    from facebook_scraper.app import app
+    with app.app_context():
+        result = run_job(cmd, source=source)
+
+    # Non-zero exit on failure so systemd marks the unit failed (visible in
+    # `systemctl status` / journalctl).
+    return 0 if result.get("success") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
