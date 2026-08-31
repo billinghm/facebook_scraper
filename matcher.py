@@ -55,15 +55,23 @@ from .models import (CarModel, CategoryExclusion, Listing, PartTerm,
 NEGATIVE_THRESHOLD = 90.0
 
 _MY_CODE = re.compile(r"\bmy\s?\d{2,4}\b")     # "MY15", "MY 2015" build codes
+# Apostrophes are DELETED, not spaced. Every other punctuation mark separates
+# words, but an apostrophe sits inside one: spacing it turns "won't" into the
+# tokens ["won", "t"], and that stray "t" then has to find a match of its own.
+# "won't start" scored 40 against "wont start" — the same phrase, spelled the
+# way half of Marketplace spells it. Both curly and straight forms, because
+# phones autocorrect to the curly one.
+_APOSTROPHE = re.compile(r"[’ʼ']")
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")
 _WHITESPACE = re.compile(r"\s+")
 
 
 def normalize(text: str | None) -> str:
-    """Lowercase, drop build codes, reduce punctuation to spaces."""
+    """Lowercase, drop build codes, drop apostrophes, punctuation to spaces."""
     if not text:
         return ""
     out = _MY_CODE.sub(" ", text.lower())
+    out = _APOSTROPHE.sub("", out)
     out = _NON_ALNUM.sub(" ", out)
     return _WHITESPACE.sub(" ", out).strip()
 
