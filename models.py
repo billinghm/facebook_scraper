@@ -35,6 +35,53 @@ def utcnow() -> datetime:
 _ADDED_COLUMNS = [
     ("car_model", "aliases", "TEXT DEFAULT ''"),
     ("car_model", "search_with_brand", "BOOLEAN DEFAULT 1"),
+    ("listing", "is_part", "BOOLEAN DEFAULT 0"),
+]
+
+# Seed dictionary for the parts/car split, loadable from the Cars page.
+#
+# Chosen for PRECISION, not coverage. The obvious nouns are traps: "door"
+# appears in "4 door sedan", "turbo" in "GTR Turbo", "wheel" in "alloy wheels
+# included", "seat" in "leather seats", "engine" in "engine rebuilt" — all
+# whole cars. So bare nouns are avoided in favour of compounds that essentially
+# only occur when the item IS the part. Edit the list in the UI; a term that
+# turns out to over-fire is one click to remove.
+DEFAULT_PART_TERMS = [
+    # Explicitly-parts listings. Note what's NOT here: "wrecking", "wrecker",
+    # "dismantling", "part out". A car being wrecked is still a whole car you
+    # could buy — those belong in the car category, not the parts one.
+    # Bare "parts" and "cluster" earn their place: "R33 Skyline Parts" and
+    # "R33 gtst cluster" are both obviously parts listings, and neither word
+    # shows up in a whole-car title the way "door" or "turbo" does.
+    "parts", "parts only", "parts available", "spare parts", "cluster",
+    # body panels
+    "bumper", "bumper bar", "bonnet", "guard", "quarter panel", "tailgate",
+    "boot lid", "door skin", "door trim", "door handle", "door card",
+    "grille", "spoiler", "side skirt", "mud flap", "wheel arch",
+    # glass + lights
+    "windscreen", "window regulator", "quarter glass", "headlight", "head light",
+    "tail light", "taillight", "indicator lens", "fog light", "light surround",
+    # interior
+    "front seats", "rear seats", "seat rail", "dash pad", "dashboard trim",
+    "steering wheel", "gear knob", "gear shifter", "centre console",
+    "instrument cluster", "gauge cluster", "roof lining", "headliner",
+    "seat belt", "sun visor", "floor mats", "boot liner",
+    # engine + driveline
+    "engine only", "gearbox only", "cylinder head", "engine block", "sump",
+    "timing belt", "timing chain", "head gasket", "inlet manifold",
+    "exhaust manifold", "turbo charger", "turbocharger", "intercooler",
+    "radiator", "alternator", "starter motor", "fuel pump", "injectors",
+    "coil pack", "coil packs", "spark plugs", "throttle body", "wiring loom",
+    "engine loom", "ecu", "clutch kit", "flywheel", "tail shaft", "drive shaft",
+    "cv joint", "differential", "diff centre", "transfer case",
+    # suspension, brakes, wheels
+    "shock absorber", "shock absorbers", "strut assembly", "coilover",
+    "coilovers", "control arm", "sway bar", "leaf spring", "brake caliper",
+    "brake rotor", "brake disc", "brake pads", "wheel bearing", "hub assembly",
+    "rims", "mag wheels", "tyres", "tires", "spare wheel", "beadlock",
+    # accessories / misc
+    "roof rack", "tow bar", "bull bar", "nudge bar", "seat covers",
+    "floor liner", "car cover", "number plate", "key fob", "badge set",
 ]
 
 
@@ -207,6 +254,28 @@ class CarModel(db.Model):
         return f"<CarModel {self.display_name}>"
 
 
+class PartTerm(db.Model):
+    """A phrase that means the listing is a PART, not a whole car.
+
+    Global rather than per-model: a bumper is a bumper whichever car it came
+    off, and maintaining the same fifty phrases on every model would be absurd.
+
+    Matched against the **title only**. Descriptions are useless for this — a
+    genuine car listing routinely says "new brake pads, recent timing belt",
+    and scoring that as a part would hide the car. A seller putting the part
+    name in the title is the actual signal.
+    """
+    __bind_key__ = BIND_KEY
+
+    id = db.Column(db.Integer, primary_key=True)
+    term = db.Column(db.String, nullable=False, unique=True)
+    enabled = db.Column(db.Boolean, nullable=False, default=True)
+    created_at = db.Column(db.DateTime, default=utcnow)
+
+    def __repr__(self):
+        return f"<PartTerm {self.term}>"
+
+
 class ModelKeyword(db.Model):
     """A phrase that identifies (or disqualifies) a listing for its model.
 
@@ -342,6 +411,11 @@ class Listing(db.Model):
         db.Integer, db.ForeignKey("car_model.id", ondelete="SET NULL")
     )
 
+    # True when the TITLE names a car part — a bumper, a coil pack, a set of
+    # rims. Orthogonal to car_model_id: "Nissan R33 Skyline Parts" is both a
+    # part AND an R33, which is exactly how you'd want to browse it.
+    is_part = db.Column(db.Boolean, nullable=False, default=False, index=True)
+
     # ── Pipeline state ──
     first_seen_at = db.Column(db.DateTime, default=utcnow, index=True)
     last_seen_at = db.Column(db.DateTime, default=utcnow)
@@ -417,8 +491,17 @@ class Listing(db.Model):
 
     @property
     def age_days(self) -> int | None:
+        """Best-effort age: how long since the seller listed it, falling back to
+        when we first saw it."""
         ref = self.posted_at or self.first_seen_at
         return (utcnow() - ref).days if ref else None
+
+    @property
+    def listed_days_ago(self) -> int | None:
+        """Age according to the SELLER's listing date. None until the listing
+        has been enriched — deliberately not falling back to first_seen_at, so
+        the UI can say "found" rather than implying a date it doesn't have."""
+        return (utcnow() - self.posted_at).days if self.posted_at else None
 
     @property
     def price_drop_summary(self) -> str | None:

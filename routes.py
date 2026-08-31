@@ -6,7 +6,8 @@ from . import facebook_bp
 from .db_instance import db
 from .logging_setup import logger
 from .matcher import normalize, score_title
-from .models import CarBrand, CarModel, Listing, ModelKeyword, SearchLocation
+from .models import (DEFAULT_PART_TERMS, CarBrand, CarModel, Listing, ModelKeyword,
+                     PartTerm, SearchLocation)
 from .refresh import get_status, start_refresh
 
 
@@ -40,8 +41,12 @@ def _brand_tree_context() -> dict:
         .join(Listing, Listing.car_model_id == CarModel.id)
         .group_by(CarModel.brand_id).all()
     )
-    return {"brands": brands, "match_counts": counts,
-            "brand_listing_counts": brand_counts}
+    return {
+        "brands": brands, "match_counts": counts,
+        "brand_listing_counts": brand_counts,
+        "part_terms": PartTerm.query.order_by(PartTerm.term).all(),
+        "part_count": Listing.query.filter(Listing.is_part.is_(True)).count(),
+    }
 
 
 def _render_brand_tree():
@@ -86,6 +91,11 @@ def unassigned_filter(query):
 _SORTS = {
     "newest":     lambda: Listing.first_seen_at.desc(),
     "oldest":     lambda: Listing.first_seen_at.asc(),
+    # When the SELLER listed it, not when we found it. Only known after detail
+    # enrichment, so un-enriched listings have no date and sort last rather
+    # than being silently mixed in with genuinely old ones.
+    "listed_new": lambda: Listing.posted_at.desc().nulls_last(),
+    "listed_old": lambda: Listing.posted_at.asc().nulls_last(),
     "price_asc":  lambda: Listing.price_amount.asc().nulls_last(),
     "price_desc": lambda: Listing.price_amount.desc().nulls_last(),
     "km_asc":     lambda: Listing.odometer_km.asc().nulls_last(),
@@ -104,7 +114,13 @@ def _listing_filters() -> dict:
         "year_max":  request.args.get("year_max", type=int),
         "km_max":    request.args.get("km_max", type=int),
         "state":     (request.args.get("state") or "").strip(),
-        "status":    request.args.get("status") or "active",
+        # all | car | part — parts are kept and browsable, just separable.
+        "kind":      request.args.get("kind") or "all",
+        # Default to classified listings only. A search for "mx-5" drags back
+        # tyres, lock kits and beadlocks; those are kept (a later keyword can
+        # still reclaim them on a rematch) but they are not what this page is
+        # for — it shows cars that resolved to something you're hunting.
+        "status":    request.args.get("status") or "matched",
         "sort":      request.args.get("sort") or "newest",
     }
 
@@ -113,7 +129,10 @@ def _listings_context() -> dict:
     f = _listing_filters()
     query = Listing.query.options(joinedload(Listing.car_model).joinedload(CarModel.brand))
 
-    if f["status"] == "active":
+    if f["status"] == "matched":
+        query = query.filter(Listing.car_model_id.isnot(None),
+                             Listing.is_active.is_(True), Listing.is_sold.is_(False))
+    elif f["status"] == "active":
         query = query.filter(Listing.is_active.is_(True), Listing.is_sold.is_(False))
     elif f["status"] == "sold":
         query = query.filter(db.or_(Listing.is_sold.is_(True), Listing.is_active.is_(False)))
@@ -142,6 +161,10 @@ def _listings_context() -> dict:
         query = query.filter(Listing.odometer_km <= f["km_max"])
     if f["state"]:
         query = query.filter(Listing.location_state == f["state"])
+    if f["kind"] == "car":
+        query = query.filter(Listing.is_part.is_(False))
+    elif f["kind"] == "part":
+        query = query.filter(Listing.is_part.is_(True))
 
     query = query.order_by(_SORTS.get(f["sort"], _SORTS["newest"])())
     pagination = query.paginate(page=request.args.get("page", 1, type=int),
@@ -150,8 +173,16 @@ def _listings_context() -> dict:
     states = [s for (s,) in db.session.query(Listing.location_state)
               .filter(Listing.location_state.isnot(None))
               .distinct().order_by(Listing.location_state)]
+
+    # Sorting by the seller's listing date is only meaningful once listings have
+    # been enriched — before that the column is NULL. Count how many are missing
+    # so the page can say so, instead of looking broken.
+    undated = 0
+    if f["sort"].startswith("listed"):
+        undated = query.filter(Listing.posted_at.is_(None)).count()
+
     return {
-        "pagination": pagination, "filters": f, "states": states,
+        "pagination": pagination, "filters": f, "states": states, "undated": undated,
         "brands": CarBrand.query.order_by(CarBrand.name).all(),
         "models": (CarModel.query.options(joinedload(CarModel.brand))
                    .order_by(CarModel.name).all()),
@@ -411,6 +442,42 @@ def keyword_delete(keyword_id):
         db.session.delete(keyword)
         db.session.commit()
     return _render_brand_tree()
+
+
+# ── Parts dictionary (global, not per-model) ──────────────────────────────────
+@facebook_bp.route("/cars/parts/load-defaults", methods=["POST"])
+def parts_load_defaults():
+    """Populate the dictionary with the built-in phrase list. Additive — your
+    own terms are left alone, and re-running only fills gaps."""
+    existing = {t.term.lower() for t in PartTerm.query.all()}
+    added = 0
+    for term in DEFAULT_PART_TERMS:
+        if term.lower() not in existing:
+            db.session.add(PartTerm(term=term, enabled=True))
+            existing.add(term.lower())
+            added += 1
+    db.session.commit()
+    flash(f"Loaded {added} part term{'' if added == 1 else 's'}. "
+          f"Run a rematch to sort existing listings into cars and parts.", "info")
+    return redirect(url_for("facebook.cars"))
+
+
+@facebook_bp.route("/cars/parts/add", methods=["POST"])
+def part_term_add():
+    term = (request.form.get("term") or "").strip()
+    if term and not PartTerm.query.filter(func.lower(PartTerm.term) == term.lower()).first():
+        db.session.add(PartTerm(term=term, enabled=True))
+        db.session.commit()
+    return redirect(url_for("facebook.cars"))
+
+
+@facebook_bp.route("/cars/parts/<int:term_id>/delete", methods=["POST"])
+def part_term_delete(term_id):
+    term = db.session.get(PartTerm, term_id)
+    if term:
+        db.session.delete(term)
+        db.session.commit()
+    return redirect(url_for("facebook.cars"))
 
 
 @facebook_bp.route("/cars/rematch", methods=["POST"])

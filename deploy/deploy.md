@@ -174,8 +174,8 @@ what you want — the env vars are only the fallback default.
 "$VENV/bin/python" tasks.py detail              # enrich the backlog + match
 "$VENV/bin/python" tasks.py rematch             # re-classify only, no network
 "$VENV/bin/python" tasks.py bootstrap           # force a credential recapture
-"$VENV/bin/python" tasks.py purge-unmatched     # dry run: count listings matching no model
-"$VENV/bin/python" tasks.py purge-unmatched --yes   # actually delete them
+"$VENV/bin/python" tasks.py purge-unmatched         # dry run: count listings matching no model
+"$VENV/bin/python" tasks.py purge-unmatched --yes   # delete them — disk reclamation only
 "$VENV/bin/python" tasks.py wait-idle           # block until no scrape is running
 ```
 

@@ -25,6 +25,22 @@
     }
     .tag-input .tag-entry::placeholder { color: var(--text-muted); font-size: .76rem; }
     .tag-preview { font-size: .7rem; }
+
+    /* Collapsed: one row, showing only the newest tag plus a count. Without
+       this the box grows a row per tag and shoves the whole form around. */
+    .tag-input.is-collapsed { flex-wrap: nowrap; overflow: hidden; }
+    .tag-input.is-collapsed .chip { flex: 0 1 auto; min-width: 0; }
+    .tag-input.is-collapsed .chip > span {
+        overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .tag-input.is-collapsed .tag-entry { display: none; }
+    .tag-more {
+        font-family: var(--font-mono); font-size: .7rem; white-space: nowrap;
+        color: var(--text-secondary); background: var(--bg-inset);
+        border: 1px solid var(--border); border-radius: 999px;
+        padding: .1rem .4rem; margin-left: auto; cursor: pointer;
+    }
+    .tag-input.is-collapsed:hover { border-color: var(--fb-blue); }
 </style>
 {% endblock %}
 
@@ -62,6 +78,59 @@
                     </div>
                 </form>
                 <div id="test-results"></div>
+            </div>
+        </div>
+
+        <!-- ── Parts dictionary ────────────────────────────────────────── -->
+        <div class="fb-card mt-3">
+            <div class="fb-card-header">
+                <h2 class="fb-card-title"><i class="bi bi-nut me-1"></i>Parts dictionary</h2>
+                <span class="mono text-dim" style="font-size:.72rem;">{{ part_count }} tagged</span>
+            </div>
+            <div class="fb-card-body">
+                <p class="text-dim mb-2" style="font-size:.78rem;">
+                    Phrases that mean a listing is a <strong>part</strong>, not a car. Shared by
+                    every model — a bumper is a bumper whatever it came off. Matched against the
+                    <strong>title only</strong>: real car listings mention "new brake pads" in the
+                    description all the time, and scoring that would hide the car.
+                </p>
+
+                {% if not part_terms %}
+                    <form method="post" action="{{ url_for('facebook.parts_load_defaults') }}">
+                        <button class="btn btn-fb w-100" type="submit">
+                            <i class="bi bi-download me-1"></i>Load the default dictionary
+                        </button>
+                    </form>
+                    <p class="text-faint mb-0 mt-2" style="font-size:.73rem;">
+                        ~110 phrases covering panels, glass, interior, driveline, suspension and
+                        wheels. Deliberately specific — "door trim" not "door", since plenty of
+                        cars are sold as a "4 door".
+                    </p>
+                {% else %}
+                    <div class="mb-2" style="max-height:190px;overflow-y:auto;">
+                        {% for t in part_terms %}
+                            <span class="chip chip-neg">
+                                {{ t.term }}
+                                <button class="btn-icon" type="button"
+                                        onclick="document.getElementById('del-part-{{ t.id }}').submit();">
+                                    <i class="bi bi-x"></i>
+                                </button>
+                            </span>
+                            <form id="del-part-{{ t.id }}" method="post" class="d-none"
+                                  action="{{ url_for('facebook.part_term_delete', term_id=t.id) }}"></form>
+                        {% endfor %}
+                    </div>
+                    <form class="d-flex gap-1" method="post" action="{{ url_for('facebook.part_term_add') }}">
+                        <input class="form-control form-control-sm" name="term" required
+                               placeholder="add a phrase, e.g. tail shaft">
+                        <button class="btn btn-soft btn-sm" type="submit">Add</button>
+                    </form>
+                    <form method="post" action="{{ url_for('facebook.parts_load_defaults') }}" class="mt-2">
+                        <button class="btn btn-soft btn-sm w-100" type="submit">
+                            Top up from defaults ({{ part_terms|length }} loaded)
+                        </button>
+                    </form>
+                {% endif %}
             </div>
         </div>
     </div>
@@ -163,12 +232,26 @@
             render();
         }
 
+        let expanded = false;
+
         function render() {
-            box.querySelectorAll('.chip').forEach(c => c.remove());
-            read().forEach((tag, i) => {
+            box.querySelectorAll('.chip, .tag-more').forEach(c => c.remove());
+            const tags = read();
+
+            // Collapsed shows only the NEWEST tag — the one just typed — plus a
+            // count. Expanding is what the whole row is for, so any click works.
+            const collapsed = !expanded && tags.length > 0;
+            box.classList.toggle('is-collapsed', collapsed);
+            const visible = collapsed ? tags.slice(-1) : tags;
+            const offset = collapsed ? tags.length - 1 : 0;
+
+            visible.forEach((tag, i) => {
+                const idx = offset + i;
                 const chip = document.createElement('span');
                 chip.className = 'chip ' + tone;
-                chip.textContent = tag;
+                const label = document.createElement('span');
+                label.textContent = tag;
+                chip.appendChild(label);
                 const x = document.createElement('button');
                 x.type = 'button';
                 x.className = 'btn-icon';
@@ -176,12 +259,27 @@
                 x.title = 'Remove';
                 x.addEventListener('click', e => {
                     e.stopPropagation();
-                    const tags = read(); tags.splice(i, 1); write(tags);
+                    const t = read(); t.splice(idx, 1); write(t);
                 });
                 chip.appendChild(x);
                 box.insertBefore(chip, entry);
             });
+
+            if (collapsed) {
+                const more = document.createElement('span');
+                more.className = 'tag-more';
+                more.textContent = tags.length > 1 ? '+' + (tags.length - 1) + ' more' : 'edit';
+                more.title = tags.join(', ');
+                box.insertBefore(more, entry);
+            }
             if (box.dataset.preview) refreshPreview();
+        }
+
+        function setExpanded(on) {
+            if (expanded === on) return;
+            expanded = on;
+            render();
+            if (on) entry.focus();
         }
 
         function refreshPreview() {
@@ -212,11 +310,21 @@
                 commit();
             } else if (e.key === 'Backspace' && !entry.value) {
                 const tags = read(); tags.pop(); write(tags);
+            } else if (e.key === 'Escape') {
+                setExpanded(false);
+                entry.blur();
             }
         });
         // Typing a tag and clicking Save straight away should keep the tag.
         entry.addEventListener('blur', commit);
-        box.addEventListener('click', () => entry.focus());
+        box.addEventListener('click', () => setExpanded(true));
+
+        // Collapse again once focus leaves the box entirely. Checked on the
+        // next tick because at mousedown time focus hasn't moved yet, and a
+        // click on a chip's × would otherwise collapse before it registers.
+        document.addEventListener('mousedown', e => {
+            if (expanded && !box.contains(e.target)) setExpanded(false);
+        });
 
         const form = box.closest('form');
         if (form) form.addEventListener('change', e => {

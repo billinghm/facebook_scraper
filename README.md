@@ -106,12 +106,18 @@ it now:
   decides how a listing is described to a model.
 
 Listings that disappear flip `is_active` rather than being removed, because a
-sold car is still evidence of what the market did. The one exception is
-deliberate: *Delete all unmatched* on the listings grid (and `tasks.py
-purge-unmatched`) drops rows that matched no model at all, along with their
-cached images. It refuses to fire when that would remove more than 80% of the
-database — a near-total wipe almost always means a brand was deleted from the
-taxonomy, not that the data is junk.
+sold car is still evidence of what the market did.
+
+Searches also drag in tyres, beadlocks and lock kits. Those score below the
+review threshold, so the queue never asks about them — and the listings grid
+**defaults to classified listings only**, so they never clutter the main view
+either. They're still stored, deliberately: matching is a full rebuild, so
+adding a model or keyword later reclaims anything that turns out to matter.
+Deleting them would throw that away, and they'd be re-scraped within the hour
+regardless.
+
+`tasks.py purge-unmatched --yes` exists purely for reclaiming disk. It's not
+part of the normal workflow.
 
 ## Layout
 

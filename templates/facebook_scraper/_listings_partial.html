@@ -2,7 +2,8 @@
 {{ url_for('facebook.home', page=page, q=filters.q or None, model_id=filters.model_id,
            price_min=filters.price_min, price_max=filters.price_max,
            year_min=filters.year_min, year_max=filters.year_max, km_max=filters.km_max,
-           state=filters.state or None, status=filters.status, sort=filters.sort) }}
+           state=filters.state or None, status=filters.status, kind=filters.kind,
+           sort=filters.sort) }}
 {%- endmacro %}
 
 <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
@@ -13,23 +14,26 @@
 
     {# Deliberately only offered while you're looking at the unmatched set —
        deleting what you can see beats a button that acts on an unseen query. #}
-    {% if filters.status == 'unmatched' and pagination.total %}
-    <form method="post" action="{{ url_for('facebook.purge_unmatched') }}"
-          onsubmit="return confirm('Permanently delete {{ pagination.total }} unmatched listing(s) and their cached images?\n\nListings awaiting review are NOT affected.\n\nThis cannot be undone.');">
-        <button class="btn btn-soft btn-sm" type="submit" style="color:var(--fb-red);border-color:#FFCDC9;">
-            <i class="bi bi-trash me-1"></i>Delete all {{ pagination.total }} unmatched
-        </button>
-    </form>
-    {% endif %}
 </div>
+
+{% if undated %}
+<div class="fb-card mb-2"><div class="fb-card-body py-2 text-dim" style="font-size:.8rem;">
+    <i class="bi bi-clock-history me-1"></i>
+    <strong>{{ undated }}</strong> of these have no listing date yet and sort last — Facebook only
+    reveals it on the listing page, so it arrives with enrichment. Run
+    <span class="mono">tasks.py detail</span> (or wait for the scheduled runs) to fill them in.
+</div></div>
+{% endif %}
 
 {% if filters.status == 'unmatched' %}
 <div class="fb-card mb-2"><div class="fb-card-body py-2 text-dim" style="font-size:.8rem;">
     <i class="bi bi-info-circle me-1"></i>
-    Listings that matched no model in your taxonomy — usually cars you aren't hunting for.
-    Anything <a href="{{ url_for('facebook.review') }}">awaiting review</a> is excluded, and
-    adding a model or keyword under <a href="{{ url_for('facebook.cars') }}">Cars</a> will
-    reclaim the relevant ones on the next rematch.
+    Everything the searches dragged in that matched no model — parts, tyres, other cars.
+    They scored below the review threshold, so the
+    <a href="{{ url_for('facebook.review') }}">review queue</a> never asked about them, and they
+    stay off the main list. They're kept rather than deleted: add a model or keyword under
+    <a href="{{ url_for('facebook.cars') }}">Cars</a> and the next rematch reclaims any that
+    turn out to matter.
 </div></div>
 {% endif %}
 
@@ -73,7 +77,13 @@
                 <div class="text-dim" style="font-size:.76rem;">
                     {{ l.location_text or '—' }}
                     {% if l.odometer_km %} · {{ '{:,}'.format(l.odometer_km) }} km{% endif %}
-                    {% if l.age_days is not none %} · {{ l.age_days }}d ago{% endif %}
+                    {# "listed" is the seller's own date; "found" is only when we
+                       saw it, which can be far later. Don't conflate them. #}
+                    {% if l.listed_days_ago is not none %}
+                        · listed {{ l.listed_days_ago }}d ago
+                    {% elif l.age_days is not none %}
+                        · found {{ l.age_days }}d ago
+                    {% endif %}
                 </div>
                 {% if l.car_model %}
                     <span class="chip chip-pos mt-2">

@@ -209,9 +209,16 @@ def ensure_gallery(listing: Listing) -> int:
 
 def main() -> dict:
     """Enrich the newest un-enriched listings, up to the budget."""
+    # Classified listings first, newest within each group.
+    #
+    # The queue is dominated by junk the searches dragged in — 4,000 tyre and
+    # parts listings against a few hundred actual cars. Spending a 40-request
+    # budget on those means the cars you care about wait weeks for their
+    # description, odometer and listing date. `car_model_id IS NULL` sorts False
+    # (0) before True (1), so matched listings go first.
     pending = (Listing.query
                .filter(Listing.detail_fetched_at.is_(None), Listing.is_active.is_(True))
-               .order_by(Listing.first_seen_at.desc())
+               .order_by(Listing.car_model_id.is_(None), Listing.first_seen_at.desc())
                .limit(detail_budget()).all())
 
     stats = {"attempted": len(pending), "enriched": 0, "gone": 0, "missed": 0}

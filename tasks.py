@@ -15,8 +15,8 @@ Usage:
     python tasks.py bootstrap        # (re)capture the GraphQL credentials
     python tasks.py all --manual     # also clears the dashboard marker
     python tasks.py all --limit 1    # scan a single pair, for a first smoke test
-    python tasks.py purge-unmatched  # delete listings that match no model (dry run)
-    python tasks.py purge-unmatched --yes    # actually delete them
+    python tasks.py purge-unmatched         # dry run: count listings matching no model
+    python tasks.py purge-unmatched --yes   # delete them (disk reclamation only)
     python tasks.py wait-idle        # block until no scrape is running, then exit
 """
 import os

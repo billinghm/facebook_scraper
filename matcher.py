@@ -47,7 +47,7 @@ from sqlalchemy.orm import joinedload, selectinload
 
 from .db_instance import db
 from .logging_setup import logger
-from .models import CarModel, Listing
+from .models import CarModel, Listing, PartTerm
 
 # A negative keyword silently removes a listing from consideration, so it must
 # clear a high bar — a false exclusion loses a real car with no trace.
@@ -211,6 +211,35 @@ def score_text(text: str, index: list[ModelEntry]) -> list[Candidate]:
     return results
 
 
+# ── Parts vs whole cars ───────────────────────────────────────────────────────
+def build_part_index() -> list[tuple[str, list[str]]]:
+    """Enabled part phrases, pre-tokenised. Requires an app context."""
+    index = []
+    for row in PartTerm.query.filter(PartTerm.enabled.is_(True)).all():
+        norm = normalize(row.term)
+        if norm:
+            index.append((row.term, norm.split()))
+    return index
+
+
+def part_match(title: str, part_index: list[tuple[str, list[str]]]) -> str | None:
+    """The part phrase found in this TITLE, or None.
+
+    Title only, deliberately. A real car listing says "new brake pads, recent
+    timing belt" in its description all the time; scoring that would bury the
+    car. A seller who puts the part in the *title* is telling you what the item
+    is.
+    """
+    tokens = normalize(title).split()
+    if not tokens:
+        return None
+    token_set = frozenset(tokens)
+    for raw, toks in part_index:
+        if keyword_score(toks, tokens, token_set) >= NEGATIVE_THRESHOLD:
+            return raw
+    return None
+
+
 def listing_haystack(listing: Listing) -> str:
     """The text a listing is matched on.
 
@@ -244,14 +273,24 @@ def run_matching() -> dict:
       model there is genuinely something new to decide, so it re-queues.
     """
     index = build_index()
-    stats = {"scanned": 0, "manual_kept": 0, "auto_matched": 0,
-             "review_pending": 0, "dismissed_kept": 0, "unmatched": 0, "changed": 0}
+    part_index = build_part_index()
+    stats = {"scanned": 0, "manual_kept": 0, "auto_matched": 0, "review_pending": 0,
+             "dismissed_kept": 0, "unmatched": 0, "parts": 0, "changed": 0}
 
     if not index:
         logger.warning("run_matching: no enabled models in the taxonomy — nothing to match")
 
     for listing in Listing.query.all():
         stats["scanned"] += 1
+
+        # Part classification is independent of model matching and applies even
+        # to manually-assigned listings — a hand-filed "R33 front bumper" is
+        # still a bumper.
+        is_part = bool(part_index) and part_match(listing.title or "", part_index) is not None
+        if listing.is_part != is_part:
+            listing.is_part = is_part
+        if is_part:
+            stats["parts"] += 1
 
         if listing.match_source == "manual":
             stats["manual_kept"] += 1

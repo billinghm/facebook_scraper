@@ -4,7 +4,11 @@
 {% block content %}
 <div class="page-header">
     <h1>Listings</h1>
-    <p>Every car the sweep has found, Australia-wide, deduped by Facebook's own listing ID.</p>
+    <p>
+        Cars the sweep found and classified against your taxonomy, Australia-wide.
+        Searches also drag in tyres, parts and unrelated cars — those are kept but filtered
+        out of this view; switch <strong>Status</strong> to see them.
+    </p>
 </div>
 
 <div class="fb-card mb-3">
@@ -55,17 +59,28 @@
                 </select>
             </div>
             <div class="col-6 col-md-2 col-xl-1">
+                <label class="form-label">Type</label>
+                <select class="form-select form-select-sm" name="kind">
+                    <option value="all"  {{ 'selected' if filters.kind == 'all' }}>Cars + parts</option>
+                    <option value="car"  {{ 'selected' if filters.kind == 'car' }}>Cars only</option>
+                    <option value="part" {{ 'selected' if filters.kind == 'part' }}>Parts only</option>
+                </select>
+            </div>
+            <div class="col-6 col-md-2 col-xl-1">
                 <label class="form-label">Status</label>
                 <select class="form-select form-select-sm" name="status">
-                    <option value="active"    {{ 'selected' if filters.status == 'active' }}>Available</option>
+                    <option value="matched"   {{ 'selected' if filters.status == 'matched' }}>My cars</option>
+                    <option value="active"    {{ 'selected' if filters.status == 'active' }}>Everything available</option>
                     <option value="sold"      {{ 'selected' if filters.status == 'sold' }}>Gone / sold</option>
-                    <option value="unmatched" {{ 'selected' if filters.status == 'unmatched' }}>Unmatched</option>
+                    <option value="unmatched" {{ 'selected' if filters.status == 'unmatched' }}>Unmatched junk</option>
                     <option value="all"       {{ 'selected' if filters.status == 'all' }}>All</option>
                 </select>
             </div>
             <div class="col-6 col-md-3 col-xl-2">
                 <label class="form-label">Sort</label>
                 <select class="form-select form-select-sm" name="sort">
+                    <option value="listed_new" {{ 'selected' if filters.sort == 'listed_new' }}>Newest listed</option>
+                    <option value="listed_old" {{ 'selected' if filters.sort == 'listed_old' }}>Oldest listed</option>
                     <option value="newest"     {{ 'selected' if filters.sort == 'newest' }}>Newest found</option>
                     <option value="oldest"     {{ 'selected' if filters.sort == 'oldest' }}>Oldest found</option>
                     <option value="price_asc"  {{ 'selected' if filters.sort == 'price_asc' }}>Price: low to high</option>
