@@ -3,7 +3,7 @@
            price_min=filters.price_min, price_max=filters.price_max,
            year_min=filters.year_min, year_max=filters.year_max, km_max=filters.km_max,
            state=filters.state or None, status=filters.status, kind=filters.kind,
-           sort=filters.sort) }}
+           category_id=filters.category_id, sort=filters.sort) }}
 {%- endmacro %}
 
 <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-2">
@@ -91,6 +91,13 @@
                         {% if l.match_source == 'manual' %}<i class="bi bi-hand-index-thumb" title="assigned by hand"></i>{% endif %}
                     </span>
                 {% endif %}
+                {# Both axes are shown, because a listing genuinely can be an
+                   R33 AND a fixer AND a parts listing. #}
+                {% for c in l.categories %}
+                    <span class="chip chip-mute mt-2" style="background:var(--bg-inset);color:var(--text-secondary);">
+                        <i class="bi bi-collection me-1"></i>{{ c.name }}
+                    </span>
+                {% endfor %}
             </div>
         </a>
     </div>

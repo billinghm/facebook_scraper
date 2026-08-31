@@ -40,6 +40,51 @@ Both thresholds are per-model with global defaults. The review queue's
 *Add keyword + assign* action is what makes this converge: one added phrase and
 the next rebuild catches every similar listing by itself.
 
+## The second axis: categories
+
+Models answer *"is this a Camry?"*. That's the wrong question for the other half
+of the job — finding project cars to fix and flip, where you don't care which
+car it is so much as **what state it's in**. So there's a parallel axis:
+
+```
+Category (Fixer Cars)   $300–$8,000
+  ├─ searched + matched   "needs work", "no rego", "project car"     ← costs a slot
+  ├─ match only           "non runner", "blown head gasket", …       ← free
+  ├─ − negative           "wanted to buy"                            ← vetoes
+  └─ ⊘ exclusions         brand Nissan / model Skyline               ← the car-people tax
+```
+
+The two axes are orthogonal, and a listing can be on both — a Corolla that needs
+work is a Corolla *and* a fixer, and you want it under either. Four things
+differ from model matching, each for a reason:
+
+| | Models | Categories |
+|---|---|---|
+| Matched against | title + FB attributes | title **+ description** |
+| Negatives matched against | same text | **title only** |
+| Word locality | ignored | **enforced** |
+| Review queue | yes | no — it either fires or it doesn't |
+
+Descriptions matter here because "needs work, been sitting two years" is body
+text, where "drives better than a Corolla" is exactly why models ignore it.
+Negatives stay title-only because a veto silently loses a car: excluding
+"skyline" must not drop a Corolla whose description offers to swap for one.
+
+Locality is the subtle one. Model keywords are *names*, so "camry" and "v6"
+scattered through a title still describe one car. Category terms are *phrases*,
+where the words only mean anything together — `"no rego"` against **"no work
+needed, rego till 2027"** scores a perfect 100 on a per-token minimum, and means
+the opposite. So category phrases are scored inside a sliding window instead.
+
+The **search / match-only** split is the budget dial. A searched term costs one
+query at every anchor, every rotation; a match-only term is free and simply
+mines what the other searches already returned. Since matching is a full
+rebuild, adding a term **retroactively** claims listings you already have — a
+new category mines the database before it scrapes anything.
+
+Categories sweep on their own rotation with their own budget
+(`FB_CATEGORY_BUDGET`), so the two axes can never starve each other.
+
 Matching is a **full rebuild**, so editing a keyword can never leave a stale
 assignment behind. Two states deliberately survive a rebuild:
 
@@ -73,8 +118,11 @@ scrapers/bootstrap  Playwright, rarely   → instance/gql_session.json   (query 
 scrapers/gql_client plain HTTP, always   ← replays that captured request
 scrapers/search     budgeted sweep       → Listing rows (upsert on Facebook's own id)
 scrapers/detail     budgeted enrichment  → attributes, description, gallery
-matcher             full rebuild         → car_model_id / review queue
+matcher             full rebuild         → car_model_id / categories / review queue
 ```
+
+The sweep covers both axes — models × anchors and category terms × anchors — on
+separate rotations with separate budgets.
 
 Facebook rotates its GraphQL query ids constantly, so nothing is hardcoded:
 bootstrap captures a **real** request and the client replays it as a template,
@@ -124,7 +172,7 @@ part of the normal workflow.
 | Path | What |
 |---|---|
 | `models.py` | Schema + the LLM-facing render helpers |
-| `matcher.py` | Scoring and the full rebuild. Read the docstring for why it isn't `token_set_ratio` |
+| `matcher.py` | Scoring and the full rebuild, both axes. Read the docstring for why it isn't `token_set_ratio`, and `phrase_score` for why categories need locality |
 | `runner.py` | Single-writer job runner: file lock, status file, click coalescing |
 | `tasks.py` | CLI entry point for the timers and manual runs |
 | `scrapers/` | Session bootstrap, GraphQL client, sweep, enrichment, parsing |

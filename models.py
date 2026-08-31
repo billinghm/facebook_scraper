@@ -36,6 +36,7 @@ _ADDED_COLUMNS = [
     ("car_model", "aliases", "TEXT DEFAULT ''"),
     ("car_model", "search_with_brand", "BOOLEAN DEFAULT 1"),
     ("listing", "is_part", "BOOLEAN DEFAULT 0"),
+    ("listing", "found_via_category_id", "INTEGER"),
 ]
 
 # Seed dictionary for the parts/car split, loadable from the Cars page.
@@ -84,6 +85,56 @@ DEFAULT_PART_TERMS = [
     "floor liner", "car cover", "number plate", "key fob", "badge set",
 ]
 
+# Starter category, loadable from the Categories page. Mirrors
+# DEFAULT_PART_TERMS: opinionated, immediately useful, and one click to edit.
+#
+# The split between "search" and "match" is the budget decision. A searched term
+# buys a slot in the rotation at EVERY anchor, so only phrases sellers actually
+# put in a title are worth searching; the rest ride along for free and are
+# matched against listings the other searches already brought back.
+DEFAULT_CATEGORIES = [
+    {
+        "name": "Fixer Cars",
+        "notes": (
+            "Cars that need work and aren't inflated by enthusiast demand. "
+            "Use Exclusions to drop the brands and models that carry a hobby "
+            "premium — the point is a Corolla that needs a head gasket, not a "
+            "Skyline that needs one."
+        ),
+        # A floor as well as a ceiling: without one, "R.C CAR PROJECT" at $50
+        # is a perfectly good match for "project car".
+        "min_price": 300,
+        "max_price": 8000,
+        # Searched AND matched. Kept short on purpose: each of these costs a
+        # slot at every anchor, every rotation.
+        "search": [
+            "project car", "needs work", "mechanics special", "no rego",
+            "not running", "unregistered", "damaged car", "spares or repairs",
+        ],
+        # Match-only. Free, so be liberal — these mine the listings that the
+        # searches above (and every car-model sweep) already dragged in.
+        "match": [
+            "needs tlc", "unfinished project", "non runner", "non-runner",
+            "doesnt start", "does not start", "wont start", "will not start",
+            "doesnt run", "does not run", "not roadworthy", "no roadworthy",
+            "needs repair", "needs repairs", "needs fixing", "easy fix",
+            "blown motor", "blown engine", "blown head gasket", "engine trouble",
+            "gearbox trouble", "transmission trouble", "mechanical issue",
+            "mechanical issues", "hail damage", "hail damaged", "storm damage",
+            "repairable write off", "statutory write off", "written off",
+            "rebuildable", "restoration project", "barn find", "half finished",
+            "needs a mechanic", "handyman special", "as is where is",
+            "selling as is", "sold as is", "starts and runs rough",
+        ],
+        # Deliberately minimal. Which cars carry a hobby premium is a personal
+        # call, so that belongs in Exclusions (brand/model, which also catches
+        # the alias spellings) rather than being guessed here. These two are
+        # just listings that aren't a car for sale at all.
+        "negative": ["wanted to buy", "swap only"],
+    },
+]
+
+
 
 def ensure_schema() -> list[str]:
     """Idempotently add columns introduced after a database was first created.
@@ -91,6 +142,7 @@ def ensure_schema() -> list[str]:
     Called from app startup and `tasks.py migrate`. Returns what it added.
     """
     from sqlalchemy import inspect, text
+    from sqlalchemy.exc import OperationalError
 
     applied = []
     inspector = inspect(db.engine)
@@ -100,8 +152,14 @@ def ensure_schema() -> list[str]:
             continue        # create_all() will make it with the column present
         if column in {c["name"] for c in inspector.get_columns(table)}:
             continue
-        db.session.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
-        db.session.commit()
+        try:
+            db.session.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
+            db.session.commit()
+        except OperationalError:
+            # Another gunicorn worker won the race and added it first. Harmless:
+            # the column exists either way, which is all this function promises.
+            db.session.rollback()
+            continue
         applied.append(f"{table}.{column}")
     return applied
 
@@ -305,6 +363,169 @@ class ModelKeyword(db.Model):
         return f"<ModelKeyword {sign}{self.keyword}>"
 
 
+# ── Category search axis ──────────────────────────────────────────────────────
+# The second way to hunt. A CarModel asks "is this a Camry?"; a SearchCategory
+# asks "is this the KIND of thing I want?" — so its terms are conditions
+# ("needs work", "doesnt start") rather than names, and a listing can sit in
+# several categories at once while still resolving to a model. That overlap is
+# the whole point: a Corolla that needs work is both, and you want it under both.
+listing_categories = db.Table(
+    "listing_categories",
+    db.Column("listing_id", db.String,
+              db.ForeignKey("listing.fb_id", ondelete="CASCADE"), primary_key=True),
+    db.Column("category_id", db.Integer,
+              db.ForeignKey("search_category.id", ondelete="CASCADE"), primary_key=True),
+    # bind_key= (not info=) is what actually selects the metadata — with info=
+    # the table lands in the DEFAULT metadata and its foreign key to `listing`
+    # cannot resolve, since every model here lives on the facebook_scraper bind.
+    bind_key=BIND_KEY,
+)
+
+
+class SearchCategory(db.Model):
+    """A themed hunt that isn't a specific car — "Fixer Cars", "Cheap Utes".
+
+    Unlike CarModel, where ``search_term`` is deliberately kept separate from the
+    keywords, a category's terms are by default BOTH what gets searched and what
+    gets matched: the phrase that finds a fixer-upper is the phrase that
+    identifies one. Terms flagged ``search=False`` are match-only, which is how
+    you stay liberal with phrasings without buying a search slot for each.
+
+    Membership is rebuilt from scratch by the matcher, exactly like model
+    assignment, so adding a term retroactively reclaims every listing already in
+    the database that mentions it — including the thousands the model sweeps
+    dragged in. A new category mines the existing corpus before it scrapes once.
+    """
+    __bind_key__ = BIND_KEY
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String, nullable=False, unique=True)
+    # Free text shown on the categories page — what this hunt is actually for.
+    notes = db.Column(db.Text, default="")
+
+    # Part of what the category MEANS, applied in two places: passed to Facebook
+    # so out-of-range listings are never fetched, and enforced by the matcher so
+    # a listing arriving from some other axis' search can't sit in a category it
+    # is priced out of. A "fixer" category wants a low max_price; that is most
+    # of its definition.
+    min_price = db.Column(db.Integer)
+    max_price = db.Column(db.Integer)
+
+    # NULL → DEFAULT_MATCH_THRESHOLD. There is deliberately no review band: a
+    # category is a loose bucket, and queuing "does this need work?" for human
+    # review would drown the queue that actually earns it, which is model
+    # assignment. A category term either fires or it doesn't.
+    match_threshold = db.Column(db.Integer)
+
+    # Scan-frequency weight for the round-robin, same meaning as CarModel.priority.
+    priority = db.Column(db.Integer, nullable=False, default=1)
+    enabled = db.Column(db.Boolean, nullable=False, default=True)
+    created_at = db.Column(db.DateTime, default=utcnow)
+
+    terms = db.relationship(
+        "CategoryTerm", back_populates="category", cascade="all, delete-orphan",
+        order_by="CategoryTerm.term",
+    )
+    exclusions = db.relationship(
+        "CategoryExclusion", back_populates="category", cascade="all, delete-orphan",
+    )
+
+    @property
+    def effective_match_threshold(self) -> int:
+        return self.match_threshold if self.match_threshold is not None else DEFAULT_MATCH_THRESHOLD
+
+    @property
+    def searchable_terms(self) -> list["CategoryTerm"]:
+        """The terms actually sent to Facebook, one search each per anchor.
+
+        Negative terms are never searched — asking Marketplace for "skyline" in
+        order to exclude Skylines would be exactly backwards.
+        """
+        return [t for t in self.terms if t.enabled and t.search and not t.is_negative]
+
+    def __repr__(self):
+        return f"<SearchCategory {self.name}>"
+
+
+class CategoryTerm(db.Model):
+    """One phrase belonging to a category.
+
+    ``search`` is what makes this more than a keyword list:
+
+    * ``search=True``  — also sent to Facebook as its own query, at every
+      enabled anchor. That buys a slot in the rotation, so it costs real time.
+    * ``search=False`` — matched locally only, and therefore free. This is how
+      you add "non runner", "no rego" and "unfinished project" without tripling
+      the length of a sweep.
+    * ``is_negative``  — vetoes the listing outright, and is never searched.
+    """
+    __bind_key__ = BIND_KEY
+
+    id = db.Column(db.Integer, primary_key=True)
+    category_id = db.Column(
+        db.Integer, db.ForeignKey("search_category.id", ondelete="CASCADE"),
+        nullable=False, index=True,
+    )
+    term = db.Column(db.String, nullable=False)
+    is_negative = db.Column(db.Boolean, nullable=False, default=False)
+    search = db.Column(db.Boolean, nullable=False, default=True)
+    enabled = db.Column(db.Boolean, nullable=False, default=True)
+    created_at = db.Column(db.DateTime, default=utcnow)
+
+    category = db.relationship("SearchCategory", back_populates="terms")
+
+    __table_args__ = (
+        db.UniqueConstraint("category_id", "term", name="uix_category_term_text"),
+    )
+
+    def __repr__(self):
+        sign = "-" if self.is_negative else "+"
+        return f"<CategoryTerm {sign}{self.term}>"
+
+
+class CategoryExclusion(db.Model):
+    """A brand or model this category should never return.
+
+    Two mechanisms in one row, because the cars worth excluding mostly aren't in
+    the taxonomy at all:
+
+    * the resolved ``car_model_id`` is checked, so anything the matcher already
+      identified as a Skyline is dropped; **and**
+    * the brand's or model's own names and aliases become negative text terms,
+      which is what actually catches the ones you never added as models.
+
+    Exactly one of ``brand_id`` / ``model_id`` is set — a brand exclusion covers
+    every model under it.
+    """
+    __bind_key__ = BIND_KEY
+
+    id = db.Column(db.Integer, primary_key=True)
+    category_id = db.Column(
+        db.Integer, db.ForeignKey("search_category.id", ondelete="CASCADE"),
+        nullable=False, index=True,
+    )
+    brand_id = db.Column(db.Integer, db.ForeignKey("car_brand.id", ondelete="CASCADE"))
+    model_id = db.Column(db.Integer, db.ForeignKey("car_model.id", ondelete="CASCADE"))
+
+    category = db.relationship("SearchCategory", back_populates="exclusions")
+    brand = db.relationship("CarBrand")
+    model = db.relationship("CarModel")
+
+    __table_args__ = (
+        db.UniqueConstraint("category_id", "brand_id", "model_id",
+                            name="uix_category_exclusion"),
+    )
+
+    @property
+    def label(self) -> str:
+        if self.model:
+            return self.model.display_name
+        return self.brand.name if self.brand else "(empty)"
+
+    def __repr__(self):
+        return f"<CategoryExclusion {self.label}>"
+
+
 # ── Scrape targets + round-robin state ────────────────────────────────────────
 class SearchLocation(db.Model):
     """A geographic anchor. Marketplace takes lat/lng/radius directly, so these
@@ -348,6 +569,34 @@ class ScanState(db.Model):
 
     def __repr__(self):
         return f"<ScanState m={self.model_id} l={self.location_id} @{self.last_scanned_at}>"
+
+
+class CategoryScanState(db.Model):
+    """Last-scanned bookkeeping for one (category term, location) pair.
+
+    A separate table and a separate budget from ScanState, deliberately. The two
+    axes grow independently: adding a dozen "fixer" phrases must not push the
+    car models you are actually hunting to the back of the rotation, and adding
+    twenty car models must not stall the category sweep. See FB_CATEGORY_BUDGET
+    in scrapers/search.py.
+    """
+    __bind_key__ = BIND_KEY
+
+    term_id = db.Column(
+        db.Integer, db.ForeignKey("category_term.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    location_id = db.Column(
+        db.Integer, db.ForeignKey("search_location.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    last_scanned_at = db.Column(db.DateTime, index=True)
+    last_result_count = db.Column(db.Integer, default=0)
+    last_new_count = db.Column(db.Integer, default=0)
+
+    def __repr__(self):
+        return (f"<CategoryScanState t={self.term_id} l={self.location_id} "
+                f"@{self.last_scanned_at}>")
 
 
 # ── Data ──────────────────────────────────────────────────────────────────────
@@ -411,6 +660,19 @@ class Listing(db.Model):
         db.Integer, db.ForeignKey("car_model.id", ondelete="SET NULL")
     )
 
+    # Which category SEARCH first turned this up, as opposed to which
+    # categories it currently MATCHES (that is `categories`, rebuilt every run).
+    #
+    # Provenance is kept because matching alone has a chicken-and-egg problem:
+    # Facebook searches descriptions, so "project car" can return a listing
+    # whose title never says it. Category membership from a description needs
+    # enrichment, enrichment is prioritised by relevance, and relevance was
+    # about to be judged by membership. This column breaks that cycle — we know
+    # a category search found it before anything has been matched.
+    found_via_category_id = db.Column(
+        db.Integer, db.ForeignKey("search_category.id", ondelete="SET NULL")
+    )
+
     # True when the TITLE names a car part — a bumper, a coil pack, a set of
     # rims. Orthogonal to car_model_id: "Nissan R33 Skyline Parts" is both a
     # part AND an R33, which is exactly how you'd want to browse it.
@@ -439,6 +701,11 @@ class Listing(db.Model):
     price_history = db.relationship(
         "PriceHistory", back_populates="listing", cascade="all, delete-orphan",
         order_by="PriceHistory.seen_at",
+    )
+
+    categories = db.relationship(
+        "SearchCategory", secondary=listing_categories, lazy="selectin",
+        backref=db.backref("listings", lazy="dynamic"),
     )
 
     __table_args__ = (

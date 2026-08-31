@@ -47,7 +47,8 @@ from sqlalchemy.orm import joinedload, selectinload
 
 from .db_instance import db
 from .logging_setup import logger
-from .models import CarModel, Listing, PartTerm
+from .models import (CarModel, CategoryExclusion, Listing, PartTerm,
+                     SearchCategory)
 
 # A negative keyword silently removes a listing from consideration, so it must
 # clear a high bar — a false exclusion loses a real car with no trace.
@@ -85,6 +86,46 @@ def keyword_score(keyword_tokens: list[str], tokens: list[str],
     if not keyword_tokens or not tokens:
         return 0.0
     return min(_token_best(k, tokens, token_set) for k in keyword_tokens)
+
+
+# Multi-word category phrases need LOCALITY, which keyword_score deliberately
+# ignores. Scored against "no work needed, rego till 2027", the term "no rego"
+# earns a perfect 100 under a per-token minimum: both tokens really are present,
+# four words apart, in a listing that means the exact opposite.
+#
+# Model keywords get away with this because they are names — "camry" and "v6"
+# scattered through a title still describe one car. Category terms are phrases
+# about condition, where the words only mean anything together.
+#
+# So a phrase is scored inside a sliding window of its own length plus one word
+# of slack. The slack lets "needs work" still match "needs some work"; one more
+# word of it would let "no ... rego" back in, which is why it is exactly one.
+PHRASE_SLACK = 1
+
+
+def phrase_score(term_tokens: list[str], tokens: list[str],
+                 token_set: frozenset[str], threshold: float) -> float:
+    """Locality-aware score for one phrase, with a cheap reject up front.
+
+    ``keyword_score`` over the whole haystack is an upper bound on any window's
+    score — a window is a subset of the tokens, so no window can beat it. Terms
+    that fail there (the overwhelming majority on any given listing) cost one
+    pass and never touch the sliding window.
+    """
+    upper = keyword_score(term_tokens, tokens, token_set)
+    if upper < threshold or len(term_tokens) == 1:
+        return upper
+
+    width = len(term_tokens) + PHRASE_SLACK
+    best = 0.0
+    for start in range(max(1, len(tokens) - width + 1)):
+        window = tokens[start:start + width]
+        score = keyword_score(term_tokens, window, frozenset(window))
+        if score > best:
+            best = score
+            if best >= 100.0:
+                break
+    return best
 
 
 # ── Prebuilt taxonomy index ───────────────────────────────────────────────────
@@ -240,6 +281,135 @@ def part_match(title: str, part_index: list[tuple[str, list[str]]]) -> str | Non
     return None
 
 
+# ── Categories ────────────────────────────────────────────────────────────────
+# The second axis. A model asks "is this a Camry?"; a category asks "is this the
+# kind of thing I want?" — so the text it reads, and the rule for negatives, both
+# differ from model matching on purpose. See category_haystack.
+@dataclass
+class CategoryEntry:
+    """One SearchCategory flattened into plain strings, mirroring ModelEntry."""
+    category_id: int
+    name: str
+    positives: list[tuple[str, list[str]]] = field(default_factory=list)
+    negatives: list[tuple[str, list[str]]] = field(default_factory=list)
+    threshold: int = 90
+    excluded_model_ids: set[int] = field(default_factory=set)
+    min_price: int | None = None
+    max_price: int | None = None
+
+
+def build_category_index() -> list[CategoryEntry]:
+    """Load the enabled categories into memory. Requires an app context."""
+    categories = (
+        SearchCategory.query
+        .options(selectinload(SearchCategory.terms),
+                 selectinload(SearchCategory.exclusions).joinedload(CategoryExclusion.brand),
+                 selectinload(SearchCategory.exclusions).joinedload(CategoryExclusion.model))
+        .filter(SearchCategory.enabled.is_(True))
+        .all()
+    )
+
+    # Resolved once, so a brand exclusion automatically covers models added to
+    # that brand later without the exclusion row needing to be rewritten.
+    models_by_brand: dict[int, list[int]] = {}
+    for model_id, brand_id in db.session.query(CarModel.id, CarModel.brand_id).all():
+        models_by_brand.setdefault(brand_id, []).append(model_id)
+
+    index: list[CategoryEntry] = []
+    for cat in categories:
+        positives, negatives = [], []
+        for term in cat.terms:
+            if not term.enabled:
+                continue
+            norm = normalize(term.term)
+            if norm:
+                (negatives if term.is_negative else positives).append(
+                    (term.term, norm.split()))
+
+        excluded_models: set[int] = set()
+        for ex in cat.exclusions:
+            if ex.model_id:
+                excluded_models.add(ex.model_id)
+                source = ex.model
+            elif ex.brand_id:
+                excluded_models.update(models_by_brand.get(ex.brand_id, ()))
+                source = ex.brand
+            else:
+                continue
+            # The alias expansion is the half that does the work. Most cars
+            # worth excluding were never added to the taxonomy, so there is no
+            # car_model_id to test and only the text catches them.
+            for alias in (source.alias_list if source else []):
+                norm = normalize(alias)
+                if norm:
+                    negatives.append((alias, norm.split()))
+
+        index.append(CategoryEntry(
+            category_id=cat.id,
+            name=cat.name,
+            positives=positives,
+            negatives=negatives,
+            threshold=cat.effective_match_threshold,
+            excluded_model_ids=excluded_models,
+            min_price=cat.min_price,
+            max_price=cat.max_price,
+        ))
+    return index
+
+
+def category_haystack(listing: Listing) -> str:
+    """Title + description — the opposite of :func:`listing_haystack`, on purpose.
+
+    A model is identified by what the car IS, and sellers put that in the title;
+    descriptions are excluded there because "drives better than a Corolla" would
+    match the wrong model. A category is about the car's CONDITION, and "needs
+    work, no rego, been sitting two years" is almost always body text. Excluding
+    the description would miss most genuine fixer-uppers.
+
+    Descriptions only exist after detail enrichment, so a listing whose only
+    mention is in the body joins its category on a later rematch, not the first.
+    """
+    return " ".join(p for p in (listing.title, listing.description) if p)
+
+
+def match_categories(listing: Listing, index: list[CategoryEntry]) -> set[int]:
+    """The category ids this listing belongs to.
+
+    Positives are scored against title + description; **negatives against the
+    title only**. That asymmetry is the same principle as NEGATIVE_THRESHOLD —
+    a veto silently loses a real car, so it must be based on what the listing
+    IS, not on a passing mention. Excluding "skyline" should not drop a Corolla
+    whose description offers to swap for one.
+    """
+    title_tokens = normalize(listing.title).split()
+    title_set = frozenset(title_tokens)
+    body_tokens = normalize(category_haystack(listing)).split()
+    body_set = frozenset(body_tokens)
+
+    hits: set[int] = set()
+    price = listing.price_amount
+    for entry in index:
+        # The price bounds are part of what the category MEANS, not just a
+        # search filter. Listings arrive here from every axis — a $19,000 Soarer
+        # found by a car-model sweep would otherwise sit inside a category whose
+        # stated ceiling is $8,000. A missing price is not held against a
+        # listing: unpriced is unknown, not out of range.
+        if price is not None:
+            if entry.min_price is not None and price < entry.min_price:
+                continue
+            if entry.max_price is not None and price > entry.max_price:
+                continue
+        if listing.car_model_id and listing.car_model_id in entry.excluded_model_ids:
+            continue
+        if any(phrase_score(toks, title_tokens, title_set, NEGATIVE_THRESHOLD)
+               >= NEGATIVE_THRESHOLD for _, toks in entry.negatives):
+            continue
+        if any(phrase_score(toks, body_tokens, body_set, entry.threshold)
+               >= entry.threshold for _, toks in entry.positives):
+            hits.add(entry.category_id)
+    return hits
+
+
 def listing_haystack(listing: Listing) -> str:
     """The text a listing is matched on.
 
@@ -274,11 +444,14 @@ def run_matching() -> dict:
     """
     index = build_index()
     part_index = build_part_index()
+    cat_index = build_category_index()
+    cat_objects = {c.id: c for c in SearchCategory.query.all()} if cat_index else {}
     stats = {"scanned": 0, "manual_kept": 0, "auto_matched": 0, "review_pending": 0,
-             "dismissed_kept": 0, "unmatched": 0, "parts": 0, "changed": 0}
+             "dismissed_kept": 0, "unmatched": 0, "parts": 0, "categorised": 0,
+             "changed": 0}
 
-    if not index:
-        logger.warning("run_matching: no enabled models in the taxonomy — nothing to match")
+    if not index and not cat_index:
+        logger.warning("run_matching: no enabled models or categories — nothing to match")
 
     for listing in Listing.query.all():
         stats["scanned"] += 1
@@ -293,47 +466,64 @@ def run_matching() -> dict:
             stats["parts"] += 1
 
         if listing.match_source == "manual":
+            # Model assignment is final, but the loop continues: parts and
+            # categories are orthogonal to it and still need rebuilding.
             stats["manual_kept"] += 1
-            continue
+            best = before = None
+        else:
+            before = (listing.car_model_id, listing.review_state,
+                      listing.suggested_model_id)
 
-        before = (listing.car_model_id, listing.review_state, listing.suggested_model_id)
+            candidates = score_text(listing_haystack(listing), index)
+            best = next((c for c in candidates if c.band in ("match", "review")), None)
 
-        candidates = score_text(listing_haystack(listing), index)
-        best = next((c for c in candidates if c.band in ("match", "review")), None)
+            if best is None:
+                listing.car_model_id = None
+                listing.match_score = None
+                listing.matched_keyword = None
+                listing.match_source = None
+                listing.review_state = None
+                listing.suggested_model_id = None
+                stats["unmatched"] += 1
 
-        if best is None:
-            listing.car_model_id = None
-            listing.match_score = None
-            listing.matched_keyword = None
-            listing.match_source = None
-            listing.review_state = None
-            listing.suggested_model_id = None
-            stats["unmatched"] += 1
+            elif best.band == "match":
+                listing.car_model_id = best.model_id
+                listing.match_score = best.score
+                listing.matched_keyword = best.keyword
+                listing.match_source = "auto"
+                listing.review_state = None
+                listing.suggested_model_id = None
+                stats["auto_matched"] += 1
 
-        elif best.band == "match":
-            listing.car_model_id = best.model_id
-            listing.match_score = best.score
-            listing.matched_keyword = best.keyword
-            listing.match_source = "auto"
-            listing.review_state = None
-            listing.suggested_model_id = None
-            stats["auto_matched"] += 1
+            else:  # review band
+                already_dismissed = (
+                    listing.review_state == "dismissed"
+                    and listing.suggested_model_id == best.model_id
+                )
+                listing.car_model_id = None
+                listing.match_score = best.score
+                listing.matched_keyword = best.keyword
+                listing.match_source = None
+                listing.suggested_model_id = best.model_id
+                listing.review_state = "dismissed" if already_dismissed else "pending"
+                stats["dismissed_kept" if already_dismissed else "review_pending"] += 1
 
-        else:  # review band
-            already_dismissed = (
-                listing.review_state == "dismissed"
-                and listing.suggested_model_id == best.model_id
-            )
-            listing.car_model_id = None
-            listing.match_score = best.score
-            listing.matched_keyword = best.keyword
-            listing.match_source = None
-            listing.suggested_model_id = best.model_id
-            listing.review_state = "dismissed" if already_dismissed else "pending"
-            stats["dismissed_kept" if already_dismissed else "review_pending"] += 1
+            if before != (listing.car_model_id, listing.review_state,
+                          listing.suggested_model_id):
+                stats["changed"] += 1
 
-        if before != (listing.car_model_id, listing.review_state, listing.suggested_model_id):
-            stats["changed"] += 1
+        # Category membership last: an exclusion tests the RESOLVED
+        # car_model_id, so it can only be evaluated once model assignment above
+        # has settled.
+        if cat_index:
+            wanted = match_categories(listing, cat_index)
+            if wanted != {c.id for c in listing.categories}:
+                listing.categories = [cat_objects[cid] for cid in sorted(wanted)
+                                      if cid in cat_objects]
+                stats["changed"] += 1
+            # Listings in at least one category, not total memberships — the
+            # useful number is "how much of the corpus did the categories claim".
+            stats["categorised"] += bool(wanted)
 
     db.session.commit()
     logger.info("Matching rebuild complete: %s", stats)

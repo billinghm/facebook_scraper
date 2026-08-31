@@ -264,6 +264,10 @@
                        href="{{ url_for('facebook.cars') }}"><i class="bi bi-tags me-1"></i>Cars</a>
                 </li>
                 <li class="nav-item">
+                    <a class="nav-link {{ 'active' if request.endpoint == 'facebook.categories' }}"
+                       href="{{ url_for('facebook.categories') }}"><i class="bi bi-collection me-1"></i>Categories</a>
+                </li>
+                <li class="nav-item">
                     <a class="nav-link {{ 'active' if request.endpoint == 'facebook.review' }}"
                        href="{{ url_for('facebook.review') }}">
                         <i class="bi bi-question-circle me-1"></i>Review

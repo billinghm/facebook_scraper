@@ -6,12 +6,45 @@ from . import facebook_bp
 from .db_instance import db
 from .logging_setup import logger
 from .matcher import normalize, score_title
-from .models import (DEFAULT_PART_TERMS, CarBrand, CarModel, Listing, ModelKeyword,
-                     PartTerm, SearchLocation)
+from .models import (DEFAULT_CATEGORIES, DEFAULT_PART_TERMS, CarBrand, CarModel,
+                     CategoryExclusion, CategoryTerm, Listing, ModelKeyword,
+                     PartTerm, SearchCategory, SearchLocation, listing_categories)
 from .refresh import get_status, start_refresh
+from .scrapers.search import category_budget
 
 
 # ── Shared helpers ────────────────────────────────────────────────────────────
+_schema_checked = False
+
+
+@facebook_bp.before_app_request
+def _ensure_schema_once():
+    """Bring an existing database up to date, once per process.
+
+    This exists because the two entry points don't agree. Standalone,
+    ``app.py`` calls ``ensure_schema()`` at startup; the portal's ``app.py``
+    calls only ``db.create_all()``, which creates missing TABLES but never
+    missing COLUMNS. So a database built before a column was introduced worked
+    standalone and 500'd on every listing query when embedded — the exact class
+    of bug that only shows up in one of the two run modes.
+
+    Doing it here rather than asking the portal to change means this app stays
+    self-contained. ``tasks.py migrate`` remains the explicit way to do it.
+    """
+    global _schema_checked
+    if _schema_checked:
+        return
+    _schema_checked = True          # set first: a failure must not retry forever
+    try:
+        from .models import ensure_schema
+        applied = ensure_schema()
+        if applied:
+            logger.info("Schema brought up to date: %s", ", ".join(applied))
+    except Exception:
+        db.session.rollback()
+        logger.exception("ensure_schema failed; run `tasks.py migrate` by hand")
+
+
 @facebook_bp.context_processor
 def inject_review_count():
     """Navbar badge. Wrapped defensively so a pre-migration database (table not
@@ -108,6 +141,10 @@ def _listing_filters() -> dict:
         "q":         (request.args.get("q") or "").strip(),
         "brand_id":  request.args.get("brand_id", type=int),
         "model_id":  request.args.get("model_id", type=int),
+        # The other axis. Independent of model_id on purpose — combining them
+        # answers "Corollas that need work", which is the whole point of
+        # keeping category membership orthogonal to model assignment.
+        "category_id": request.args.get("category_id", type=int),
         "price_min": request.args.get("price_min", type=int),
         "price_max": request.args.get("price_max", type=int),
         "year_min":  request.args.get("year_min", type=int),
@@ -130,7 +167,13 @@ def _listings_context() -> dict:
     query = Listing.query.options(joinedload(Listing.car_model).joinedload(CarModel.brand))
 
     if f["status"] == "matched":
-        query = query.filter(Listing.car_model_id.isnot(None),
+        # "Classified" spans BOTH axes. Restricting this to car_model_id would
+        # hide every category hit on the page you actually look at — a fixer-
+        # upper that isn't a model you track is exactly what you asked for.
+        in_any_category = (db.session.query(listing_categories.c.listing_id)
+                           .filter(listing_categories.c.listing_id == Listing.fb_id)
+                           .exists())
+        query = query.filter(db.or_(Listing.car_model_id.isnot(None), in_any_category),
                              Listing.is_active.is_(True), Listing.is_sold.is_(False))
     elif f["status"] == "active":
         query = query.filter(Listing.is_active.is_(True), Listing.is_sold.is_(False))
@@ -165,6 +208,9 @@ def _listings_context() -> dict:
         query = query.filter(Listing.is_part.is_(False))
     elif f["kind"] == "part":
         query = query.filter(Listing.is_part.is_(True))
+    if f["category_id"]:
+        query = query.filter(Listing.categories.any(
+            SearchCategory.id == f["category_id"]))
 
     query = query.order_by(_SORTS.get(f["sort"], _SORTS["newest"])())
     pagination = query.paginate(page=request.args.get("page", 1, type=int),
@@ -186,6 +232,7 @@ def _listings_context() -> dict:
         "brands": CarBrand.query.order_by(CarBrand.name).all(),
         "models": (CarModel.query.options(joinedload(CarModel.brand))
                    .order_by(CarModel.name).all()),
+        "all_categories": SearchCategory.query.order_by(SearchCategory.name).all(),
     }
 
 
@@ -478,6 +525,208 @@ def part_term_delete(term_id):
         db.session.delete(term)
         db.session.commit()
     return redirect(url_for("facebook.cars"))
+
+
+# ── Categories (the second search axis) ───────────────────────────────────────
+def _categories_context() -> dict:
+    categories = (SearchCategory.query
+                  .options(selectinload(SearchCategory.terms),
+                           selectinload(SearchCategory.exclusions)
+                           .joinedload(CategoryExclusion.brand),
+                           selectinload(SearchCategory.exclusions)
+                           .joinedload(CategoryExclusion.model)
+                           .joinedload(CarModel.brand))
+                  .order_by(SearchCategory.name).all())
+    member_counts = dict(
+        db.session.query(listing_categories.c.category_id,
+                         func.count(listing_categories.c.listing_id))
+        .group_by(listing_categories.c.category_id).all()
+    )
+    # Enabled anchors decide what a searchable term actually costs, which is the
+    # number that makes the budget legible on the page.
+    return {
+        "categories": categories,
+        "member_counts": member_counts,
+        "anchor_count": SearchLocation.query.filter_by(enabled=True).count(),
+        "category_budget": category_budget(),
+        "brands": CarBrand.query.order_by(CarBrand.name).all(),
+        "models": (CarModel.query.options(joinedload(CarModel.brand))
+                   .order_by(CarModel.name).all()),
+        "has_defaults": bool(DEFAULT_CATEGORIES),
+    }
+
+
+@facebook_bp.route("/categories")
+def categories():
+    return render_template("facebook_scraper/categories.html", **_categories_context())
+
+
+@facebook_bp.route("/categories/load-defaults", methods=["POST"])
+def categories_load_defaults():
+    """Create the built-in starter categories. Additive and idempotent — an
+    existing category of the same name is left completely alone."""
+    added = 0
+    for spec in DEFAULT_CATEGORIES:
+        if SearchCategory.query.filter(
+                func.lower(SearchCategory.name) == spec["name"].lower()).first():
+            continue
+        cat = SearchCategory(name=spec["name"], notes=spec.get("notes", ""),
+                             min_price=spec.get("min_price"),
+                             max_price=spec.get("max_price"))
+        db.session.add(cat)
+        db.session.flush()
+        for term in spec.get("search", []):
+            db.session.add(CategoryTerm(category_id=cat.id, term=term, search=True))
+        for term in spec.get("match", []):
+            db.session.add(CategoryTerm(category_id=cat.id, term=term, search=False))
+        for term in spec.get("negative", []):
+            db.session.add(CategoryTerm(category_id=cat.id, term=term,
+                                        is_negative=True, search=False))
+        added += 1
+    db.session.commit()
+    if added:
+        flash(f"Created {added} categor{'y' if added == 1 else 'ies'}. "
+              f"Run a rematch to sort the listings you already have.", "info")
+    else:
+        flash("Nothing to add — those categories already exist.", "warning")
+    return redirect(url_for("facebook.categories"))
+
+
+@facebook_bp.route("/categories/add", methods=["POST"])
+def category_add():
+    name = (request.form.get("name") or "").strip()
+    if not name:
+        flash("Category name is required.", "error")
+    elif SearchCategory.query.filter(
+            func.lower(SearchCategory.name) == name.lower()).first():
+        flash(f"Category '{name}' already exists.", "warning")
+    else:
+        db.session.add(SearchCategory(
+            name=name,
+            notes=(request.form.get("notes") or "").strip(),
+            min_price=_int_or_none("min_price"),
+            max_price=_int_or_none("max_price"),
+            enabled=True,
+        ))
+        db.session.commit()
+    return redirect(url_for("facebook.categories"))
+
+
+@facebook_bp.route("/categories/<int:category_id>/update", methods=["POST"])
+def category_update(category_id):
+    cat = db.session.get(SearchCategory, category_id)
+    if cat:
+        name = (request.form.get("name") or "").strip()
+        if name:
+            cat.name = name
+        cat.notes = (request.form.get("notes") or "").strip()
+        cat.min_price = _int_or_none("min_price")
+        cat.max_price = _int_or_none("max_price")
+        cat.match_threshold = _int_or_none("match_threshold")
+        cat.priority = _int_or_none("priority") or 1
+        cat.enabled = _checkbox("enabled")
+        db.session.commit()
+    return redirect(url_for("facebook.categories"))
+
+
+@facebook_bp.route("/categories/<int:category_id>/delete", methods=["POST"])
+def category_delete(category_id):
+    cat = db.session.get(SearchCategory, category_id)
+    if cat:
+        # Membership rows go with it via the association's ON DELETE CASCADE.
+        # The listings themselves are untouched, exactly as deleting a brand
+        # leaves its listings in place and merely unassigned.
+        name = cat.name
+        db.session.delete(cat)
+        db.session.commit()
+        flash(f"Deleted '{name}'. Its listings are still there, just no longer "
+              f"in that category.", "info")
+    return redirect(url_for("facebook.categories"))
+
+
+@facebook_bp.route("/categories/<int:category_id>/terms", methods=["POST"])
+def category_term_add(category_id):
+    """Add one or many terms at once.
+
+    Comma- or newline-separated, because pasting in twenty match-only phrases at
+    once is the normal way to build a category up.
+    """
+    cat = db.session.get(SearchCategory, category_id)
+    if not cat:
+        return redirect(url_for("facebook.categories"))
+
+    is_negative = _checkbox("is_negative")
+    # A negative term is never sent to Facebook — searching for "skyline" in
+    # order to exclude Skylines would be exactly backwards.
+    searchable = _checkbox("search") and not is_negative
+
+    existing = {t.term.lower() for t in cat.terms}
+    added = 0
+    for term in (t.strip() for t in
+                 (request.form.get("term") or "").replace("\n", ",").split(",")):
+        if term and term.lower() not in existing:
+            db.session.add(CategoryTerm(category_id=cat.id, term=term,
+                                        is_negative=is_negative, search=searchable))
+            existing.add(term.lower())
+            added += 1
+    if added:
+        db.session.commit()
+    return redirect(url_for("facebook.categories"))
+
+
+@facebook_bp.route("/categories/terms/<int:term_id>/delete", methods=["POST"])
+def category_term_delete(term_id):
+    term = db.session.get(CategoryTerm, term_id)
+    if term:
+        db.session.delete(term)
+        db.session.commit()
+    return redirect(url_for("facebook.categories"))
+
+
+@facebook_bp.route("/categories/terms/<int:term_id>/toggle-search", methods=["POST"])
+def category_term_toggle_search(term_id):
+    """Flip a term between searched and match-only. This is the budget dial that
+    matters: a searched term costs one query per anchor, every rotation."""
+    term = db.session.get(CategoryTerm, term_id)
+    if term and not term.is_negative:
+        term.search = not term.search
+        db.session.commit()
+    return redirect(url_for("facebook.categories"))
+
+
+@facebook_bp.route("/categories/<int:category_id>/exclusions", methods=["POST"])
+def category_exclusion_add(category_id):
+    """Exclude a brand or a specific model from this category.
+
+    The form posts "brand:12" or "model:34" in one field, so the picker can list
+    both in a single grouped <select>.
+    """
+    cat = db.session.get(SearchCategory, category_id)
+    kind, _, raw_id = (request.form.get("target") or "").strip().partition(":")
+    if not cat or kind not in ("brand", "model"):
+        return redirect(url_for("facebook.categories"))
+    try:
+        target_id = int(raw_id)
+    except ValueError:
+        return redirect(url_for("facebook.categories"))
+
+    brand_id = target_id if kind == "brand" else None
+    model_id = target_id if kind == "model" else None
+    if not CategoryExclusion.query.filter_by(
+            category_id=cat.id, brand_id=brand_id, model_id=model_id).first():
+        db.session.add(CategoryExclusion(category_id=cat.id, brand_id=brand_id,
+                                         model_id=model_id))
+        db.session.commit()
+    return redirect(url_for("facebook.categories"))
+
+
+@facebook_bp.route("/categories/exclusions/<int:exclusion_id>/delete", methods=["POST"])
+def category_exclusion_delete(exclusion_id):
+    exclusion = db.session.get(CategoryExclusion, exclusion_id)
+    if exclusion:
+        db.session.delete(exclusion)
+        db.session.commit()
+    return redirect(url_for("facebook.categories"))
 
 
 @facebook_bp.route("/cars/rematch", methods=["POST"])

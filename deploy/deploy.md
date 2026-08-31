@@ -35,6 +35,7 @@ terms and no locations.** Every run reads them from the database:
 | Page | Supplies |
 |---|---|
 | `/facebook/cars` | Which models are enabled, each one's search term, price bounds, match thresholds and **priority** |
+| `/facebook/categories` | The second axis — themed hunts ("Fixer Cars") and their terms, price bounds and exclusions |
 | `/facebook/locations` | Which anchors are enabled and their radius |
 
 Add a Nissan Patrol on the Cars page and the next run picks it up. No file edit,
@@ -59,6 +60,29 @@ the database. The timer, the *Scrape now* button and a manual `tasks.py` run all
 go through it, so two writers on the shared SQLite file is structurally
 impossible. If a run starts while another is going, it waits rather than
 corrupting anything — you'll see `waiting for scrape lock` in the log.
+
+### Two axes, two rotations
+
+A run sweeps **both** search axes, each with its own budget and its own state
+table, and they never share:
+
+```
+models      enabled CarModels  x anchors  →  FB_SWEEP_BUDGET     (scan_state)
+categories  searchable terms   x anchors  →  FB_CATEGORY_BUDGET  (category_scan_state)
+```
+
+Keeping them separate is the whole point. Adding a dozen "needs work" phrases
+must not push the Hilux you're actually hunting to the back of the queue, and
+adding twenty car models must not stall the fixer sweep. One shared budget would
+make every category term a tax on the other axis.
+
+Only **searched** category terms cost anything here. A term marked match-only on
+the Categories page is scored against listings the other searches already
+brought back, and never issues a request — which is why the page tells you what
+each searched term costs (`terms × enabled anchors` per full rotation).
+
+Listings are marked stale once, after *both* axes have run, so a car that only
+the category sweep re-saw is never flipped inactive by the model sweep.
 
 ### The round-robin, and why a run doesn't scrape everything
 
@@ -142,9 +166,11 @@ A healthy run looks like:
 Job 'all' (scheduled) waiting for scrape lock...
 Sweeping 60 of 360 pairs (budget 60)
   Toyota Hilux  @ Cairns   193 seen, 193 new
-Sweep complete: 60 pairs, 1204 seen, 87 new
+Sweeping 24 of 96 category pairs (budget 24)
+  Fixer Cars/needs work  @ Cairns    48 seen,  12 new
+Sweep complete: 84 pairs, 1252 seen, 99 new (models: 60 pairs / 87 new, categories: 24 pairs / 12 new)
 Enriching 40 listings (budget 40)
-Matching rebuild complete: {'auto_matched': 71, 'review_pending': 2, ...}
+Matching rebuild complete: {'auto_matched': 71, 'review_pending': 2, 'categorised': 38, ...}
 ```
 
 ---
@@ -156,7 +182,8 @@ Changing one needs `sudo systemctl daemon-reload`.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `FB_SWEEP_BUDGET` | 60 | Pairs scanned per run. **The main dial.** |
+| `FB_SWEEP_BUDGET` | 60 | Model pairs scanned per run. **The main dial.** |
+| `FB_CATEGORY_BUDGET` | 24 | Category pairs per run, on a separate rotation. 0 disables the axis. |
 | `FB_DETAIL_BUDGET` | 40 | Listings enriched per run. One request each. |
 | `FB_MIN_INTERVAL` | 1.5 | Seconds between requests. |
 | `FB_LOOKBACK_PAGES` | 0 | 0 = stop at the first page with nothing new. N forces N pages, for a backfill. |
@@ -213,9 +240,17 @@ nothing is actually running, delete `instance/scrape.lock`.
 **Everything suddenly shows as unmatched**
 A brand or model was deleted on the Cars page. Deleting a brand cascades to its
 models and unassigns every listing that matched them — the listings are still
-there. Re-add the brand and run `tasks.py rematch`. The *Delete all unmatched*
-button refuses to fire when it would remove more than 80% of the database, for
-exactly this reason.
+there. Re-add the brand and run `tasks.py rematch`. Deleting a *category* is the
+same story on the other axis: the listings stay, they just stop being members.
+
+**A category matches nothing**
+Check what its terms are matched against. Descriptions only exist after
+enrichment (`detail_fetched_at`), so a phrase that only ever appears in body
+text can't fire on a listing that hasn't been enriched yet — the category fills
+in over the following runs rather than immediately. Terms in the *title* match
+straight away. Also check the category's price bounds: they gate membership as
+well as the search, so a car priced outside them is excluded even if the words
+match.
 
 **Disk filling up**
 `static/listing_photos/` grows ~30-60KB per listing. `tasks.py purge-unmatched

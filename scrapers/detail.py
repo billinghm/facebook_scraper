@@ -18,7 +18,7 @@ import time
 
 from ..db_instance import db
 from ..logging_setup import logger
-from ..models import Listing, ListingPhoto, utcnow
+from ..models import Listing, ListingPhoto, listing_categories, utcnow
 from . import images
 from .parse import parse_detail_payload
 from .session import INSTANCE_DIR, load_gql_session
@@ -209,16 +209,30 @@ def ensure_gallery(listing: Listing) -> int:
 
 def main() -> dict:
     """Enrich the newest un-enriched listings, up to the budget."""
-    # Classified listings first, newest within each group.
+    # Listings you care about first, newest within each group.
     #
     # The queue is dominated by junk the searches dragged in — 4,000 tyre and
     # parts listings against a few hundred actual cars. Spending a 40-request
     # budget on those means the cars you care about wait weeks for their
-    # description, odometer and listing date. `car_model_id IS NULL` sorts False
-    # (0) before True (1), so matched listings go first.
+    # description, odometer and listing date.
+    #
+    # "Care about" spans both axes, and the third test is the one that isn't
+    # obvious: a listing a CATEGORY SEARCH found counts even before it matches
+    # anything. Facebook searches descriptions, so "project car" returns
+    # listings whose titles never say it — and those only categorise once the
+    # description has been fetched. Without this clause they would sit behind
+    # every tyre in the queue, waiting for an enrichment that ranks them last
+    # precisely because they haven't been enriched.
+    in_category = (db.session.query(listing_categories.c.listing_id)
+                   .filter(listing_categories.c.listing_id == Listing.fb_id)
+                   .exists())
+    deprioritised = db.and_(Listing.car_model_id.is_(None),
+                            Listing.found_via_category_id.is_(None),
+                            db.not_(in_category))
     pending = (Listing.query
                .filter(Listing.detail_fetched_at.is_(None), Listing.is_active.is_(True))
-               .order_by(Listing.car_model_id.is_(None), Listing.first_seen_at.desc())
+               # False (0) sorts before True (1), so the wanted ones lead.
+               .order_by(deprioritised, Listing.first_seen_at.desc())
                .limit(detail_budget()).all())
 
     stats = {"attempted": len(pending), "enriched": 0, "gone": 0, "missed": 0}

@@ -24,6 +24,13 @@ WorkingDirectory=/home/billinghm/Documents/projects/portal/apps/facebook_scraper
 # See "Sizing the budget" in deploy.md before changing.
 Environment=FB_SWEEP_BUDGET=60
 
+# The SECOND search axis: categories ("Fixer Cars"), swept on their own rotation
+# of (category term x location) pairs. Separate from FB_SWEEP_BUDGET on purpose
+# so adding fixer phrases can never starve the car models you're hunting, and
+# adding car models can never stall the category sweep. 0 disables categories
+# entirely without touching anything in the browser.
+Environment=FB_CATEGORY_BUDGET=24
+
 # Listings enriched per run. One request each, so this is the expensive step.
 Environment=FB_DETAIL_BUDGET=40
 
