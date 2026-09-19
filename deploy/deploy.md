@@ -17,9 +17,10 @@ fb-scrape.timer  ──fires every 25-35 min──▶  fb-scrape.service
                                      │   takes the scrape lock     │
                                      └──────────────┬──────────────┘
                                                     │
-                    1. sweep     reads /cars + /locations, searches Facebook
+                    1. sweep     reads /cars, /categories + /locations, searches Facebook
                     2. enrich    fills in description, odometer, photos
-                    3. match     re-scores every listing against the taxonomy
+                    3. recheck   re-fetches classified listings: still for sale? price?
+                    4. match     re-scores every listing against the taxonomy
 ```
 
 Everything runs **outside gunicorn** as a short-lived process. The web app never
@@ -80,6 +81,13 @@ Only **searched** category terms cost anything here. A term marked match-only on
 the Categories page is scored against listings the other searches already
 brought back, and never issues a request — which is why the page tells you what
 each searched term costs (`terms × enabled anchors` per full rotation).
+
+A **local** category — pinned to one anchor with its own radius, which is what
+the Brisbane fixer hunt is — contributes one pair per searched term instead of
+one per anchor. Fourteen searched phrases are fourteen pairs, well inside the
+default budget, so the whole local grid comes round every run. Its membership is
+also gated by the towns its own searches have returned (the Places list on the
+Categories page), which is why it admits nothing until its first sweep.
 
 Listings are marked stale once, after *both* axes have run, so a car that only
 the category sweep re-saw is never flipped inactive by the model sweep.
@@ -170,6 +178,8 @@ Sweeping 24 of 96 category pairs (budget 24)
   Fixer Cars/needs work  @ Cairns    48 seen,  12 new
 Sweep complete: 84 pairs, 1252 seen, 99 new (models: 60 pairs / 87 new, categories: 24 pairs / 12 new)
 Enriching 40 listings (budget 40)
+Rechecking 20 listings (budget 20)
+Recheck complete: {'checked': 20, 'live': 17, 'gone': 2, 'sold': 1, 'price_changes': 3, 'missed': 0}
 Matching rebuild complete: {'auto_matched': 71, 'review_pending': 2, 'categorised': 38, ...}
 ```
 
@@ -185,6 +195,7 @@ Changing one needs `sudo systemctl daemon-reload`.
 | `FB_SWEEP_BUDGET` | 60 | Model pairs scanned per run. **The main dial.** |
 | `FB_CATEGORY_BUDGET` | 24 | Category pairs per run, on a separate rotation. 0 disables the axis. |
 | `FB_DETAIL_BUDGET` | 40 | Listings enriched per run. One request each. |
+| `FB_RECHECK_BUDGET` | 20 | Classified listings whose item page is re-fetched per run: still for sale, current price. One request each. 0 disables. |
 | `FB_MIN_INTERVAL` | 1.5 | Seconds between requests. |
 | `FB_LOOKBACK_PAGES` | 0 | 0 = stop at the first page with nothing new. N forces N pages, for a backfill. |
 | `FB_MAX_PAGES` | 10 | Hard ceiling per search. |
@@ -244,7 +255,10 @@ there. Re-add the brand and run `tasks.py rematch`. Deleting a *category* is the
 same story on the other axis: the listings stay, they just stop being members.
 
 **A category matches nothing**
-Check what its terms are matched against. Descriptions only exist after
+If it is local (pinned to an anchor), look at its Places first: it admits nothing
+until its own searches have returned listings and taught it which towns are
+inside the radius, so a freshly created local category is empty until the first
+sweep. Then check what its terms are matched against. Descriptions only exist after
 enrichment (`detail_fetched_at`), so a phrase that only ever appears in body
 text can't fire on a listing that hasn't been enriched yet — the category fills
 in over the following runs rather than immediately. Terms in the *title* match

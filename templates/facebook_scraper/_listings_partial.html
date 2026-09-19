@@ -72,7 +72,13 @@
                 {% endif %}
             </div>
             <div class="fb-card-body">
-                <div style="font-weight:700;font-size:1.05rem;">{{ l.formatted_price or '—' }}</div>
+                <div style="font-weight:700;font-size:1.05rem;">
+                    {% if l.price_is_placeholder %}
+                        <span class="text-dim" title="Seller entered {{ l.formatted_price }} as a stand-in for 'make an offer'">Price on enquiry</span>
+                    {% else %}
+                        {{ l.formatted_price or '—' }}
+                    {% endif %}
+                </div>
                 <div style="font-size:.85rem;line-height:1.3;" class="mb-1">{{ l.title or '(untitled)' }}</div>
                 <div class="text-dim" style="font-size:.76rem;">
                     {{ l.location_text or '—' }}

@@ -54,11 +54,19 @@
     <div class="col-lg-5">
         <div class="fb-card mb-3">
             <div class="fb-card-body">
-                <div style="font-size:1.6rem;font-weight:700;line-height:1;">{{ listing.formatted_price or '—' }}</div>
+                <div style="font-size:1.6rem;font-weight:700;line-height:1;">
+                    {% if listing.price_is_placeholder %}
+                        <span class="text-dim" style="font-size:1.1rem;"
+                              title="Seller entered {{ listing.formatted_price }} as a stand-in for 'make an offer'">Price on enquiry</span>
+                    {% else %}
+                        {{ listing.formatted_price or '—' }}
+                    {% endif %}
+                </div>
                 <h1 style="font-size:1.05rem;font-weight:600;margin:.5rem 0 .35rem;">{{ listing.title or '(untitled)' }}</h1>
                 <div class="text-dim" style="font-size:.82rem;">
                     {{ listing.location_text or '—' }}
                     {% if listing.age_days is not none %} · listed {{ listing.age_days }} days ago{% endif %}
+                    {% if listing.last_checked_at %} · page checked {{ listing.last_checked_at.strftime('%d %b') }}{% endif %}
                 </div>
                 {% if listing.price_drop_summary %}
                     <div class="mt-2" style="font-size:.82rem;color:var(--fb-green);font-weight:600;">
@@ -114,6 +122,14 @@
                         {% endif %}
                     {% endif %}
                 </div>
+
+                {% if listing.categories %}
+                <div class="mb-2">
+                    {% for c in listing.categories %}
+                        <span class="chip chip-mute"><i class="bi bi-collection me-1"></i>{{ c.name }}</span>
+                    {% endfor %}
+                </div>
+                {% endif %}
 
                 {# Works for a wrong auto-match as much as an unresolved one. #}
                 <form method="post" action="{{ url_for('facebook.listing_assign', fb_id=listing.fb_id) }}"

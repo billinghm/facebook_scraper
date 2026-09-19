@@ -47,11 +47,12 @@ of the job — finding project cars to fix and flip, where you don't care which
 car it is so much as **what state it's in**. So there's a parallel axis:
 
 ```
-Category (Fixer Cars)   $300–$8,000
-  ├─ searched + matched   "needs work", "no rego", "project car"     ← costs a slot
+Category (Fixer Cars)   Brisbane only, 75 km · $300–$10,000 · parts excluded
+  ├─ searched + matched   "needs work", "no rego", "project car"     ← one query each
   ├─ match only           "non runner", "blown head gasket", …       ← free
-  ├─ − negative           "wanted to buy"                            ← vetoes
-  └─ ⊘ exclusions         brand Nissan / model Skyline               ← the car-people tax
+  ├─ − negative           "wtb", "wrecking", "skyline", "wrx"        ← vetoes, incl. the car-people tax
+  ├─ ⊘ exclusions         brand Nissan / model Skyline               ← taxonomy-backed vetoes
+  └─ ◎ places             Brisbane, Ipswich, Gold Coast, …           ← learned from its own searches
 ```
 
 The two axes are orthogonal, and a listing can be on both — a Corolla that needs
@@ -84,6 +85,26 @@ new category mines the database before it scrapes anything.
 
 Categories sweep on their own rotation with their own budget
 (`FB_CATEGORY_BUDGET`), so the two axes can never starve each other.
+
+A category can be **local**. Pinned to one anchor with its own radius, it is
+searched from there only — Facebook applies the radius server-side — and the
+towns those searches return become its **places**, the only listings it will
+admit whichever search found them. That second half matters because matching is
+a full rebuild over everything: without it a Perth Corolla that "needs work",
+dragged in by a national model sweep, would join a Brisbane hunt on its words
+alone. Facebook returns no coordinates per listing, only a "City, STATE" label,
+so the label is the geography and the search is the only trustworthy source of
+which labels are inside the radius. A local category admits nothing until its
+first sweep has taught it some towns; disable a learned town you don't want
+rather than deleting it, or the next sweep learns it back. With one anchor a
+searched term costs one query per rotation, so a local category can search a
+dozen phrases and still come round every run.
+
+Two more gates run before any words are scored: **parts** (a bumper that "needs
+work" is still a bumper — the parts dictionary decides) and **placeholder
+prices** ($1, $1234, $0: Marketplace's "make me an offer"). A placeholder is
+treated as *unknown*, so a price floor never drops a $1 non-runner, and the UI
+and the LLM prompt show it as price-on-enquiry rather than as cheap.
 
 Matching is a **full rebuild**, so editing a keyword can never leave a stale
 assignment behind. Two states deliberately survive a rebuild:
@@ -118,6 +139,7 @@ scrapers/bootstrap  Playwright, rarely   → instance/gql_session.json   (query 
 scrapers/gql_client plain HTTP, always   ← replays that captured request
 scrapers/search     budgeted sweep       → Listing rows (upsert on Facebook's own id)
 scrapers/detail     budgeted enrichment  → attributes, description, gallery
+scrapers/detail     budgeted recheck     → still for sale? price now? (classified only)
 matcher             full rebuild         → car_model_id / categories / review queue
 ```
 
@@ -154,7 +176,14 @@ it now:
   decides how a listing is described to a model.
 
 Listings that disappear flip `is_active` rather than being removed, because a
-sold car is still evidence of what the market did.
+sold car is still evidence of what the market did. For classified listings that
+flip comes only from re-fetching the item page (`FB_RECHECK_BUDGET` per run,
+least-recently-checked first), never from "a sweep didn't see it": the sweep
+stops at the first page with nothing new, so a live three-week-old car is
+routinely unseen, and a server that has been off for a fortnight would otherwise
+mark everything gone the moment it came back. The recheck also records the
+current price, so a drop lands in `PriceHistory` even when no search surfaced
+the car. The 14-day unseen cutoff applies only to the unclassified bulk.
 
 Searches also drag in tyres, beadlocks and lock kits. Those score below the
 review threshold, so the queue never asks about them — and the listings grid

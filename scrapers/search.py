@@ -22,12 +22,13 @@ import os
 import time
 from datetime import datetime, timedelta
 
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
 from ..db_instance import db
 from ..logging_setup import logger
-from ..models import (CarModel, CategoryScanState, Listing, PriceHistory,
-                      ScanState, SearchCategory, SearchLocation, utcnow)
+from ..models import (CarModel, CategoryPlace, CategoryScanState, Listing,
+                      PriceHistory, ScanState, SearchCategory, SearchLocation,
+                      listing_categories, place_key, utcnow)
 from . import images
 from .gql_client import GraphQLError, search as gql_search
 from .parse import parse_search_payload
@@ -222,16 +223,24 @@ def scan_pair(model: CarModel, location: SearchLocation) -> tuple[int, int]:
 
 def _scan_term(term: str, location: SearchLocation, *, price_min: int | None = None,
                price_max: int | None = None, label: str = "",
-               category_id: int | None = None) -> tuple[int, int]:
+               category: SearchCategory | None = None,
+               radius_km: int | None = None) -> tuple[int, int]:
     """Page through one search term at one location.
 
     Takes the price bounds directly rather than a CarModel, because both axes
     page identically — only where the bounds come from differs. ``label`` is
     for the log line, so a failure names the model or category it came from.
+    ``radius_km`` overrides the anchor's own radius (a local category searches
+    a tighter circle than the national grid). For a local ``category``, every
+    town the search returns is recorded as one the category covers.
     """
     seen = new = 0
     cursor = None
     forced_pages = lookback_pages()
+    # Towns this local category already knows, keyed for comparison, so a page
+    # of 24 listings costs no queries to learn from.
+    known_places = ({place_key(p.label): p for p in category.places}
+                    if category is not None and category.is_local else None)
 
     for page in range(1, max_pages() + 1):
         _throttle()
@@ -239,7 +248,7 @@ def _scan_term(term: str, location: SearchLocation, *, price_min: int | None = N
             payload = gql_search(
                 query=term,
                 latitude=location.latitude, longitude=location.longitude,
-                radius_km=location.radius_km, cursor=cursor, count=PAGE_SIZE,
+                radius_km=radius_km or location.radius_km, cursor=cursor, count=PAGE_SIZE,
                 # Filter at the source so junk never reaches the matcher. Year
                 # bounds have no equivalent filter, so those stay UI-side.
                 price_min=price_min, price_max=price_max,
@@ -253,8 +262,12 @@ def _scan_term(term: str, location: SearchLocation, *, price_min: int | None = N
         if not listings:
             break
 
-        page_new = sum(upsert_listing(data, location.id, category_id)
-                       for data in listings)
+        page_new = 0
+        for data in listings:
+            page_new += upsert_listing(data, location.id,
+                                       category.id if category is not None else None)
+            if known_places is not None:
+                _learn_place(category, data.get("location_text"), known_places)
         seen += len(listings)
         new += page_new
         db.session.commit()
@@ -275,6 +288,44 @@ def _scan_term(term: str, location: SearchLocation, *, price_min: int | None = N
     return seen, new
 
 
+def _learn_place(category: SearchCategory, label: str | None,
+                 known: dict[str, CategoryPlace]) -> None:
+    """Record that a local category's own search returned a listing in ``label``.
+
+    Facebook applied the category's radius to that search, so the label is
+    inside it — this is how a local category learns which towns it covers
+    without anyone maintaining a list. Re-seeing a town bumps its count, which
+    the Categories page shows so a marginal town can be judged and disabled.
+    """
+    if not label:
+        return
+    key = place_key(label)
+    place = known.get(key)
+    if place is None:
+        place = CategoryPlace(category_id=category.id, label=label.strip(), source="learned")
+        db.session.add(place)
+        known[key] = place
+    place.seen_count = (place.seen_count or 0) + 1
+
+
+def _category_locations(cat: SearchCategory,
+                        national: list[SearchLocation]) -> list[SearchLocation]:
+    """Where a category is searched from.
+
+    A local category has exactly one anchor and is searched from it whether or
+    not that anchor is enabled for the national grid — pinning IS the enabling.
+    A local category whose anchor row has gone (deleted underneath it, on a
+    database whose migrated column carries no FK) is searched from NOWHERE
+    rather than silently becoming a national sweep.
+    """
+    if cat.is_local:
+        if cat.location is None:
+            logger.warning("Category %r is pinned to a missing anchor — not searched", cat.name)
+            return []
+        return [cat.location]
+    return national
+
+
 # ── The category axis ─────────────────────────────────────────────────────────
 # Its own rotation, its own budget, its own state table. The two axes grow
 # independently: adding a dozen "fixer" phrases must not push the car models you
@@ -286,26 +337,31 @@ def select_category_pairs(budget: int | None = None):
     Mirrors :func:`select_pairs`, but the unit of work is a *term* rather than a
     category: each term is its own Facebook query, so each needs its own slot in
     the rotation. Only ``searchable_terms`` count — a match-only term costs
-    nothing here, which is the point of the flag.
+    nothing here, which is the point of the flag. A local category contributes
+    one location per term instead of every enabled anchor, so its whole grid is
+    small enough to come round every run.
     """
     budget = category_budget() if budget is None else budget
     if budget <= 0:
         return []
 
     categories = (SearchCategory.query
-                  .options(selectinload(SearchCategory.terms))
+                  .options(selectinload(SearchCategory.terms),
+                           joinedload(SearchCategory.location))
                   .filter(SearchCategory.enabled.is_(True)).all())
-    locations = SearchLocation.query.filter_by(enabled=True).all()
-    if not categories or not locations:
+    national = SearchLocation.query.filter_by(enabled=True).all()
+    if not categories:
         return []
 
     states = {(s.term_id, s.location_id): s for s in CategoryScanState.query.all()}
     now = utcnow()
 
-    scored = [
-        (_pair_staleness(states.get((term.id, loc.id)), cat.priority, now), cat, term, loc)
-        for cat in categories for term in cat.searchable_terms for loc in locations
-    ]
+    scored = []
+    for cat in categories:
+        for term in cat.searchable_terms:
+            for loc in _category_locations(cat, national):
+                scored.append((_pair_staleness(states.get((term.id, loc.id)), cat.priority, now),
+                               cat, term, loc))
     scored.sort(key=lambda row: row[0], reverse=True)
     return [(cat, term, loc) for _, cat, term, loc in scored[:budget]]
 
@@ -321,10 +377,11 @@ def _stamp_category(term_id: int, location_id: int, seen: int, new: int) -> None
 
 
 def category_pair_total() -> int:
-    """Size of the full category grid, for the "N of M" log line."""
-    terms = sum(len(c.searchable_terms) for c in
-                SearchCategory.query.filter_by(enabled=True).all())
-    return terms * SearchLocation.query.filter_by(enabled=True).count()
+    """Size of the full category grid, for the "N of M" log line. A local
+    category contributes one anchor; a national one every enabled anchor."""
+    anchors = SearchLocation.query.filter_by(enabled=True).count()
+    return sum(len(c.searchable_terms) * (1 if c.is_local else anchors)
+               for c in SearchCategory.query.filter_by(enabled=True).all())
 
 
 def sweep_categories() -> dict:
@@ -342,7 +399,7 @@ def sweep_categories() -> dict:
             seen, new = _scan_term(
                 term.term, location, price_min=cat.min_price,
                 price_max=cat.max_price, label=f"{cat.name}/{term.term}",
-                category_id=cat.id,
+                category=cat, radius_km=cat.effective_radius(location),
             )
         except Exception:
             # One bad pair must not abort the sweep — stamp it so the rotation
@@ -363,20 +420,37 @@ def sweep_categories() -> dict:
 
 
 def deactivate_stale(days: int = 14) -> int:
-    """Flag listings nothing has seen for a while as inactive.
+    """Flag UNCLASSIFIED listings nothing has seen for a while as inactive.
 
     Never deleted — a sold car is still evidence of what the market did, and the
     analysis layer will want that history.
+
+    Classified listings (matched to a model, in a category, or awaiting review)
+    are exempt, because for them "not seen" is not "gone": the sweep stops
+    paginating at the first page with nothing new, so a live three-week-old car
+    on page five is never re-seen; and after the server has been off for a
+    fortnight a wall-clock cutoff would flip every classified listing at once.
+    Their availability comes from re-fetching the item page instead — see
+    ``scrapers.detail.recheck``. For the unclassified bulk (tyres, parts, other
+    cars) accuracy doesn't matter, and this keeps the "everything available"
+    view from filling with ghosts.
     """
     cutoff = utcnow() - timedelta(days=days)
+    in_category = (db.session.query(listing_categories.c.listing_id)
+                   .filter(listing_categories.c.listing_id == Listing.fb_id)
+                   .exists())
     stale = (Listing.query
-             .filter(Listing.is_active.is_(True), Listing.last_seen_at < cutoff)
+             .filter(Listing.is_active.is_(True), Listing.last_seen_at < cutoff,
+                     Listing.car_model_id.is_(None), db.not_(in_category),
+                     db.or_(Listing.review_state.is_(None),
+                            Listing.review_state != "pending"))
              .all())
     for listing in stale:
         listing.is_active = False
     if stale:
         db.session.commit()
-        logger.info("Marked %d listings inactive (unseen for %d days)", len(stale), days)
+        logger.info("Marked %d unclassified listings inactive (unseen for %d days)",
+                    len(stale), days)
     return len(stale)
 
 

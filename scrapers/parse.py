@@ -278,8 +278,12 @@ _ATTRIBUTE_KEYS = {
 }
 
 
-def parse_detail_payload(payload: dict) -> dict:
+def parse_detail_payload(payload: dict, fb_id: str | None = None) -> dict:
     """Extract description, vehicle attributes and the photo gallery.
+
+    With ``fb_id``, also this listing's own price and sold flag. The item page
+    carries a dozen listing-shaped nodes ("more like this"), so those two are
+    read only from the node whose id is the listing's, and only once.
 
     Falls back to scanning for the attribute keys anywhere in the tree, for the
     same reason the search parser does.
@@ -294,6 +298,16 @@ def parse_detail_payload(payload: dict) -> dict:
 
     def visit(node: Any):
         if isinstance(node, dict):
+            if (fb_id and "is_sold" not in out
+                    and str(node.get("id") or "") == fb_id
+                    and ("listing_price" in node or "is_sold" in node)):
+                amount, currency, formatted = _parse_price(node)
+                if amount is not None:
+                    out["price_amount"] = amount
+                    out["price_currency"] = currency
+                    out["formatted_price"] = formatted
+                out["is_sold"] = bool(_first(node, "is_sold", "is_pending") or False)
+
             for key, value in node.items():
                 if key.startswith("vehicle_") and key not in out["_vehicle_raw"]:
                     if not isinstance(value, (dict, list)) or isinstance(value, dict):

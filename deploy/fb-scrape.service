@@ -34,6 +34,12 @@ Environment=FB_CATEGORY_BUDGET=24
 # Listings enriched per run. One request each, so this is the expensive step.
 Environment=FB_DETAIL_BUDGET=40
 
+# Classified listings (in a category or matched to a model) whose item page is
+# re-fetched per run to confirm they're still for sale and to catch price drops.
+# A sweep can't tell you a car is gone — it stops at the first page with nothing
+# new — and this is what keeps "available" honest after downtime. One request each.
+Environment=FB_RECHECK_BUDGET=20
+
 # Incremental: stop paginating at the first page with nothing new.
 Environment=FB_LOOKBACK_PAGES=0
 

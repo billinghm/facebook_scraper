@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 
 from .logging_setup import logger
 from .matcher import run_matching
-from .scrapers.detail import main as run_detail
+from .scrapers.detail import main as run_detail, recheck as run_recheck
 from .scrapers.search import main as run_search
 
 # Cross-process lock. Imported defensively (this codebase keeps optional deps
@@ -53,9 +53,10 @@ MARKER_STALE_AFTER = 3600
 
 # ── Pipeline definition ───────────────────────────────────────────────────────
 STEPS = {
-    "search": ("Marketplace sweep", run_search),
-    "detail": ("Listing enrichment", run_detail),
-    "match":  ("Taxonomy matching", run_matching),
+    "search":  ("Marketplace sweep", run_search),
+    "detail":  ("Listing enrichment", run_detail),
+    "recheck": ("Availability recheck", run_recheck),
+    "match":   ("Taxonomy matching", run_matching),
 }
 
 # Named jobs = ordered lists of steps.
@@ -66,8 +67,12 @@ STEPS = {
 JOBS = {
     "search":  ["search", "match"],
     "detail":  ["detail", "match"],
+    # recheck: re-fetch classified listings' pages (still for sale? price now?)
+    # then rematch, since a price change can move a listing in or out of a
+    # category's bounds.
+    "recheck": ["recheck", "match"],
     "rematch": ["match"],
-    "all":     ["search", "detail", "match"],
+    "all":     ["search", "detail", "recheck", "match"],
 }
 
 

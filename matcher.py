@@ -48,7 +48,7 @@ from sqlalchemy.orm import joinedload, selectinload
 from .db_instance import db
 from .logging_setup import logger
 from .models import (CarModel, CategoryExclusion, Listing, PartTerm,
-                     SearchCategory)
+                     SearchCategory, place_key)
 
 # A negative keyword silently removes a listing from consideration, so it must
 # clear a high bar — a false exclusion loses a real car with no trace.
@@ -289,6 +289,37 @@ def part_match(title: str, part_index: list[tuple[str, list[str]]]) -> str | Non
     return None
 
 
+# ── Placeholder prices ────────────────────────────────────────────────────────
+# Marketplace insists on a price, so a seller who wants offers types a token
+# one: $1, $1234, $12345, $0, or an absurd $10,000,000. About 7% of the corpus.
+# These mean "ask me" and must be neither compared nor filtered as numbers — a
+# $1 non-runner is exactly what a fixer hunt is for, and a price floor that
+# dropped it would be wrong. Rebuilt onto Listing.price_is_placeholder by
+# run_matching, alongside is_part.
+_PLACEHOLDER_MIN_REAL = 20          # no car sells for less
+_PLACEHOLDER_MAX_REAL = 500_000     # nothing that sells for more is on Marketplace
+
+
+def is_placeholder_price(amount: float | None) -> bool:
+    """True for the token prices sellers type to mean "make me an offer".
+
+    None → False: an unknown price is its own state and callers already treat
+    it as "not held against the listing".
+    """
+    if amount is None:
+        return False
+    if amount < _PLACEHOLDER_MIN_REAL or amount > _PLACEHOLDER_MAX_REAL:
+        return True
+    if amount != int(amount):
+        return False
+    digits = str(int(amount))
+    if len(digits) >= 3 and len(set(digits)) == 1:            # 111, 5555, 99999
+        return True
+    if len(digits) >= 3 and "123456789".startswith(digits):    # 123, 1234, 12345
+        return True
+    return False
+
+
 # ── Categories ────────────────────────────────────────────────────────────────
 # The second axis. A model asks "is this a Camry?"; a category asks "is this the
 # kind of thing I want?" — so the text it reads, and the rule for negatives, both
@@ -304,6 +335,13 @@ class CategoryEntry:
     excluded_model_ids: set[int] = field(default_factory=set)
     min_price: int | None = None
     max_price: int | None = None
+    exclude_parts: bool = True
+    # Geography. A local category (pinned to an anchor) admits only listings
+    # whose "City, STATE" label it has learned or been given — see
+    # CategoryPlace. An empty set on a pinned category admits nothing, which is
+    # the right answer before its first sweep has taught it any towns.
+    geo_gated: bool = False
+    places: frozenset[str] = frozenset()
 
 
 def build_category_index() -> list[CategoryEntry]:
@@ -311,6 +349,7 @@ def build_category_index() -> list[CategoryEntry]:
     categories = (
         SearchCategory.query
         .options(selectinload(SearchCategory.terms),
+                 selectinload(SearchCategory.places),
                  selectinload(SearchCategory.exclusions).joinedload(CategoryExclusion.brand),
                  selectinload(SearchCategory.exclusions).joinedload(CategoryExclusion.model))
         .filter(SearchCategory.enabled.is_(True))
@@ -361,6 +400,9 @@ def build_category_index() -> list[CategoryEntry]:
             excluded_model_ids=excluded_models,
             min_price=cat.min_price,
             max_price=cat.max_price,
+            exclude_parts=cat.exclude_parts,
+            geo_gated=cat.is_local or bool(cat.allowed_place_keys),
+            places=cat.allowed_place_keys,
         ))
     return index
 
@@ -388,6 +430,10 @@ def match_categories(listing: Listing, index: list[CategoryEntry]) -> set[int]:
     a veto silently loses a real car, so it must be based on what the listing
     IS, not on a passing mention. Excluding "skyline" should not drop a Corolla
     whose description offers to swap for one.
+
+    Before any text is scored, three cheap gates: parts (a bumper is never a
+    project car), geography (a local category admits only the places it has
+    learned), and price (a placeholder price counts as unknown, not as cheap).
     """
     title_tokens = normalize(listing.title).split()
     title_set = frozenset(title_tokens)
@@ -396,13 +442,26 @@ def match_categories(listing: Listing, index: list[CategoryEntry]) -> set[int]:
 
     hits: set[int] = set()
     price = listing.price_amount
+    # A placeholder price ($1, $1234) is "make an offer", not a number — treat
+    # it exactly like a missing one so the floor doesn't drop a real fixer.
+    price_known = price is not None and not listing.price_is_placeholder
+    place = place_key(listing.location_text)
     for entry in index:
+        # A parts listing is never a project car, however it is worded. is_part
+        # was rebuilt earlier in this same pass, so it is current.
+        if entry.exclude_parts and listing.is_part:
+            continue
+        # Geography, for a local category. Listings arrive from the national
+        # model sweeps too, and a Perth Corolla that "needs work" is not a
+        # Brisbane fixer. The label is the only geography Facebook gives us.
+        if entry.geo_gated and place not in entry.places:
+            continue
         # The price bounds are part of what the category MEANS, not just a
         # search filter. Listings arrive here from every axis — a $19,000 Soarer
         # found by a car-model sweep would otherwise sit inside a category whose
         # stated ceiling is $8,000. A missing price is not held against a
         # listing: unpriced is unknown, not out of range.
-        if price is not None:
+        if price_known:
             if entry.min_price is not None and price < entry.min_price:
                 continue
             if entry.max_price is not None and price > entry.max_price:
@@ -455,8 +514,8 @@ def run_matching() -> dict:
     cat_index = build_category_index()
     cat_objects = {c.id: c for c in SearchCategory.query.all()} if cat_index else {}
     stats = {"scanned": 0, "manual_kept": 0, "auto_matched": 0, "review_pending": 0,
-             "dismissed_kept": 0, "unmatched": 0, "parts": 0, "categorised": 0,
-             "changed": 0}
+             "dismissed_kept": 0, "unmatched": 0, "parts": 0, "placeholder_prices": 0,
+             "categorised": 0, "changed": 0}
 
     if not index and not cat_index:
         logger.warning("run_matching: no enabled models or categories — nothing to match")
@@ -472,6 +531,14 @@ def run_matching() -> dict:
             listing.is_part = is_part
         if is_part:
             stats["parts"] += 1
+
+        # Placeholder prices are a property of the listing, not of either axis,
+        # so they are rebuilt here alongside is_part and read by both.
+        placeholder = is_placeholder_price(listing.price_amount)
+        if listing.price_is_placeholder != placeholder:
+            listing.price_is_placeholder = placeholder
+        if placeholder:
+            stats["placeholder_prices"] += 1
 
         if listing.match_source == "manual":
             # Model assignment is final, but the loop continues: parts and

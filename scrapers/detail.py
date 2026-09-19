@@ -18,7 +18,7 @@ import time
 
 from ..db_instance import db
 from ..logging_setup import logger
-from ..models import Listing, ListingPhoto, listing_categories, utcnow
+from ..models import Listing, ListingPhoto, PriceHistory, listing_categories, utcnow
 from . import images
 from .parse import parse_detail_payload
 from .session import INSTANCE_DIR, load_gql_session
@@ -46,6 +46,12 @@ def _env_int(name: str, default: int) -> int:
 
 def detail_budget() -> int:
     return _env_int("FB_DETAIL_BUDGET", 40)
+
+
+def recheck_budget() -> int:
+    """Classified listings whose item page is re-fetched per run to confirm they
+    are still for sale. 0 disables rechecks."""
+    return _env_int("FB_RECHECK_BUDGET", 20)
 
 
 def max_gallery() -> int:
@@ -116,7 +122,7 @@ def fetch_detail(fb_id: str) -> tuple[dict | None, bool]:
 
     html = resp.text
     blobs = extract_json_blobs(html)
-    parsed = parse_detail_payload(blobs)
+    parsed = parse_detail_payload(blobs, fb_id=fb_id)
 
     # Keep one full page payload on disk the first time, so the real field names
     # can be read off rather than guessed at when something doesn't extract.
@@ -148,10 +154,17 @@ def apply_detail(listing: Listing, parsed: dict) -> None:
 
     urls = parsed.get("photo_urls") or []
     if urls:
-        existing = {p.remote_url for p in listing.photos}
+        # Keyed by position, not URL: Facebook's photo URLs are signed and
+        # rotate, so on a re-fetch every URL is new while the gallery is the
+        # same. Refresh the URL of a slot that hasn't been downloaded yet, add
+        # slots that don't exist, and never touch a slot already cached.
+        by_idx = {p.idx: p for p in listing.photos}
         for idx, url in enumerate(urls[:max_gallery()]):
-            if url not in existing:
+            photo = by_idx.get(idx)
+            if photo is None:
                 db.session.add(ListingPhoto(listing_id=listing.fb_id, idx=idx, remote_url=url))
+            elif not photo.local_path and photo.remote_url != url:
+                photo.remote_url = url
 
     # Store the raw vehicle fields, not just the ones we mapped. A full page dump
     # would be megabytes per listing; every `vehicle_*` key Facebook sent is the
@@ -226,13 +239,19 @@ def main() -> dict:
     in_category = (db.session.query(listing_categories.c.listing_id)
                    .filter(listing_categories.c.listing_id == Listing.fb_id)
                    .exists())
-    deprioritised = db.and_(Listing.car_model_id.is_(None),
-                            Listing.found_via_category_id.is_(None),
-                            db.not_(in_category))
+    # Three tiers, not two. Category listings first: their faults live in the
+    # description, so they cannot even be classified until enriched, and a
+    # local hunt is small enough to clear in a run or two. Model matches next:
+    # already classified from the title, enrichment adds the listing date and
+    # the specs. Then the bulk, newest first.
+    tier = db.case(
+        (db.or_(in_category, Listing.found_via_category_id.isnot(None)), 0),
+        (Listing.car_model_id.isnot(None), 1),
+        else_=2,
+    )
     pending = (Listing.query
                .filter(Listing.detail_fetched_at.is_(None), Listing.is_active.is_(True))
-               # False (0) sorts before True (1), so the wanted ones lead.
-               .order_by(deprioritised, Listing.first_seen_at.desc())
+               .order_by(tier, Listing.first_seen_at.desc())
                .limit(detail_budget()).all())
 
     stats = {"attempted": len(pending), "enriched": 0, "gone": 0, "missed": 0}
@@ -254,4 +273,77 @@ def main() -> dict:
         db.session.commit()
 
     logger.info("Enrichment complete: %s", stats)
+    return stats
+
+
+def recheck() -> dict:
+    """Re-fetch the item pages of classified listings: still for sale, and at
+    what price?
+
+    "Not seen by a sweep" is not evidence a car is gone (see
+    search.deactivate_stale), and for the listings you actually look at,
+    category members and model matches, a stale "available" is what sends you
+    to a car that sold last week. The item page is the authority: a 404 or
+    Facebook's "isn't available" means gone; a sold flag means sold; otherwise
+    the listing is live and its current price comes back with the page, so a
+    drop lands in PriceHistory even when no search would have surfaced it.
+
+    Least-recently-checked first, ``FB_RECHECK_BUDGET`` per run: a small local
+    hunt is re-verified every few runs while a large model corpus cycles slowly.
+    Listings never enriched are left to ``main``; that fetch is their first
+    check.
+    """
+    budget = recheck_budget()
+    stats = {"checked": 0, "live": 0, "gone": 0, "sold": 0, "price_changes": 0, "missed": 0}
+    if budget <= 0:
+        return stats
+
+    in_category = (db.session.query(listing_categories.c.listing_id)
+                   .filter(listing_categories.c.listing_id == Listing.fb_id)
+                   .exists())
+    pending = (Listing.query
+               .filter(Listing.is_active.is_(True), Listing.is_sold.is_(False),
+                       Listing.detail_fetched_at.isnot(None),
+                       db.or_(Listing.car_model_id.isnot(None), in_category))
+               .order_by(db.func.coalesce(Listing.last_checked_at,
+                                          Listing.detail_fetched_at).asc())
+               .limit(budget).all())
+    stats["checked"] = len(pending)
+    if not pending:
+        return stats
+
+    logger.info("Rechecking %d listings (budget %d)", len(pending), budget)
+    for listing in pending:
+        parsed, gone = fetch_detail(listing.fb_id)
+        now = utcnow()
+        listing.last_checked_at = now
+        if gone:
+            listing.is_active = False
+            stats["gone"] += 1
+        elif parsed:
+            # The page exists, so the listing is live: this counts as a sighting.
+            listing.last_seen_at = now
+            listing.is_active = True
+            stats["live"] += 1
+            if parsed.get("is_sold"):
+                listing.is_sold = True
+                stats["sold"] += 1
+            price = parsed.get("price_amount")
+            if price is not None and price != listing.price_amount:
+                logger.info("Price change on %s (recheck): %s -> %s",
+                            listing.fb_id, listing.price_amount, price)
+                listing.price_amount = price
+                if parsed.get("formatted_price"):
+                    listing.formatted_price = parsed["formatted_price"]
+                db.session.add(PriceHistory(listing_id=listing.fb_id, seen_at=now,
+                                            price_amount=price))
+                stats["price_changes"] += 1
+            # Sellers edit descriptions ("price drop", "sale pending") and
+            # photos; keep the enriched copy current too.
+            apply_detail(listing, parsed)
+        else:
+            stats["missed"] += 1
+        db.session.commit()
+
+    logger.info("Recheck complete: %s", stats)
     return stats

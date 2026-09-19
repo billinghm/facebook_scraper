@@ -7,8 +7,9 @@ from .db_instance import db
 from .logging_setup import logger
 from .matcher import normalize, score_title
 from .models import (DEFAULT_CATEGORIES, DEFAULT_PART_TERMS, CarBrand, CarModel,
-                     CategoryExclusion, CategoryTerm, Listing, ModelKeyword,
-                     PartTerm, SearchCategory, SearchLocation, listing_categories)
+                     CategoryExclusion, CategoryPlace, CategoryTerm, Listing,
+                     ModelKeyword, PartTerm, SearchCategory, SearchLocation,
+                     listing_categories, place_key)
 from .refresh import get_status, start_refresh
 from .scrapers.search import category_budget
 
@@ -531,16 +532,23 @@ def part_term_delete(term_id):
 def _categories_context() -> dict:
     categories = (SearchCategory.query
                   .options(selectinload(SearchCategory.terms),
+                           selectinload(SearchCategory.places),
+                           joinedload(SearchCategory.location),
                            selectinload(SearchCategory.exclusions)
                            .joinedload(CategoryExclusion.brand),
                            selectinload(SearchCategory.exclusions)
                            .joinedload(CategoryExclusion.model)
                            .joinedload(CarModel.brand))
                   .order_by(SearchCategory.name).all())
+    # Anchored on SearchCategory, not on the bare association table. A query
+    # with no mapped entity is routed to the DEFAULT bind, which standalone
+    # happens to be this database and embedded in the portal is a different
+    # file entirely ("no such table: listing_categories"). Exactly the class of
+    # bug that only shows up in one of the two run modes.
     member_counts = dict(
-        db.session.query(listing_categories.c.category_id,
-                         func.count(listing_categories.c.listing_id))
-        .group_by(listing_categories.c.category_id).all()
+        db.session.query(SearchCategory.id, func.count(listing_categories.c.listing_id))
+        .join(listing_categories, listing_categories.c.category_id == SearchCategory.id)
+        .group_by(SearchCategory.id).all()
     )
     # Enabled anchors decide what a searchable term actually costs, which is the
     # number that makes the budget legible on the page.
@@ -548,6 +556,10 @@ def _categories_context() -> dict:
         "categories": categories,
         "member_counts": member_counts,
         "anchor_count": SearchLocation.query.filter_by(enabled=True).count(),
+        # Every anchor, enabled or not: pinning a category to one is what
+        # enables it for that category.
+        "anchors": SearchLocation.query.order_by(SearchLocation.sort_order,
+                                                 SearchLocation.name).all(),
         "category_budget": category_budget(),
         "brands": CarBrand.query.order_by(CarBrand.name).all(),
         "models": (CarModel.query.options(joinedload(CarModel.brand))
@@ -566,13 +578,26 @@ def categories_load_defaults():
     """Create the built-in starter categories. Additive and idempotent — an
     existing category of the same name is left completely alone."""
     added = 0
+    missing_anchors = []
     for spec in DEFAULT_CATEGORIES:
         if SearchCategory.query.filter(
                 func.lower(SearchCategory.name) == spec["name"].lower()).first():
             continue
+        # A starter pinned to an anchor this database doesn't have (seed.py not
+        # run, or the anchor renamed) is created NATIONAL rather than refused,
+        # and says so — a local hunt with no anchor would search nothing.
+        anchor = None
+        if spec.get("anchor"):
+            anchor = SearchLocation.query.filter(
+                func.lower(SearchLocation.name) == spec["anchor"].lower()).first()
+            if anchor is None:
+                missing_anchors.append(spec["anchor"])
         cat = SearchCategory(name=spec["name"], notes=spec.get("notes", ""),
                              min_price=spec.get("min_price"),
-                             max_price=spec.get("max_price"))
+                             max_price=spec.get("max_price"),
+                             location_id=anchor.id if anchor else None,
+                             radius_km=spec.get("radius_km") if anchor else None,
+                             exclude_parts=spec.get("exclude_parts", True))
         db.session.add(cat)
         db.session.flush()
         for term in spec.get("search", []):
@@ -585,10 +610,15 @@ def categories_load_defaults():
         added += 1
     db.session.commit()
     if added:
-        flash(f"Created {added} categor{'y' if added == 1 else 'ies'}. "
-              f"Run a rematch to sort the listings you already have.", "info")
+        flash(f"Created {added} categor{'y' if added == 1 else 'ies'}. A local "
+              f"category admits nothing until its first sweep has taught it which "
+              f"towns it covers, so run a scrape before judging it.", "info")
     else:
         flash("Nothing to add — those categories already exist.", "warning")
+    for name in missing_anchors:
+        flash(f"No anchor named '{name}' exists, so the starter was created as a "
+              f"national hunt. Add the anchor under Locations, then pin the category "
+              f"to it in its settings.", "warning")
     return redirect(url_for("facebook.categories"))
 
 
@@ -601,11 +631,16 @@ def category_add():
             func.lower(SearchCategory.name) == name.lower()).first():
         flash(f"Category '{name}' already exists.", "warning")
     else:
+        location_id = _int_or_none("location_id")
         db.session.add(SearchCategory(
             name=name,
             notes=(request.form.get("notes") or "").strip(),
             min_price=_int_or_none("min_price"),
             max_price=_int_or_none("max_price"),
+            location_id=location_id,
+            # A radius only means anything for a pinned category.
+            radius_km=_int_or_none("radius_km") if location_id else None,
+            exclude_parts=_checkbox("exclude_parts"),
             enabled=True,
         ))
         db.session.commit()
@@ -625,6 +660,9 @@ def category_update(category_id):
         cat.match_threshold = _int_or_none("match_threshold")
         cat.priority = _int_or_none("priority") or 1
         cat.enabled = _checkbox("enabled")
+        cat.exclude_parts = _checkbox("exclude_parts")
+        cat.location_id = _int_or_none("location_id")
+        cat.radius_km = _int_or_none("radius_km") if cat.location_id else None
         db.session.commit()
     return redirect(url_for("facebook.categories"))
 
@@ -725,6 +763,52 @@ def category_exclusion_delete(exclusion_id):
     exclusion = db.session.get(CategoryExclusion, exclusion_id)
     if exclusion:
         db.session.delete(exclusion)
+        db.session.commit()
+    return redirect(url_for("facebook.categories"))
+
+
+# ── Category places (the geography of a local category) ───────────────────────
+@facebook_bp.route("/categories/<int:category_id>/places", methods=["POST"])
+def category_place_add(category_id):
+    """Add "City, STATE" labels by hand, one per line or semicolon-separated.
+
+    Mostly the list is learned from the category's own searches; this is for a
+    town the search hasn't happened to return yet. Not comma-separated: the
+    labels themselves contain one.
+    """
+    cat = db.session.get(SearchCategory, category_id)
+    if not cat:
+        return redirect(url_for("facebook.categories"))
+    existing = {place_key(p.label) for p in cat.places}
+    added = 0
+    for label in (l.strip() for l in
+                  (request.form.get("label") or "").replace(";", "\n").split("\n")):
+        if label and place_key(label) not in existing:
+            db.session.add(CategoryPlace(category_id=cat.id, label=label, source="manual"))
+            existing.add(place_key(label))
+            added += 1
+    if added:
+        db.session.commit()
+    return redirect(url_for("facebook.categories"))
+
+
+@facebook_bp.route("/categories/places/<int:place_id>/toggle", methods=["POST"])
+def category_place_toggle(place_id):
+    """Disable (or re-enable) a place. Disabling is the right move for a learned
+    town you don't want — deleting it would only have the next sweep learn it
+    back."""
+    place = db.session.get(CategoryPlace, place_id)
+    if place:
+        place.enabled = not place.enabled
+        db.session.commit()
+    return redirect(url_for("facebook.categories"))
+
+
+@facebook_bp.route("/categories/places/<int:place_id>/delete", methods=["POST"])
+def category_place_delete(place_id):
+    place = db.session.get(CategoryPlace, place_id)
+    if place:
+        db.session.delete(place)
         db.session.commit()
     return redirect(url_for("facebook.categories"))
 
@@ -884,6 +968,15 @@ def location_update(location_id):
 def location_delete(location_id):
     anchor = db.session.get(SearchLocation, location_id)
     if anchor:
+        # A local category is defined by its anchor. Deleting the anchor under
+        # it would leave a hunt that searches nowhere, so refuse until it has
+        # been unpinned or re-pinned on the Categories page.
+        pinned = SearchCategory.query.filter_by(location_id=anchor.id).all()
+        if pinned:
+            names = ", ".join(c.name for c in pinned)
+            flash(f"'{anchor.name}' is the anchor for: {names}. Unpin or re-pin those "
+                  f"categories under Categories before deleting it.", "error")
+            return redirect(url_for("facebook.locations"))
         db.session.delete(anchor)
         db.session.commit()
     return redirect(url_for("facebook.locations"))

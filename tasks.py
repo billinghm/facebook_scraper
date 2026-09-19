@@ -11,6 +11,7 @@ Usage:
     python tasks.py all              # sweep + enrich + match  (what the timers run)
     python tasks.py search           # sweep + match only
     python tasks.py detail           # enrich + match only
+    python tasks.py recheck          # re-verify classified listings are still for sale, + match
     python tasks.py rematch          # re-classify, no network
     python tasks.py bootstrap        # (re)capture the GraphQL credentials
     python tasks.py all --manual     # also clears the dashboard marker

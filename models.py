@@ -5,9 +5,10 @@ Three groups of tables:
 * **Taxonomy** (``CarBrand`` → ``CarModel`` → ``ModelKeyword``) — user-managed
   in the UI. Drives *what* gets searched (``CarModel.search_term``) and *how*
   results are classified (the keywords). See matcher.py.
-* **Scrape targets + state** (``SearchLocation``, ``ScanState``) — the coverage
-  anchors and the round-robin bookkeeping that keeps a growing taxonomy inside
-  a fixed per-run request budget.
+* **Scrape targets + state** (``SearchLocation``, ``ScanState``,
+  ``CategoryScanState``, ``CategoryPlace``) — the coverage anchors, the
+  round-robin bookkeeping that keeps a growing taxonomy inside a fixed per-run
+  request budget, and the towns a local category has learned it covers.
 * **Data** (``Listing``, ``ListingPhoto``, ``PriceHistory``) — what we found.
   Nothing here is ever deleted; listings that disappear flip ``is_active``.
 """
@@ -29,6 +30,13 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+def place_key(label: str | None) -> str:
+    """Case- and whitespace-insensitive form of a "City, STATE" label, so that
+    "Brisbane, QLD" and "brisbane,qld" are the same place. This is the only
+    geography a listing has — Facebook returns no coordinates per listing."""
+    return " ".join((label or "").replace(",", ", ").lower().split())
+
+
 # Columns added after the first release. SQLAlchemy's create_all() only creates
 # missing TABLES, never missing columns, so an existing database needs these
 # added explicitly. Same approach as nexus_chat's add_column_if_missing.
@@ -37,6 +45,11 @@ _ADDED_COLUMNS = [
     ("car_model", "search_with_brand", "BOOLEAN DEFAULT 1"),
     ("listing", "is_part", "BOOLEAN DEFAULT 0"),
     ("listing", "found_via_category_id", "INTEGER"),
+    ("listing", "price_is_placeholder", "BOOLEAN DEFAULT 0"),
+    ("listing", "last_checked_at", "DATETIME"),
+    ("search_category", "location_id", "INTEGER"),
+    ("search_category", "radius_km", "INTEGER"),
+    ("search_category", "exclude_parts", "BOOLEAN DEFAULT 1"),
 ]
 
 # Seed dictionary for the parts/car split, loadable from the Cars page.
@@ -88,49 +101,116 @@ DEFAULT_PART_TERMS = [
 # Starter category, loadable from the Categories page. Mirrors
 # DEFAULT_PART_TERMS: opinionated, immediately useful, and one click to edit.
 #
-# The split between "search" and "match" is the budget decision. A searched term
-# buys a slot in the rotation at EVERY anchor, so only phrases sellers actually
-# put in a title are worth searching; the rest ride along for free and are
-# matched against listings the other searches already brought back.
+# This is the definition of the fixer hunt: cars around Brisbane with something
+# wrong with them, cheap enough to buy, repair and sell on. Three decisions are
+# encoded here rather than left to the UI defaults:
+#
+# * It is LOCAL. Pinned to the Brisbane anchor with its own radius, so its
+#   searches never leave town, and the towns Facebook returns for those
+#   searches become the places it admits — see CategoryPlace.
+# * Parts are excluded. A bumper that "needs work" is still a bumper.
+# * The split between "search" and "match" is the budget decision, but a local
+#   category changes the arithmetic: each searched term costs ONE query per
+#   rotation instead of one per anchor, so the searched list can be generous.
 DEFAULT_CATEGORIES = [
     {
         "name": "Fixer Cars",
         "notes": (
-            "Cars that need work and aren't inflated by enthusiast demand. "
-            "Use Exclusions to drop the brands and models that carry a hobby "
-            "premium — the point is a Corolla that needs a head gasket, not a "
-            "Skyline that needs one."
+            "Cars around Brisbane that need work: buy, fix, sell. Pinned to the "
+            "Brisbane anchor at 75 km so the searches never leave town, and "
+            "priced for a project rather than a finished car. Negative terms and "
+            "Exclusions carry the car-people tax: a Corolla that needs a head "
+            "gasket, not a Skyline that needs one."
         ),
-        # A floor as well as a ceiling: without one, "R.C CAR PROJECT" at $50
-        # is a perfectly good match for "project car".
+        "anchor": "Brisbane",
+        "radius_km": 75,
+        "exclude_parts": True,
+        # A floor as well as a ceiling: without one, "R.C CAR PROJECT" at $50 is
+        # a perfectly good match for "project car". Placeholder prices ($1,
+        # $1234) are treated as unknown rather than out of range.
         "min_price": 300,
-        "max_price": 8000,
-        # Searched AND matched. Kept short on purpose: each of these costs a
-        # slot at every anchor, every rotation.
+        "max_price": 10000,
+        # Searched AND matched. Facebook matches these against descriptions as
+        # well as titles, so a phrase only ever written in body text still finds
+        # cars. One query each per rotation, from the one anchor.
         "search": [
-            "project car", "needs work", "mechanics special", "no rego",
-            "not running", "unregistered", "damaged car", "spares or repairs",
+            "needs work", "project car", "mechanics special", "not running",
+            "non runner", "wont start", "no rego", "unregistered",
+            "needs repair", "needs tlc", "hail damage", "head gasket",
+            "sold as is", "spares or repairs",
         ],
         # Match-only. Free, so be liberal — these mine the listings that the
-        # searches above (and every car-model sweep) already dragged in.
+        # searches above (and every car-model sweep) already dragged in. Multi-
+        # word on purpose: single words like "damage" and "rust" fire on "no
+        # damage" and "no rust", which describe the opposite car.
         "match": [
-            "needs tlc", "unfinished project", "non runner", "non-runner",
-            "doesnt start", "does not start", "wont start", "will not start",
-            "doesnt run", "does not run", "not roadworthy", "no roadworthy",
-            "needs repair", "needs repairs", "needs fixing", "easy fix",
-            "blown motor", "blown engine", "blown head gasket", "engine trouble",
-            "gearbox trouble", "transmission trouble", "mechanical issue",
-            "mechanical issues", "hail damage", "hail damaged", "storm damage",
-            "repairable write off", "statutory write off", "written off",
-            "rebuildable", "restoration project", "barn find", "half finished",
-            "needs a mechanic", "handyman special", "as is where is",
-            "selling as is", "sold as is", "starts and runs rough",
+            # needs something
+            "needs some work", "needs a bit of work", "needs a little work",
+            "needs love", "needs some love", "needs attention", "needs a service",
+            "needs fixing", "needs repairs", "needs a mechanic", "needs battery",
+            "needs a battery", "flat battery", "dead battery", "needs tyres",
+            "needs brakes", "needs clutch", "needs a clutch", "needs gearbox",
+            "needs motor", "needs engine", "needs rego", "needs rwc",
+            "needs roadworthy", "needs safety certificate", "needs towing",
+            "needs to be towed", "tow away", "must be towed", "bring a trailer",
+            "trailer required",
+            # doesn't go
+            "doesnt start", "does not start", "will not start", "not starting",
+            "no start", "doesnt run", "does not run", "not driving",
+            "not drivable", "undriveable", "non-runner", "turns over",
+            "cranks but", "wont turn over", "no spark", "no compression",
+            "been sitting", "sitting for", "hasnt been started", "hasnt run",
+            "not been started", "starts and runs rough", "runs rough",
+            "rough idle", "misfire", "misfiring", "overheating", "overheats",
+            "runs hot",
+            # known faults
+            "blown motor", "blown engine", "blown head gasket", "cracked head",
+            "engine trouble", "engine issue", "engine issues", "engine problem",
+            "engine problems", "engine light", "check engine light",
+            "gearbox trouble", "gearbox issue", "gearbox issues",
+            "gearbox problem", "transmission trouble", "transmission issue",
+            "transmission problem", "transmission slipping", "clutch slipping",
+            "mechanical issue", "mechanical issues", "mechanical problems",
+            "oil leak", "coolant leak", "rust repairs", "surface rust",
+            "rust spots", "rust bubbles", "rusted out", "cracked windscreen",
+            "cracked windshield",
+            # damage
+            "hail damaged", "storm damage", "accident damage", "panel damage",
+            "front end damage", "rear end damage", "written off",
+            "repairable write off", "repairable writeoff", "wovr",
+            # registration
+            "not roadworthy", "no roadworthy", "no rwc", "unroadworthy",
+            "no safety certificate", "rego expired", "expired rego",
+            "out of rego", "unreg",
+            # the honest ones
+            "easy fix", "rebuildable", "restoration project",
+            "unfinished project", "half finished", "barn find",
+            "handyman special", "as is where is", "selling as is",
+            "sell as is", "no warranty",
         ],
-        # Deliberately minimal. Which cars carry a hobby premium is a personal
-        # call, so that belongs in Exclusions (brand/model, which also catches
-        # the alias spellings) rather than being guessed here. These two are
-        # just listings that aren't a car for sale at all.
-        "negative": ["wanted to buy", "swap only"],
+        # Negatives veto on the TITLE. Three kinds: not a car for sale at all,
+        # not a whole car, and the car-people tax — models whose broken
+        # examples still sell for enthusiasm rather than condition. Statutory
+        # write-offs are here because they can never be re-registered in
+        # Australia, so there is nothing to flip.
+        "negative": [
+            # not for sale
+            "wtb", "wanted", "wanted to buy", "want to buy", "looking for",
+            "looking to buy", "cash waiting", "swap only", "swaps only",
+            # not a whole car
+            "parts only", "for parts", "wrecking", "wrecker", "dismantling",
+            "part out", "parting out", "rolling shell", "bare shell",
+            "shell only", "rc car", "remote control", "diecast", "model car",
+            # cannot be re-registered
+            "statutory write off", "stat write off", "stat wo",
+            # the car-people tax
+            "skyline", "r32", "r33", "r34", "gtr", "gt-r", "gtst", "gtt",
+            "silvia", "s13", "s14", "s15", "180sx", "200sx", "supra", "chaser",
+            "soarer", "rx7", "rx-7", "rx8", "rx-8", "mx5", "mx-5", "miata",
+            "wrx", "sti", "evo", "lancer evolution", "ae86", "gt86", "brz",
+            "type r", "integra", "nsx", "s2000", "350z", "370z", "300zx",
+            "celica gt4", "hsv", "maloo", "clubsport",
+        ],
     },
 ]
 
@@ -422,6 +502,25 @@ class SearchCategory(db.Model):
     enabled = db.Column(db.Boolean, nullable=False, default=True)
     created_at = db.Column(db.DateTime, default=utcnow)
 
+    # ── Geography ──
+    # NULL → a national hunt: searched from every enabled anchor at that
+    # anchor's own radius, membership open to any listing. Set → a LOCAL hunt:
+    # searched from this one anchor only, at ``radius_km`` if given, and
+    # membership restricted to the places it has learned (see CategoryPlace).
+    #
+    # Facebook gives no coordinates per listing, only a "City, STATE" label, so
+    # the label is the only geography a listing has. The search itself is the
+    # one trustworthy source of which labels are inside the radius, because
+    # Facebook applies the radius server-side before anything comes back.
+    location_id = db.Column(
+        db.Integer, db.ForeignKey("search_location.id", ondelete="SET NULL")
+    )
+    radius_km = db.Column(db.Integer)
+    # Skip listings the parts dictionary tagged. A bumper that "needs work" is
+    # still a bumper, and a fixer hunt is thick with them otherwise.
+    exclude_parts = db.Column(db.Boolean, nullable=False, default=True)
+
+    location = db.relationship("SearchLocation")
     terms = db.relationship(
         "CategoryTerm", back_populates="category", cascade="all, delete-orphan",
         order_by="CategoryTerm.term",
@@ -429,6 +528,24 @@ class SearchCategory(db.Model):
     exclusions = db.relationship(
         "CategoryExclusion", back_populates="category", cascade="all, delete-orphan",
     )
+    places = db.relationship(
+        "CategoryPlace", back_populates="category", cascade="all, delete-orphan",
+        order_by="CategoryPlace.label",
+    )
+
+    @property
+    def is_local(self) -> bool:
+        return self.location_id is not None
+
+    def effective_radius(self, location: "SearchLocation") -> int:
+        """Radius for a search from ``location``: the category's own if set."""
+        return self.radius_km or location.radius_km
+
+    @property
+    def allowed_place_keys(self) -> frozenset[str]:
+        """Normalised labels this category admits. Empty on a local category
+        means "nothing yet" — its first sweep teaches it."""
+        return frozenset(place_key(p.label) for p in self.places if p.enabled)
 
     @property
     def effective_match_threshold(self) -> int:
@@ -524,6 +641,40 @@ class CategoryExclusion(db.Model):
 
     def __repr__(self):
         return f"<CategoryExclusion {self.label}>"
+
+
+class CategoryPlace(db.Model):
+    """One "City, STATE" label a local category admits.
+
+    Learned, mostly: every listing a local category's own search returns
+    carries a label, and because Facebook applied the category's radius to
+    that search, the label is inside it. Places can also be typed in by hand.
+
+    Disable a learned place you don't want rather than deleting it — the next
+    sweep would only learn it again. ``seen_count`` says how many listings
+    carried the label, which is how you judge whether a town matters.
+    """
+    __bind_key__ = BIND_KEY
+
+    id = db.Column(db.Integer, primary_key=True)
+    category_id = db.Column(
+        db.Integer, db.ForeignKey("search_category.id", ondelete="CASCADE"),
+        nullable=False, index=True,
+    )
+    label = db.Column(db.String, nullable=False)          # exactly as Facebook wrote it
+    source = db.Column(db.String, nullable=False, default="learned")   # 'learned' | 'manual'
+    enabled = db.Column(db.Boolean, nullable=False, default=True)
+    seen_count = db.Column(db.Integer, nullable=False, default=0)
+    created_at = db.Column(db.DateTime, default=utcnow)
+
+    category = db.relationship("SearchCategory", back_populates="places")
+
+    __table_args__ = (
+        db.UniqueConstraint("category_id", "label", name="uix_category_place"),
+    )
+
+    def __repr__(self):
+        return f"<CategoryPlace {self.label} ({self.source})>"
 
 
 # ── Scrape targets + round-robin state ────────────────────────────────────────
@@ -678,10 +829,19 @@ class Listing(db.Model):
     # part AND an R33, which is exactly how you'd want to browse it.
     is_part = db.Column(db.Boolean, nullable=False, default=False, index=True)
 
+    # True when the price is a token rather than a number — $1, $1234, $0 —
+    # which on Marketplace means "make me an offer". Rebuilt by the matcher.
+    # Filters and the LLM prompt treat these as unpriced, never as cheap.
+    price_is_placeholder = db.Column(db.Boolean, nullable=False, default=False)
+
     # ── Pipeline state ──
     first_seen_at = db.Column(db.DateTime, default=utcnow, index=True)
     last_seen_at = db.Column(db.DateTime, default=utcnow)
     detail_fetched_at = db.Column(db.DateTime)   # NULL → still needs enrichment
+    # When the item page was last re-fetched to confirm the listing is still
+    # for sale (scrapers/detail.py recheck). NULL: never rechecked; the
+    # enrichment fetch counts as the first look.
+    last_checked_at = db.Column(db.DateTime)
     is_sold = db.Column(db.Boolean, nullable=False, default=False)
     is_active = db.Column(db.Boolean, nullable=False, default=True)
 
@@ -723,7 +883,11 @@ class Listing(db.Model):
         data = {
             "id": self.fb_id,
             "title": self.title,
-            "price": self.price_amount,
+            # A placeholder price ($1, $1234) is "make me an offer", not a
+            # number a model should compare against anything.
+            "price": None if self.price_is_placeholder else self.price_amount,
+            "price_note": ("seller used a placeholder price; enquire"
+                           if self.price_is_placeholder else None),
             "location": self.location_text,
             "year": self.year,
             "make": self.make,
@@ -740,6 +904,7 @@ class Listing(db.Model):
             "description": self.description,
             "listed_days_ago": self.age_days,
             "classified_as": self.car_model.display_name if self.car_model else None,
+            "categories": [c.name for c in self.categories],
             "is_sold": self.is_sold,
         }
         history = self.price_drop_summary

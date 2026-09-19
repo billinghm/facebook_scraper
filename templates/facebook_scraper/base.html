@@ -349,6 +349,7 @@
         var s = result.steps || {};
         if (s.search) parts.push(s.search.new + ' new of ' + s.search.seen + ' seen across ' + s.search.pairs + ' pairs');
         if (s.detail) parts.push(s.detail.enriched + ' enriched');
+        if (s.recheck && s.recheck.checked) parts.push(s.recheck.gone + ' gone of ' + s.recheck.checked + ' rechecked');
         if (s.match) parts.push(s.match.auto_matched + ' matched, ' + s.match.review_pending + ' to review');
         return parts.length ? parts.join(' · ') : 'Run finished.';
     }

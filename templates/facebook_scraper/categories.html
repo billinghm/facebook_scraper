@@ -56,11 +56,19 @@
                     including everything the car searches dragged in. A new category mines
                     the database before it scrapes anything.
                 </p>
-                <p class="text-dim mb-0" style="font-size:.78rem;">
+                <p class="text-dim mb-2" style="font-size:.78rem;">
                     Negative terms and exclusions are matched against the
                     <strong>title only</strong>. A veto silently loses a car, so it has to be
                     based on what the listing <em>is</em> — excluding "skyline" shouldn't drop
                     a Corolla whose description offers to swap for one.
+                </p>
+                <p class="text-dim mb-0" style="font-size:.78rem;">
+                    A category can be <strong>local</strong>: pinned to one anchor with its own
+                    radius. Facebook applies the radius to the search, and the towns it returns
+                    become the category's <strong>places</strong> — the only listings admitted,
+                    whichever search found them. Facebook gives no coordinates, so the town
+                    label is all the geography a listing has. Parts listings are skipped too:
+                    a bumper that needs work is still a bumper.
                 </p>
 
                 <hr class="my-3">
@@ -75,7 +83,8 @@
                 </p>
                 <p class="cost-note mb-0">
                     Each <strong>searched</strong> term costs {{ anchor_count }}
-                    {{ 'query' if anchor_count == 1 else 'queries' }} per full rotation.
+                    {{ 'query' if anchor_count == 1 else 'queries' }} per full rotation for a
+                    national category, and just <strong>one</strong> for a local one.
                     Match-only terms are free — be liberal with those.
                 </p>
             </div>
@@ -114,6 +123,31 @@
                         listings are never fetched, and they gate membership, so a car found
                         by some other search can't sit in a category it's priced out of.
                     </p>
+                    <div class="row g-2 mb-2">
+                        <div class="col-7">
+                            <label class="form-label">Anchor</label>
+                            <select class="form-select form-select-sm" name="location_id">
+                                <option value="">Everywhere (all enabled anchors)</option>
+                                {% for a in anchors %}
+                                    <option value="{{ a.id }}">{{ a.name }} only</option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                        <div class="col-5">
+                            <label class="form-label">Radius km</label>
+                            <input class="form-control form-control-sm" name="radius_km"
+                                   type="number" placeholder="anchor's own">
+                        </div>
+                    </div>
+                    <label class="d-flex align-items-center gap-1 text-dim mb-2"
+                           style="font-size:.78rem;">
+                        <input type="checkbox" name="exclude_parts" checked> exclude parts listings
+                    </label>
+                    <p class="cost-note mb-2">
+                        Pin a category to one anchor for a local hunt: it's searched from there
+                        only, at the radius you give, and admits only the towns that search
+                        returns.
+                    </p>
                     <button class="btn btn-fb w-100 btn-sm" type="submit">Create category</button>
                 </form>
 
@@ -125,8 +159,9 @@
                     </button>
                 </form>
                 <p class="cost-note mb-0 mt-2">
-                    A ready-made "Fixer Cars": 8 searched phrases, ~40 match-only ones, and a
-                    couple of exclusions. Edit anything after loading.
+                    A ready-made "Fixer Cars": Brisbane only at 75 km, $300–$10,000, parts
+                    excluded, 14 searched phrases, ~120 match-only ones and a negative list
+                    that carries the car-people tax. Edit anything after loading.
                 </p>
                 {% endif %}
             </div>
@@ -157,7 +192,12 @@
                 <div class="d-flex align-items-center gap-2">
                     <span class="mono text-dim" style="font-size:.72rem;">
                         {{ '{:,}'.format(member_counts.get(cat.id, 0)) }} listings ·
-                        {{ searched|length * anchor_count }} queries/rotation
+                        {{ searched|length * (1 if cat.is_local else anchor_count) }} queries/rotation
+                        {% if cat.is_local %}
+                            · <i class="bi bi-geo-alt-fill"></i>
+                            {{ cat.location.name if cat.location else 'missing anchor' }}
+                            {% if cat.radius_km %}{{ cat.radius_km }} km{% endif %}
+                        {% endif %}
                     </span>
                     <form method="post"
                           action="{{ url_for('facebook.category_delete', category_id=cat.id) }}"
@@ -178,11 +218,12 @@
                 <div class="term-group">
                     <h3><i class="bi bi-search"></i> Searched &amp; matched
                         <span class="text-faint" style="text-transform:none;font-weight:400;">
-                            — sent to Facebook, {{ anchor_count }} queries each per rotation
+                            — sent to Facebook, {{ 1 if cat.is_local else anchor_count }}
+                            {{ 'query' if cat.is_local or anchor_count == 1 else 'queries' }} each per rotation
                         </span>
                     </h3>
                     {% for t in searched %}
-                        <span class="chip chip-pos">{{ t.term }}
+                        <span class="chip chip-pos" {% if t.term.split()|length == 1 %}title="One word: matched anywhere with no phrase check, so it fires on the opposite meaning too ('damage' on 'no damage'). Prefer a phrase."{% endif %}>{{ t.term }}{% if t.term.split()|length == 1 %} <i class="bi bi-exclamation-circle" style="font-size:.7rem;"></i>{% endif %}
                             <form method="post" class="d-inline"
                                   action="{{ url_for('facebook.category_term_toggle_search', term_id=t.id) }}">
                                 <button class="btn-icon toggle" type="submit"
@@ -212,11 +253,11 @@
                         </span>
                     </h3>
                     {% for t in matchonly %}
-                        <span class="chip chip-mute">{{ t.term }}
+                        <span class="chip chip-mute" {% if t.term.split()|length == 1 %}title="One word: matched anywhere with no phrase check, so it fires on the opposite meaning too ('damage' on 'no damage'). Prefer a phrase."{% endif %}>{{ t.term }}{% if t.term.split()|length == 1 %} <i class="bi bi-exclamation-circle" style="font-size:.7rem;"></i>{% endif %}
                             <form method="post" class="d-inline"
                                   action="{{ url_for('facebook.category_term_toggle_search', term_id=t.id) }}">
                                 <button class="btn-icon toggle" type="submit"
-                                        title="Also search Facebook for this ({{ anchor_count }} queries per rotation)">
+                                        title="Also search Facebook for this ({{ 1 if cat.is_local else anchor_count }} queries per rotation)">
                                     <i class="bi bi-toggle-off"></i>
                                 </button>
                             </form>
@@ -334,10 +375,61 @@
                     </p>
                 </div>
 
+                {% if cat.is_local or cat.places %}
+                <hr class="my-3">
+                <div class="term-group">
+                    <h3><i class="bi bi-geo-alt"></i> Places
+                        <span class="text-faint" style="text-transform:none;font-weight:400;">
+                            — towns this category admits, learned from its own searches
+                        </span>
+                    </h3>
+                    {% for p in cat.places %}
+                        <span class="chip {{ 'chip-pos' if p.enabled else 'chip-mute' }}"
+                              title="{{ p.source }} · seen on {{ p.seen_count }} listing(s){{ '' if p.enabled else ' · disabled' }}"
+                              {% if not p.enabled %}style="text-decoration:line-through;opacity:.7;"{% endif %}>
+                            {{ p.label }}
+                            <span class="text-faint" style="font-size:.65rem;">{{ p.seen_count }}</span>
+                            <form method="post" class="d-inline"
+                                  action="{{ url_for('facebook.category_place_toggle', place_id=p.id) }}">
+                                <button class="btn-icon toggle" type="submit"
+                                        title="{{ 'Disable — stop admitting this town' if p.enabled else 'Re-enable' }}">
+                                    <i class="bi {{ 'bi-toggle-on' if p.enabled else 'bi-toggle-off' }}"></i>
+                                </button>
+                            </form>
+                            {% if p.source == 'manual' %}
+                            <form method="post" class="d-inline"
+                                  action="{{ url_for('facebook.category_place_delete', place_id=p.id) }}">
+                                <button class="btn-icon" type="submit" title="Remove">
+                                    <i class="bi bi-x"></i>
+                                </button>
+                            </form>
+                            {% endif %}
+                        </span>
+                    {% else %}
+                        <span class="text-faint" style="font-size:.76rem;">
+                            None yet — nothing is admitted until the first sweep from
+                            {{ cat.location.name if cat.location else 'its anchor' }} has
+                            returned some listings and taught this category its towns.
+                        </span>
+                    {% endfor %}
+                    <form class="d-flex gap-1 mt-2" method="post"
+                          action="{{ url_for('facebook.category_place_add', category_id=cat.id) }}">
+                        <input class="form-control form-control-sm" name="label" required
+                               placeholder="Ipswich, QLD; Logan, QLD" style="max-width:280px;">
+                        <button class="btn btn-soft btn-sm" type="submit">Add place</button>
+                    </form>
+                    <p class="cost-note mb-0 mt-1">
+                        Disable a learned town you don't want rather than removing it — the next
+                        sweep would only learn it back. The number is how many listings carried
+                        that label.
+                    </p>
+                </div>
+                {% endif %}
+
                 <!-- Settings, collapsed: boilerplate on every category -->
                 <details class="mt-3">
                     <summary class="text-faint" style="font-size:.74rem; cursor:pointer;">
-                        Settings — price bounds, threshold, priority
+                        Settings — anchor, radius, price bounds, threshold, priority
                     </summary>
                     <form class="row g-2 align-items-end mt-1" method="post"
                           action="{{ url_for('facebook.category_update', category_id=cat.id) }}">
@@ -371,6 +463,25 @@
                             <input class="form-control form-control-sm" name="priority"
                                    type="number" value="{{ cat.priority }}">
                         </div>
+                        <div class="col-6 col-md-4">
+                            <label class="form-label" title="Pin to one anchor for a local hunt; leave on Everywhere for a national one.">
+                                Anchor
+                            </label>
+                            <select class="form-select form-select-sm" name="location_id">
+                                <option value="">Everywhere (all enabled anchors)</option>
+                                {% for a in anchors %}
+                                    <option value="{{ a.id }}" {{ 'selected' if cat.location_id == a.id }}>{{ a.name }} only</option>
+                                {% endfor %}
+                            </select>
+                        </div>
+                        <div class="col-6 col-md-2">
+                            <label class="form-label" title="Search radius from the anchor. Blank uses the anchor's own.">
+                                Radius km
+                            </label>
+                            <input class="form-control form-control-sm" name="radius_km"
+                                   type="number" placeholder="anchor's"
+                                   value="{{ cat.radius_km if cat.radius_km is not none }}">
+                        </div>
                         <div class="col-12">
                             <label class="form-label">Notes</label>
                             <textarea class="form-control form-control-sm" name="notes"
@@ -381,6 +492,14 @@
                                    style="font-size:.78rem;">
                                 <input type="checkbox" name="enabled" {{ 'checked' if cat.enabled }}>
                                 enabled
+                            </label>
+                        </div>
+                        <div class="col-auto">
+                            <label class="d-flex align-items-center gap-1 text-dim mb-0"
+                                   style="font-size:.78rem;"
+                                   title="Skip listings the parts dictionary tagged. A bumper that needs work is still a bumper.">
+                                <input type="checkbox" name="exclude_parts" {{ 'checked' if cat.exclude_parts }}>
+                                exclude parts
                             </label>
                         </div>
                         <div class="col-auto">
