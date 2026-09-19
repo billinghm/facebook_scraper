@@ -610,15 +610,11 @@ def categories_load_defaults():
         added += 1
     db.session.commit()
     if added:
-        flash(f"Created {added} categor{'y' if added == 1 else 'ies'}. A local "
-              f"category admits nothing until its first sweep has taught it which "
-              f"towns it covers, so run a scrape before judging it.", "info")
+        flash(f"Created {added} categor{'y' if added == 1 else 'ies'}.", "info")
     else:
         flash("Nothing to add — those categories already exist.", "warning")
     for name in missing_anchors:
-        flash(f"No anchor named '{name}' exists, so the starter was created as a "
-              f"national hunt. Add the anchor under Locations, then pin the category "
-              f"to it in its settings.", "warning")
+        flash(f"No anchor named '{name}'; created without one.", "warning")
     return redirect(url_for("facebook.categories"))
 
 
@@ -974,8 +970,7 @@ def location_delete(location_id):
         pinned = SearchCategory.query.filter_by(location_id=anchor.id).all()
         if pinned:
             names = ", ".join(c.name for c in pinned)
-            flash(f"'{anchor.name}' is the anchor for: {names}. Unpin or re-pin those "
-                  f"categories under Categories before deleting it.", "error")
+            flash(f"'{anchor.name}' is the anchor for: {names}. Unpin first.", "error")
             return redirect(url_for("facebook.locations"))
         db.session.delete(anchor)
         db.session.commit()

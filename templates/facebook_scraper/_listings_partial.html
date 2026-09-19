@@ -74,7 +74,7 @@
             <div class="fb-card-body">
                 <div style="font-weight:700;font-size:1.05rem;">
                     {% if l.price_is_placeholder %}
-                        <span class="text-dim" title="Seller entered {{ l.formatted_price }} as a stand-in for 'make an offer'">Price on enquiry</span>
+                        <span class="text-dim" title="listed as {{ l.formatted_price }}">Price on enquiry</span>
                     {% else %}
                         {{ l.formatted_price or '—' }}
                     {% endif %}

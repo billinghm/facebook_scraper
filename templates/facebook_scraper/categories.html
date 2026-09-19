@@ -3,522 +3,265 @@
 
 {% block head_extra %}
 <style>
-    /* Terms are grouped by what they COST, not alphabetically, because that's
-       the decision you're actually making when you add one. */
     .term-group + .term-group { margin-top: .6rem; }
     .term-group h3 {
         font-size: .72rem; font-weight: 600; text-transform: uppercase;
         letter-spacing: .04em; color: var(--text-muted); margin: 0 0 .3rem;
     }
-    .chip-mute {
-        background: var(--bg-inset); color: var(--text-secondary);
-        border-color: var(--border);
-    }
+    .chip-mute { background: var(--bg-inset); color: var(--text-secondary); border-color: var(--border); }
+    .chip-off  { text-decoration: line-through; opacity: .7; }
     .chip form { display: inline; }
     .chip .btn-icon.toggle:hover { color: var(--fb-blue); }
-    .cost-note { font-size: .72rem; color: var(--text-muted); }
+    .small-label { font-size: .78rem; }
+    .none { font-size: .76rem; }
 </style>
 {% endblock %}
 
 {% block content %}
+{% macro term_chip(t, cls, toggle_title, toggle_icon) -%}
+<span class="chip {{ cls }}"{% if t.term.split()|length == 1 %} title="single word: no phrase check"{% endif %}>{{ t.term }}{% if t.term.split()|length == 1 %} <i class="bi bi-exclamation-circle" style="font-size:.7rem;"></i>{% endif %}
+    <form method="post" class="d-inline" action="{{ url_for('facebook.category_term_toggle_search', term_id=t.id) }}">
+        <button class="btn-icon toggle" type="submit" title="{{ toggle_title }}"><i class="bi {{ toggle_icon }}"></i></button>
+    </form>
+    <form method="post" class="d-inline" action="{{ url_for('facebook.category_term_delete', term_id=t.id) }}">
+        <button class="btn-icon" type="submit" title="Remove"><i class="bi bi-x"></i></button>
+    </form>
+</span>
+{%- endmacro %}
+
 <div class="page-header d-flex justify-content-between align-items-end flex-wrap gap-2">
-    <div>
-        <h1>Categories</h1>
-        <p>
-            The second way to hunt. A car model asks "is this a Camry?"; a category asks
-            "is this the kind of thing I want?"
-        </p>
-    </div>
+    <h1>Categories</h1>
     <form method="post" action="{{ url_for('facebook.rematch') }}">
-        <button class="btn btn-soft" type="submit">
-            <i class="bi bi-arrow-repeat me-1"></i>Rematch all listings
-        </button>
+        <button class="btn btn-soft" type="submit"><i class="bi bi-arrow-repeat me-1"></i>Rematch all listings</button>
     </form>
 </div>
 
 <div class="row g-3">
-    <!-- ── Explainer + new category ───────────────────────────────────────── -->
     <div class="col-lg-4">
-        <div class="fb-card" style="position: sticky; top: 1rem;">
-            <div class="fb-card-header">
-                <h2 class="fb-card-title"><i class="bi bi-collection me-1"></i>How categories work</h2>
-            </div>
-            <div class="fb-card-body">
-                <p class="text-dim mb-2" style="font-size:.78rem;">
-                    A category's terms are matched against the <strong>title and the
-                    description</strong> — the opposite of car models, which ignore
-                    descriptions. "Needs work, been sitting two years" is nearly always body
-                    text, and that's the signal you're after.
-                </p>
-                <p class="text-dim mb-2" style="font-size:.78rem;">
-                    Membership is rebuilt from scratch on every match, so adding a term
-                    <strong>retroactively</strong> claims listings you already have —
-                    including everything the car searches dragged in. A new category mines
-                    the database before it scrapes anything.
-                </p>
-                <p class="text-dim mb-2" style="font-size:.78rem;">
-                    Negative terms and exclusions are matched against the
-                    <strong>title only</strong>. A veto silently loses a car, so it has to be
-                    based on what the listing <em>is</em> — excluding "skyline" shouldn't drop
-                    a Corolla whose description offers to swap for one.
-                </p>
-                <p class="text-dim mb-0" style="font-size:.78rem;">
-                    A category can be <strong>local</strong>: pinned to one anchor with its own
-                    radius. Facebook applies the radius to the search, and the towns it returns
-                    become the category's <strong>places</strong> — the only listings admitted,
-                    whichever search found them. Facebook gives no coordinates, so the town
-                    label is all the geography a listing has. Parts listings are skipped too:
-                    a bumper that needs work is still a bumper.
-                </p>
-
-                <hr class="my-3">
-
-                <h3 style="font-size:.8rem;font-weight:600;" class="mb-2">Search budget</h3>
-                <p class="text-dim mb-2" style="font-size:.78rem;">
-                    Categories sweep on their own rotation with their own budget, so they can
-                    never starve the car models (or be starved by them). Right now that's
-                    <span class="mono">{{ category_budget }}</span> pairs per run across
-                    <span class="mono">{{ anchor_count }}</span> enabled
-                    {{ 'anchor' if anchor_count == 1 else 'anchors' }}.
-                </p>
-                <p class="cost-note mb-0">
-                    Each <strong>searched</strong> term costs {{ anchor_count }}
-                    {{ 'query' if anchor_count == 1 else 'queries' }} per full rotation for a
-                    national category, and just <strong>one</strong> for a local one.
-                    Match-only terms are free — be liberal with those.
-                </p>
-            </div>
-        </div>
-
-        <div class="fb-card mt-3">
+        <div class="fb-card">
             <div class="fb-card-header">
                 <h2 class="fb-card-title"><i class="bi bi-plus-circle me-1"></i>New category</h2>
+                <span class="mono text-dim" style="font-size:.72rem;">budget {{ category_budget }}/run · {{ anchor_count }} anchors</span>
             </div>
             <div class="fb-card-body">
                 <form method="post" action="{{ url_for('facebook.category_add') }}">
                     <div class="mb-2">
                         <label class="form-label">Name</label>
-                        <input class="form-control form-control-sm" name="name" required
-                               placeholder="Fixer Cars">
+                        <input class="form-control form-control-sm" name="name" required>
                     </div>
-                    <div class="mb-2">
-                        <label class="form-label">Notes</label>
-                        <textarea class="form-control form-control-sm" name="notes" rows="2"
-                                  placeholder="What this hunt is for."></textarea>
-                    </div>
-                    <div class="row g-2 mb-2">
-                        <div class="col-6">
-                            <label class="form-label">Min price</label>
-                            <input class="form-control form-control-sm" name="min_price"
-                                   type="number" placeholder="—">
-                        </div>
-                        <div class="col-6">
-                            <label class="form-label">Max price</label>
-                            <input class="form-control form-control-sm" name="max_price"
-                                   type="number" placeholder="8000">
-                        </div>
-                    </div>
-                    <p class="cost-note mb-2">
-                        Price bounds do two jobs: they're sent to Facebook so out-of-range
-                        listings are never fetched, and they gate membership, so a car found
-                        by some other search can't sit in a category it's priced out of.
-                    </p>
                     <div class="row g-2 mb-2">
                         <div class="col-7">
                             <label class="form-label">Anchor</label>
                             <select class="form-select form-select-sm" name="location_id">
-                                <option value="">Everywhere (all enabled anchors)</option>
-                                {% for a in anchors %}
-                                    <option value="{{ a.id }}">{{ a.name }} only</option>
-                                {% endfor %}
+                                <option value="">Everywhere</option>
+                                {% for a in anchors %}<option value="{{ a.id }}">{{ a.name }}</option>{% endfor %}
                             </select>
                         </div>
                         <div class="col-5">
                             <label class="form-label">Radius km</label>
-                            <input class="form-control form-control-sm" name="radius_km"
-                                   type="number" placeholder="anchor's own">
+                            <input class="form-control form-control-sm mono" name="radius_km" type="number" min="1" max="500">
                         </div>
                     </div>
-                    <label class="d-flex align-items-center gap-1 text-dim mb-2"
-                           style="font-size:.78rem;">
-                        <input type="checkbox" name="exclude_parts" checked> exclude parts listings
+                    <div class="row g-2 mb-2">
+                        <div class="col-6">
+                            <label class="form-label">Min $</label>
+                            <input class="form-control form-control-sm mono" name="min_price" type="number">
+                        </div>
+                        <div class="col-6">
+                            <label class="form-label">Max $</label>
+                            <input class="form-control form-control-sm mono" name="max_price" type="number">
+                        </div>
+                    </div>
+                    <div class="mb-2">
+                        <label class="form-label">Notes</label>
+                        <textarea class="form-control form-control-sm" name="notes" rows="2"></textarea>
+                    </div>
+                    <label class="d-flex align-items-center gap-1 text-dim mb-3 small-label">
+                        <input type="checkbox" name="exclude_parts" checked> exclude parts
                     </label>
-                    <p class="cost-note mb-2">
-                        Pin a category to one anchor for a local hunt: it's searched from there
-                        only, at the radius you give, and admits only the towns that search
-                        returns.
-                    </p>
-                    <button class="btn btn-fb w-100 btn-sm" type="submit">Create category</button>
+                    <button class="btn btn-fb w-100 btn-sm" type="submit">Create</button>
                 </form>
-
                 {% if has_defaults %}
-                <form method="post" action="{{ url_for('facebook.categories_load_defaults') }}"
-                      class="mt-2">
-                    <button class="btn btn-soft btn-sm w-100" type="submit">
-                        <i class="bi bi-download me-1"></i>Load the starter category
-                    </button>
+                <form method="post" action="{{ url_for('facebook.categories_load_defaults') }}" class="mt-2">
+                    <button class="btn btn-soft btn-sm w-100" type="submit"><i class="bi bi-download me-1"></i>Load starter (Fixer Cars)</button>
                 </form>
-                <p class="cost-note mb-0 mt-2">
-                    A ready-made "Fixer Cars": Brisbane only at 75 km, $300–$10,000, parts
-                    excluded, 14 searched phrases, ~120 match-only ones and a negative list
-                    that carries the car-people tax. Edit anything after loading.
-                </p>
                 {% endif %}
             </div>
         </div>
     </div>
 
-    <!-- ── The categories ─────────────────────────────────────────────────── -->
     <div class="col-lg-8">
         {% if not categories %}
-            <div class="fb-card"><div class="empty-state">
-                <i class="bi bi-collection"></i>
-                No categories yet. Create one on the left, or load the starter
-                "Fixer Cars" to see the shape of it.
-            </div></div>
+            <div class="fb-card"><div class="empty-state"><i class="bi bi-collection"></i>No categories yet.</div></div>
         {% endif %}
 
         {% for cat in categories %}
-        {% set searched = cat.terms | selectattr('search') | rejectattr('is_negative') | list %}
+        {% set searched  = cat.terms | selectattr('search') | rejectattr('is_negative') | list %}
         {% set matchonly = cat.terms | rejectattr('search') | rejectattr('is_negative') | list %}
         {% set negatives = cat.terms | selectattr('is_negative') | list %}
+        {% set per_term  = 1 if cat.is_local else anchor_count %}
         <div class="fb-card mb-3">
             <div class="fb-card-header">
                 <h2 class="fb-card-title">
-                    {% if not cat.enabled %}<i class="bi bi-pause-circle text-faint me-1"
-                        title="Disabled — not searched, not matched"></i>{% endif %}
+                    {% if not cat.enabled %}<i class="bi bi-pause-circle text-faint me-1" title="Disabled"></i>{% endif %}
                     {{ cat.name }}
                 </h2>
                 <div class="d-flex align-items-center gap-2">
                     <span class="mono text-dim" style="font-size:.72rem;">
-                        {{ '{:,}'.format(member_counts.get(cat.id, 0)) }} listings ·
-                        {{ searched|length * (1 if cat.is_local else anchor_count) }} queries/rotation
+                        {{ '{:,}'.format(member_counts.get(cat.id, 0)) }} listings
+                        · {{ searched|length * per_term }} queries/rotation
                         {% if cat.is_local %}
-                            · <i class="bi bi-geo-alt-fill"></i>
-                            {{ cat.location.name if cat.location else 'missing anchor' }}
-                            {% if cat.radius_km %}{{ cat.radius_km }} km{% endif %}
+                            · <i class="bi bi-geo-alt-fill"></i> {{ cat.location.name if cat.location else 'missing anchor' }}{% if cat.radius_km %} {{ cat.radius_km }} km{% endif %}
+                        {% endif %}
+                        {% if cat.min_price is not none or cat.max_price is not none %}
+                            · {% if cat.min_price is not none %}${{ '{:,}'.format(cat.min_price) }}{% endif %}–{% if cat.max_price is not none %}${{ '{:,}'.format(cat.max_price) }}{% endif %}
                         {% endif %}
                     </span>
-                    <form method="post"
-                          action="{{ url_for('facebook.category_delete', category_id=cat.id) }}"
-                          onsubmit="return confirm('Delete the category {{ cat.name }}?\n\nIts {{ member_counts.get(cat.id, 0) }} listing(s) stay in the database — they just stop being in this category.');">
-                        <button class="btn-icon" type="submit" title="Delete category">
-                            <i class="bi bi-trash"></i>
-                        </button>
+                    <form method="post" action="{{ url_for('facebook.category_delete', category_id=cat.id) }}"
+                          onsubmit="return confirm('Delete {{ cat.name }}?');">
+                        <button class="btn-icon" type="submit" title="Delete"><i class="bi bi-trash"></i></button>
                     </form>
                 </div>
             </div>
 
             <div class="fb-card-body">
-                {% if cat.notes %}
-                    <p class="text-dim mb-2" style="font-size:.78rem;">{{ cat.notes }}</p>
-                {% endif %}
+                {% if cat.notes %}<p class="text-dim mb-2 small-label">{{ cat.notes }}</p>{% endif %}
 
-                <!-- Terms, grouped by what they cost -->
                 <div class="term-group">
-                    <h3><i class="bi bi-search"></i> Searched &amp; matched
-                        <span class="text-faint" style="text-transform:none;font-weight:400;">
-                            — sent to Facebook, {{ 1 if cat.is_local else anchor_count }}
-                            {{ 'query' if cat.is_local or anchor_count == 1 else 'queries' }} each per rotation
-                        </span>
-                    </h3>
-                    {% for t in searched %}
-                        <span class="chip chip-pos" {% if t.term.split()|length == 1 %}title="One word: matched anywhere with no phrase check, so it fires on the opposite meaning too ('damage' on 'no damage'). Prefer a phrase."{% endif %}>{{ t.term }}{% if t.term.split()|length == 1 %} <i class="bi bi-exclamation-circle" style="font-size:.7rem;"></i>{% endif %}
-                            <form method="post" class="d-inline"
-                                  action="{{ url_for('facebook.category_term_toggle_search', term_id=t.id) }}">
-                                <button class="btn-icon toggle" type="submit"
-                                        title="Make match-only (stop searching it)">
-                                    <i class="bi bi-toggle-on"></i>
-                                </button>
-                            </form>
-                            <form method="post" class="d-inline"
-                                  action="{{ url_for('facebook.category_term_delete', term_id=t.id) }}">
-                                <button class="btn-icon" type="submit" title="Remove">
-                                    <i class="bi bi-x"></i>
-                                </button>
-                            </form>
-                        </span>
-                    {% else %}
-                        <span class="text-faint" style="font-size:.76rem;">
-                            None — this category matches listings other searches found, but
-                            never fetches any of its own.
-                        </span>
-                    {% endfor %}
+                    <h3>Searched <span class="text-faint" style="text-transform:none;font-weight:400;">{{ per_term }}/rotation each</span></h3>
+                    {% for t in searched %}{{ term_chip(t, 'chip-pos', 'Make match-only', 'bi-toggle-on') }}
+                    {% else %}<span class="text-faint none">none</span>{% endfor %}
                 </div>
-
                 <div class="term-group">
-                    <h3><i class="bi bi-funnel"></i> Match only
-                        <span class="text-faint" style="text-transform:none;font-weight:400;">
-                            — free, never searched
-                        </span>
-                    </h3>
-                    {% for t in matchonly %}
-                        <span class="chip chip-mute" {% if t.term.split()|length == 1 %}title="One word: matched anywhere with no phrase check, so it fires on the opposite meaning too ('damage' on 'no damage'). Prefer a phrase."{% endif %}>{{ t.term }}{% if t.term.split()|length == 1 %} <i class="bi bi-exclamation-circle" style="font-size:.7rem;"></i>{% endif %}
-                            <form method="post" class="d-inline"
-                                  action="{{ url_for('facebook.category_term_toggle_search', term_id=t.id) }}">
-                                <button class="btn-icon toggle" type="submit"
-                                        title="Also search Facebook for this ({{ 1 if cat.is_local else anchor_count }} queries per rotation)">
-                                    <i class="bi bi-toggle-off"></i>
-                                </button>
-                            </form>
-                            <form method="post" class="d-inline"
-                                  action="{{ url_for('facebook.category_term_delete', term_id=t.id) }}">
-                                <button class="btn-icon" type="submit" title="Remove">
-                                    <i class="bi bi-x"></i>
-                                </button>
-                            </form>
-                        </span>
-                    {% else %}
-                        <span class="text-faint" style="font-size:.76rem;">None yet.</span>
-                    {% endfor %}
+                    <h3>Match only</h3>
+                    {% for t in matchonly %}{{ term_chip(t, 'chip-mute', 'Search this term too', 'bi-toggle-off') }}
+                    {% else %}<span class="text-faint none">none</span>{% endfor %}
                 </div>
-
                 <div class="term-group">
-                    <h3><i class="bi bi-slash-circle"></i> Negative
-                        <span class="text-faint" style="text-transform:none;font-weight:400;">
-                            — vetoes the listing, title only
-                        </span>
-                    </h3>
+                    <h3>Negative</h3>
                     {% for t in negatives %}
                         <span class="chip chip-neg">{{ t.term }}
-                            <form method="post" class="d-inline"
-                                  action="{{ url_for('facebook.category_term_delete', term_id=t.id) }}">
-                                <button class="btn-icon" type="submit" title="Remove">
-                                    <i class="bi bi-x"></i>
-                                </button>
+                            <form method="post" class="d-inline" action="{{ url_for('facebook.category_term_delete', term_id=t.id) }}">
+                                <button class="btn-icon" type="submit" title="Remove"><i class="bi bi-x"></i></button>
                             </form>
                         </span>
-                    {% else %}
-                        <span class="text-faint" style="font-size:.76rem;">None yet.</span>
-                    {% endfor %}
+                    {% else %}<span class="text-faint none">none</span>{% endfor %}
                 </div>
 
-                <form class="row g-2 align-items-end mt-2" method="post"
-                      action="{{ url_for('facebook.category_term_add', category_id=cat.id) }}">
+                <form class="row g-2 align-items-end mt-2" method="post" action="{{ url_for('facebook.category_term_add', category_id=cat.id) }}">
                     <div class="col-12 col-md-6">
-                        <label class="form-label">Add terms</label>
-                        <input class="form-control form-control-sm" name="term" required
-                               placeholder="needs work, no rego, unfinished project">
+                        <input class="form-control form-control-sm" name="term" required placeholder="add terms, comma separated">
                     </div>
                     <div class="col-auto">
-                        <label class="d-flex align-items-center gap-1 text-dim mb-0"
-                               style="font-size:.78rem;">
-                            <input type="checkbox" name="search"> search Facebook
-                        </label>
-                        <label class="d-flex align-items-center gap-1 text-dim mb-0"
-                               style="font-size:.78rem;">
-                            <input type="checkbox" name="is_negative"> negative
-                        </label>
+                        <label class="d-flex align-items-center gap-1 text-dim mb-0 small-label"><input type="checkbox" name="search"> search</label>
+                        <label class="d-flex align-items-center gap-1 text-dim mb-0 small-label"><input type="checkbox" name="is_negative"> negative</label>
                     </div>
-                    <div class="col-auto">
-                        <button class="btn btn-soft btn-sm" type="submit">Add</button>
-                    </div>
-                    <div class="col-12">
-                        <p class="cost-note mb-0">
-                            Comma- or newline-separated. Left unticked they're match-only,
-                            which is free — that's the right default for most phrasings.
-                        </p>
-                    </div>
+                    <div class="col-auto"><button class="btn btn-soft btn-sm" type="submit">Add</button></div>
                 </form>
 
-                <!-- Exclusions -->
                 <hr class="my-3">
                 <div class="term-group">
-                    <h3><i class="bi bi-ban"></i> Exclusions
-                        <span class="text-faint" style="text-transform:none;font-weight:400;">
-                            — brands and models this category should never return
-                        </span>
-                    </h3>
+                    <h3>Exclusions</h3>
                     {% for ex in cat.exclusions %}
                         <span class="chip chip-neg">
-                            {% if ex.model %}<i class="bi bi-car-front me-1"></i>{% else %}
-                                <i class="bi bi-tag me-1"></i>{% endif %}{{ ex.label }}
-                            <form method="post" class="d-inline"
-                                  action="{{ url_for('facebook.category_exclusion_delete', exclusion_id=ex.id) }}">
-                                <button class="btn-icon" type="submit" title="Remove">
-                                    <i class="bi bi-x"></i>
-                                </button>
+                            <i class="bi {{ 'bi-car-front' if ex.model else 'bi-tag' }} me-1"></i>{{ ex.label }}
+                            <form method="post" class="d-inline" action="{{ url_for('facebook.category_exclusion_delete', exclusion_id=ex.id) }}">
+                                <button class="btn-icon" type="submit" title="Remove"><i class="bi bi-x"></i></button>
                             </form>
                         </span>
-                    {% else %}
-                        <span class="text-faint" style="font-size:.76rem;">
-                            None. This is where the "car people tax" goes — exclude the brands
-                            and models whose price is enthusiasm rather than condition.
-                        </span>
-                    {% endfor %}
-
-                    <form class="d-flex gap-1 mt-2" method="post"
-                          action="{{ url_for('facebook.category_exclusion_add', category_id=cat.id) }}">
-                        <select class="form-select form-select-sm" name="target" required>
-                            <option value="">Exclude a brand or model…</option>
-                            {% if brands %}
-                            <optgroup label="Whole brand">
-                                {% for b in brands %}
-                                    <option value="brand:{{ b.id }}">{{ b.name }}</option>
-                                {% endfor %}
-                            </optgroup>
-                            {% endif %}
-                            {% if models %}
-                            <optgroup label="Specific model">
-                                {% for m in models %}
-                                    <option value="model:{{ m.id }}">{{ m.display_name }}</option>
-                                {% endfor %}
-                            </optgroup>
-                            {% endif %}
+                    {% else %}<span class="text-faint none">none</span>{% endfor %}
+                    <form class="d-flex gap-1 mt-2" method="post" action="{{ url_for('facebook.category_exclusion_add', category_id=cat.id) }}">
+                        <select class="form-select form-select-sm" name="target" required style="max-width:280px;">
+                            <option value="">Brand or model…</option>
+                            {% if brands %}<optgroup label="Brand">{% for b in brands %}<option value="brand:{{ b.id }}">{{ b.name }}</option>{% endfor %}</optgroup>{% endif %}
+                            {% if models %}<optgroup label="Model">{% for m in models %}<option value="model:{{ m.id }}">{{ m.display_name }}</option>{% endfor %}</optgroup>{% endif %}
                         </select>
                         <button class="btn btn-soft btn-sm" type="submit">Exclude</button>
                     </form>
-                    <p class="cost-note mb-0 mt-1">
-                        Excluding a brand covers every model under it, now and later. Both the
-                        resolved match <em>and</em> the name's spellings are excluded, so it
-                        still works for cars you never added to the taxonomy.
-                    </p>
                 </div>
 
                 {% if cat.is_local or cat.places %}
                 <hr class="my-3">
                 <div class="term-group">
-                    <h3><i class="bi bi-geo-alt"></i> Places
-                        <span class="text-faint" style="text-transform:none;font-weight:400;">
-                            — towns this category admits, learned from its own searches
-                        </span>
-                    </h3>
+                    <h3>Places</h3>
                     {% for p in cat.places %}
-                        <span class="chip {{ 'chip-pos' if p.enabled else 'chip-mute' }}"
-                              title="{{ p.source }} · seen on {{ p.seen_count }} listing(s){{ '' if p.enabled else ' · disabled' }}"
-                              {% if not p.enabled %}style="text-decoration:line-through;opacity:.7;"{% endif %}>
-                            {{ p.label }}
-                            <span class="text-faint" style="font-size:.65rem;">{{ p.seen_count }}</span>
-                            <form method="post" class="d-inline"
-                                  action="{{ url_for('facebook.category_place_toggle', place_id=p.id) }}">
-                                <button class="btn-icon toggle" type="submit"
-                                        title="{{ 'Disable — stop admitting this town' if p.enabled else 'Re-enable' }}">
+                        <span class="chip {{ 'chip-pos' if p.enabled else 'chip-mute chip-off' }}" title="{{ p.source }} · {{ p.seen_count }} listings">
+                            {{ p.label }} <span class="text-faint" style="font-size:.65rem;">{{ p.seen_count }}</span>
+                            <form method="post" class="d-inline" action="{{ url_for('facebook.category_place_toggle', place_id=p.id) }}">
+                                <button class="btn-icon toggle" type="submit" title="{{ 'Disable' if p.enabled else 'Enable' }}">
                                     <i class="bi {{ 'bi-toggle-on' if p.enabled else 'bi-toggle-off' }}"></i>
                                 </button>
                             </form>
                             {% if p.source == 'manual' %}
-                            <form method="post" class="d-inline"
-                                  action="{{ url_for('facebook.category_place_delete', place_id=p.id) }}">
-                                <button class="btn-icon" type="submit" title="Remove">
-                                    <i class="bi bi-x"></i>
-                                </button>
+                            <form method="post" class="d-inline" action="{{ url_for('facebook.category_place_delete', place_id=p.id) }}">
+                                <button class="btn-icon" type="submit" title="Remove"><i class="bi bi-x"></i></button>
                             </form>
                             {% endif %}
                         </span>
-                    {% else %}
-                        <span class="text-faint" style="font-size:.76rem;">
-                            None yet — nothing is admitted until the first sweep from
-                            {{ cat.location.name if cat.location else 'its anchor' }} has
-                            returned some listings and taught this category its towns.
-                        </span>
-                    {% endfor %}
-                    <form class="d-flex gap-1 mt-2" method="post"
-                          action="{{ url_for('facebook.category_place_add', category_id=cat.id) }}">
-                        <input class="form-control form-control-sm" name="label" required
-                               placeholder="Ipswich, QLD; Logan, QLD" style="max-width:280px;">
-                        <button class="btn btn-soft btn-sm" type="submit">Add place</button>
+                    {% else %}<span class="text-faint none">None yet</span>{% endfor %}
+                    <form class="d-flex gap-1 mt-2" method="post" action="{{ url_for('facebook.category_place_add', category_id=cat.id) }}">
+                        <input class="form-control form-control-sm" name="label" required placeholder="Ipswich, QLD; Logan, QLD" style="max-width:280px;">
+                        <button class="btn btn-soft btn-sm" type="submit">Add</button>
                     </form>
-                    <p class="cost-note mb-0 mt-1">
-                        Disable a learned town you don't want rather than removing it — the next
-                        sweep would only learn it back. The number is how many listings carried
-                        that label.
-                    </p>
                 </div>
                 {% endif %}
 
-                <!-- Settings, collapsed: boilerplate on every category -->
                 <details class="mt-3">
-                    <summary class="text-faint" style="font-size:.74rem; cursor:pointer;">
-                        Settings — anchor, radius, price bounds, threshold, priority
-                    </summary>
-                    <form class="row g-2 align-items-end mt-1" method="post"
-                          action="{{ url_for('facebook.category_update', category_id=cat.id) }}">
+                    <summary class="text-faint" style="font-size:.74rem; cursor:pointer;">Settings</summary>
+                    <form class="row g-2 align-items-end mt-1" method="post" action="{{ url_for('facebook.category_update', category_id=cat.id) }}">
                         <div class="col-6 col-md-3">
                             <label class="form-label">Name</label>
-                            <input class="form-control form-control-sm" name="name"
-                                   value="{{ cat.name }}" required>
+                            <input class="form-control form-control-sm" name="name" value="{{ cat.name }}" required>
+                        </div>
+                        <div class="col-6 col-md-3">
+                            <label class="form-label">Anchor</label>
+                            <select class="form-select form-select-sm" name="location_id">
+                                <option value="">Everywhere</option>
+                                {% for a in anchors %}<option value="{{ a.id }}" {{ 'selected' if cat.location_id == a.id }}>{{ a.name }}</option>{% endfor %}
+                            </select>
+                        </div>
+                        <div class="col-4 col-md-2">
+                            <label class="form-label">Radius km</label>
+                            <input class="form-control form-control-sm mono" name="radius_km" type="number" min="1" max="500"
+                                   value="{{ cat.radius_km if cat.radius_km is not none }}">
+                        </div>
+                        <div class="col-4 col-md-2">
+                            <label class="form-label">Min $</label>
+                            <input class="form-control form-control-sm mono" name="min_price" type="number" value="{{ cat.min_price if cat.min_price is not none }}">
+                        </div>
+                        <div class="col-4 col-md-2">
+                            <label class="form-label">Max $</label>
+                            <input class="form-control form-control-sm mono" name="max_price" type="number" value="{{ cat.max_price if cat.max_price is not none }}">
                         </div>
                         <div class="col-6 col-md-2">
-                            <label class="form-label">Min price</label>
-                            <input class="form-control form-control-sm" name="min_price"
-                                   type="number" value="{{ cat.min_price if cat.min_price is not none }}">
-                        </div>
-                        <div class="col-6 col-md-2">
-                            <label class="form-label">Max price</label>
-                            <input class="form-control form-control-sm" name="max_price"
-                                   type="number" value="{{ cat.max_price if cat.max_price is not none }}">
-                        </div>
-                        <div class="col-6 col-md-2">
-                            <label class="form-label" title="Score a term must reach. Blank uses the global default.">
-                                Threshold
-                            </label>
-                            <input class="form-control form-control-sm" name="match_threshold"
-                                   type="number" placeholder="90"
+                            <label class="form-label">Threshold</label>
+                            <input class="form-control form-control-sm mono" name="match_threshold" type="number" min="0" max="100" placeholder="90"
                                    value="{{ cat.match_threshold if cat.match_threshold is not none }}">
                         </div>
                         <div class="col-6 col-md-2">
-                            <label class="form-label" title="Higher = revisited sooner in the rotation.">
-                                Priority
-                            </label>
-                            <input class="form-control form-control-sm" name="priority"
-                                   type="number" value="{{ cat.priority }}">
+                            <label class="form-label">Priority</label>
+                            <input class="form-control form-control-sm mono" name="priority" type="number" min="1" max="99" value="{{ cat.priority }}">
                         </div>
-                        <div class="col-6 col-md-4">
-                            <label class="form-label" title="Pin to one anchor for a local hunt; leave on Everywhere for a national one.">
-                                Anchor
-                            </label>
-                            <select class="form-select form-select-sm" name="location_id">
-                                <option value="">Everywhere (all enabled anchors)</option>
-                                {% for a in anchors %}
-                                    <option value="{{ a.id }}" {{ 'selected' if cat.location_id == a.id }}>{{ a.name }} only</option>
-                                {% endfor %}
-                            </select>
-                        </div>
-                        <div class="col-6 col-md-2">
-                            <label class="form-label" title="Search radius from the anchor. Blank uses the anchor's own.">
-                                Radius km
-                            </label>
-                            <input class="form-control form-control-sm" name="radius_km"
-                                   type="number" placeholder="anchor's"
-                                   value="{{ cat.radius_km if cat.radius_km is not none }}">
-                        </div>
-                        <div class="col-12">
+                        <div class="col-12 col-md-8">
                             <label class="form-label">Notes</label>
-                            <textarea class="form-control form-control-sm" name="notes"
-                                      rows="2">{{ cat.notes or '' }}</textarea>
+                            <textarea class="form-control form-control-sm" name="notes" rows="1">{{ cat.notes or '' }}</textarea>
                         </div>
                         <div class="col-auto">
-                            <label class="d-flex align-items-center gap-1 text-dim mb-0"
-                                   style="font-size:.78rem;">
-                                <input type="checkbox" name="enabled" {{ 'checked' if cat.enabled }}>
-                                enabled
+                            <label class="d-flex align-items-center gap-1 text-dim mb-0 small-label">
+                                <input type="checkbox" name="enabled" {{ 'checked' if cat.enabled }}> enabled
                             </label>
                         </div>
                         <div class="col-auto">
-                            <label class="d-flex align-items-center gap-1 text-dim mb-0"
-                                   style="font-size:.78rem;"
-                                   title="Skip listings the parts dictionary tagged. A bumper that needs work is still a bumper.">
-                                <input type="checkbox" name="exclude_parts" {{ 'checked' if cat.exclude_parts }}>
-                                exclude parts
+                            <label class="d-flex align-items-center gap-1 text-dim mb-0 small-label">
+                                <input type="checkbox" name="exclude_parts" {{ 'checked' if cat.exclude_parts }}> exclude parts
                             </label>
                         </div>
-                        <div class="col-auto">
-                            <button class="btn btn-soft btn-sm" type="submit">Save</button>
-                        </div>
-                        <div class="col-12">
-                            <p class="cost-note mb-0">
-                                Disabling stops this category being searched <em>and</em>
-                                matched; its listings stay in the database and come back if
-                                you re-enable it.
-                            </p>
-                        </div>
+                        <div class="col-auto"><button class="btn btn-soft btn-sm" type="submit">Save</button></div>
                     </form>
                 </details>
 
-                <a class="btn btn-soft btn-sm mt-2"
-                   href="{{ url_for('facebook.home', category_id=cat.id, status='all') }}">
-                    <i class="bi bi-grid-3x3-gap me-1"></i>View its
-                    {{ '{:,}'.format(member_counts.get(cat.id, 0)) }} listings
+                <a class="btn btn-soft btn-sm mt-2" href="{{ url_for('facebook.home', category_id=cat.id, status='all') }}">
+                    <i class="bi bi-grid-3x3-gap me-1"></i>View listings
                 </a>
             </div>
         </div>

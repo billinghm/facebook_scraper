@@ -57,7 +57,7 @@
                 <div style="font-size:1.6rem;font-weight:700;line-height:1;">
                     {% if listing.price_is_placeholder %}
                         <span class="text-dim" style="font-size:1.1rem;"
-                              title="Seller entered {{ listing.formatted_price }} as a stand-in for 'make an offer'">Price on enquiry</span>
+                              title="listed as {{ listing.formatted_price }}">Price on enquiry</span>
                     {% else %}
                         {{ listing.formatted_price or '—' }}
                     {% endif %}
