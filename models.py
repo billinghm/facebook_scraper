@@ -115,13 +115,7 @@ DEFAULT_PART_TERMS = [
 DEFAULT_CATEGORIES = [
     {
         "name": "Fixer Cars",
-        "notes": (
-            "Cars around Brisbane that need work: buy, fix, sell. Pinned to the "
-            "Brisbane anchor at 75 km so the searches never leave town, and "
-            "priced for a project rather than a finished car. Negative terms and "
-            "Exclusions carry the car-people tax: a Corolla that needs a head "
-            "gasket, not a Skyline that needs one."
-        ),
+        "notes": "",
         "anchor": "Brisbane",
         "radius_km": 75,
         "exclude_parts": True,
