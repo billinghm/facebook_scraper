@@ -105,24 +105,48 @@ def main() -> int:
               "set one of the paths in CHROME_PATHS.")
         return 1
 
-    port = _free_port()
-    print(f"\nStarting {os.path.basename(browser_exe)} on debugging port {port}.")
-    print("  1. Log in to Facebook yourself. 2FA and checkpoints work normally —")
-    print("     this is an ordinary Chrome window, not an automated one.")
+    # ── Phase 1: log in, in a browser with nothing whatsoever attached ──────
+    #
+    # No debugging port, no CDP client, no Playwright. This process only starts
+    # Chrome and waits for it to exit; while you are logging in it is exactly
+    # the browser you would get by double-clicking Chrome yourself, which is
+    # the one configuration two-step verification is known to render in.
+    #
+    # Everything short of this failed at the same place: the login form renders
+    # but the verification screen that follows it stays blank. A debugging port
+    # alone may be innocent, but ruling it out costs nothing here and the
+    # alternative is bisecting Facebook's anti-automation checks.
+    print(f"\nStarting {os.path.basename(browser_exe)}.")
+    print("  1. Log in to Facebook, including two-factor.")
     print("  2. Tick 'remember this device' if you're offered it.")
-    print("  3. Once you can see Marketplace, come back here and press Enter.\n")
+    print("  3. CLOSE the browser window. This script takes over from there.\n")
+    print("Nothing is attached to this browser — it is an ordinary Chrome.\n")
 
+    login = subprocess.Popen(
+        [browser_exe, f"--user-data-dir={PROFILE_DIR}",
+         "--no-first-run", "--no-default-browser-check", LOGIN_URL],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    login.wait()
+    print("Browser closed. Reading the session back...\n")
+
+    # ── Phase 2: reopen the same profile and read the cookies out ───────────
+    #
+    # The login already happened, so this window has nothing to render and no
+    # challenge to pass — Chrome decrypts its own cookie store and Playwright
+    # reads it. Headless here would be ideal, but Chrome refuses to share a
+    # profile directory between headless and headed runs, so it opens briefly.
+    port = _free_port()
     proc = subprocess.Popen(
         [browser_exe, f"--remote-debugging-port={port}",
          f"--user-data-dir={PROFILE_DIR}",
-         "--no-first-run", "--no-default-browser-check", LOGIN_URL],
+         "--no-first-run", "--no-default-browser-check", "about:blank"],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
 
     if not _wait_for_port(port):
-        print("The browser never opened its debugging port. If a Chrome window did "
-              "appear, close every Chrome window and try again — an already-running "
-              "Chrome can swallow the new one.")
+        print("Couldn't reopen the browser to read the session. If a Chrome window "
+              "is still open, close every one and run this again.")
         proc.terminate()
         return 1
 
@@ -131,8 +155,6 @@ def main() -> int:
         with sync_playwright() as p:
             browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
             context = browser.contexts[0]
-
-            input("Press Enter once you're logged in... ")
 
             # Confirm the session actually works before saving it, so a
             # half-finished login isn't written and then fails mysteriously
