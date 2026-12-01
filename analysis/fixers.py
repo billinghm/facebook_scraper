@@ -241,7 +241,10 @@ def get_comps(listing: Listing) -> dict | None:
     if pricing is None or not make or not model:
         return None
     try:
-        pricing.ensure_comps(make, model)
+        # Pass the year. Without it, ensure_comps counts every year of the model
+        # as comparables, so eight 2018 Jazzes would read as "enough" and skip
+        # the search — leaving a 2009 Jazz with nothing to be priced against.
+        pricing.ensure_comps(make, model, listing.year, state=STATE)
         est = pricing.estimate_resale(make, model, listing.year, listing.odometer_km,
                                       state=STATE, exclude_fb_id=listing.fb_id)
     except Exception:
@@ -350,24 +353,44 @@ def compute_is_match(data: dict) -> bool:
 def compute_score(data: dict, price: float | None = None) -> float:
     """0-100 ranking score, computed here rather than asked of the model.
 
-        margin   0-40   margin_low clamped to $0-$4,000, scaled linearly
+        margin   0-40   EXPECTED margin (midpoint of the range), clamped to
+                        $0-$3,000 and scaled linearly
         verdict  0-45   strong_buy 45, consider 20, pass 0
         risk     0-15   hidden-damage risk low 15, medium 7, high 0
-        flags    -5 per red flag, at most -20
+        flags    -2 per red flag, at most -10
 
-    A negative or unknown worst-case margin earns nothing for margin. The sum
-    is clamped to 0-100. Trust flags are not counted separately: the model is
-    asked to put anything serious in red_flags as well, and counting both would
-    punish one problem twice.
+    Calibrated against the first real runs, where the original formula scored
+    every prospect 0-7 and so ranked nothing. Two of its terms were saturated on
+    every car: it scored the WORST-case margin, and a non-runner's worst case is
+    nearly always a loss, so margin was 0 every time; and the model lists six to
+    eight red flags as a matter of thoroughness, so a -5-each penalty hit its
+    -20 floor every time. What was left was verdict + risk, and a $1,500 Jazz
+    (-$460 to +$1,920) tied a Civic (-$1,800 to +$4,830) on exactly 7.
+
+    The midpoint keeps the upside that a worst case throws away; downside is
+    still priced in, through the verdict and the hidden-damage risk, both of
+    which the model sets having already weighed its red flags. That is also why
+    flags now cost little: counting them heavily would charge the same problem
+    twice. An expected-value loss still earns nothing for margin. Recalibrate
+    once a few weeks of real runs exist.
+
+    Trust flags are not counted separately: the model is asked to put anything
+    serious in red_flags as well. Never raises; the sum is clamped to 0-100.
     """
     if not isinstance(data, dict):
         return 0.0
-    margin_low, _ = computed_margin(data, price)
-    margin = 40 * max(0.0, min(4000.0, margin_low or 0.0)) / 4000.0
+    margin_low, margin_high = computed_margin(data, price)
+    if margin_low is None and margin_high is None:
+        expected = 0.0
+    elif margin_low is None or margin_high is None:
+        expected = margin_low if margin_high is None else margin_high
+    else:
+        expected = (margin_low + margin_high) / 2
+    margin = 40 * max(0.0, min(3000.0, expected)) / 3000.0
     verdict = {"strong_buy": 45, "consider": 20}.get(data.get("verdict"), 0)
     risk = {"low": 15, "medium": 7}.get(data.get("hidden_damage_risk"), 0)
     flags = data.get("red_flags")
-    penalty = min(20, 5 * len(flags)) if isinstance(flags, list) else 0
+    penalty = min(10, 2 * len(flags)) if isinstance(flags, list) else 0
     return round(max(0.0, min(100.0, margin + verdict + risk - penalty)), 1)
 
 

@@ -188,18 +188,33 @@ class Scoring(unittest.TestCase):
         self.assertEqual(fixers.computed_margin(self.data(), 2000), (3000, 4500))
 
     def test_score_formula(self):
-        # margin 3000/4000*40 = 30, strong_buy 45, low risk 15
-        self.assertEqual(fixers.compute_score(self.data(), 2000), 90.0)
-        self.assertEqual(fixers.compute_score(self.data(red_flags=["a", "b"]), 2000), 80.0)
-        self.assertEqual(fixers.compute_score(self.data(red_flags=list("abcdefgh")), 2000), 70.0)
-        self.assertEqual(fixers.compute_score(self.data(verdict="pass", hidden_damage_risk="high"), 2000), 30.0)
-        # a loss earns nothing for margin
-        self.assertEqual(fixers.compute_score(self.data(resale_low=1000), 2000), 60.0)
+        # expected margin = midpoint of 3000..4500 = 3750, clamped to 3000 -> 40;
+        # strong_buy 45, low risk 15
+        self.assertEqual(fixers.compute_score(self.data(), 2000), 100.0)
+        self.assertEqual(fixers.compute_score(self.data(red_flags=["a", "b"]), 2000), 96.0)
+        # the flag penalty is capped at -10, however thorough the model is
+        self.assertEqual(fixers.compute_score(self.data(red_flags=list("abcdefgh")), 2000), 90.0)
+        self.assertEqual(fixers.compute_score(self.data(verdict="pass", hidden_damage_risk="high"), 2000), 40.0)
+        # a worst-case loss NO LONGER zeroes margin: -2000..4500 expects +1250 -> 16.7
+        self.assertEqual(fixers.compute_score(self.data(resale_low=1000), 2000), 76.7)
+        # an expected-value loss still earns nothing: -2000..-1000
+        self.assertEqual(fixers.compute_score(self.data(resale_low=1000, resale_high=1500), 2000), 60.0)
         self.assertEqual(fixers.compute_score(self.data(resale_low=99999, resale_high=99999), 2000), 100.0)
 
+    def test_real_runs_are_no_longer_tied(self):
+        # The four real analyses that all scored 0-7 under the first formula.
+        # Same verdict and risk, different economics, must now rank apart.
+        common = {"verdict": "consider", "hidden_damage_risk": "medium",
+                  "red_flags": list("abcdefg")}
+        jazz = dict(common, margin_low=-460, margin_high=1920)
+        civic = dict(common, margin_low=-1800, margin_high=4830)
+        self.assertGreater(fixers.compute_score(civic), fixers.compute_score(jazz))
+        self.assertNotEqual(fixers.compute_score(jazz), 7.0)
+
     def test_missing_figures_fall_back_and_never_raise(self):
+        # only margin_low known -> it is the expected margin: 2000/3000*40 = 26.7
         d = {"verdict": "consider", "margin_low": 2000}
-        self.assertEqual(fixers.compute_score(d), 20 + 20.0)
+        self.assertEqual(fixers.compute_score(d), 46.7)
         self.assertEqual(fixers.compute_score({}), 0.0)
         self.assertEqual(fixers.compute_score(None), 0.0)
 
@@ -223,7 +238,11 @@ class Comps(Base):
         pricing = self.pricing(dict(self.EST))
         with mock.patch.object(fixers, "_load_pricing", return_value=pricing):
             est = fixers.get_comps(row)
-        pricing.ensure_comps.assert_called_once_with("Toyota", "Camry")
+        # The year must be passed: without it ensure_comps judges "enough
+        # comparables" across every year of the model, and skips searching for a
+        # car whose own year has none.
+        pricing.ensure_comps.assert_called_once_with("Toyota", "Camry", row.year,
+                                                     state="QLD")
         self.assertEqual(pricing.estimate_resale.call_args.kwargs,
                          {"state": "QLD", "exclude_fb_id": "1"})
         prompt = fixers.build_prompt(row, est)
