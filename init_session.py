@@ -22,6 +22,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from facebook_scraper.scrapers.session import (STORAGE_STATE_PATH, ensure_instance_dir,
                                                has_storage_state)
 
+# Kept next to the cookies, and gitignored with them. Holds the logged-in
+# browser profile so Facebook can recognise this device on the next re-auth.
+PROFILE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "instance", "browser_profile")
 LOGIN_URL = "https://www.facebook.com/login"
 CHECK_URL = "https://www.facebook.com/marketplace/"
 
@@ -49,11 +53,38 @@ def main() -> int:
     print("  2. Once you can see Marketplace, come back here and press Enter.\n")
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=False)
-        context = browser.new_context(viewport={"width": 1280, "height": 900})
-        page = context.new_page()
+        # A persistent profile, an ordinary user agent, and automation flags
+        # off. Not cosmetic: Facebook's two-step verification page is the most
+        # heavily guarded screen on the site, and against a default Playwright
+        # Chromium — navigator.webdriver true, a HeadlessChrome-derived UA,
+        # a blank profile — it renders as a white page with a spinner that
+        # never resolves. The login form itself is more forgiving, so this only
+        # bites once you have 2FA switched on.
+        #
+        # The profile directory also makes "remember this device" mean
+        # something. Without it every re-auth is a fresh browser to Facebook
+        # and you get challenged every time.
+        context = p.chromium.launch_persistent_context(
+            user_data_dir=PROFILE_DIR,
+            headless=False,
+            viewport={"width": 1280, "height": 900},
+            locale="en-AU",
+            timezone_id="Australia/Brisbane",
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            args=["--disable-blink-features=AutomationControlled"],
+        )
+        # The CDP-level flag survives navigation, unlike patching it per page.
+        context.add_init_script(
+            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
+        )
+        page = context.pages[0] if context.pages else context.new_page()
         page.goto(LOGIN_URL)
 
+        print("If a verification screen hangs on a blank page, reload it once "
+              "(F5) — the profile is now persistent, so you keep your place.\n")
         input("Press Enter once you're logged in... ")
 
         # Confirm the session actually works before saving it, so a half-finished
@@ -68,11 +99,11 @@ def main() -> int:
         if "login" in landed or "checkpoint" in landed:
             print(f"\nStill on a login/checkpoint page ({landed}).")
             print("Nothing was saved — finish logging in and run this again.")
-            browser.close()
+            context.close()
             return 1
 
         context.storage_state(path=STORAGE_STATE_PATH)
-        browser.close()
+        context.close()
 
     print(f"\nSaved to {STORAGE_STATE_PATH}")
     print("Next:  python tasks.py bootstrap     (capture the GraphQL credentials)")
