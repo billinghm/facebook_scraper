@@ -1,0 +1,20 @@
+[Unit]
+Description=Fetch auction lots every 6 hours
+
+[Timer]
+Unit=fb-auctions.service
+
+# Four times a day. The server is often OFF, so this is wall-clock with
+# Persistent=true: runs missed while it was down fire once at the next boot,
+# not once per missed slot. The run is driven by which queries are STALE, not by
+# the clock, so a single catch-up run after a long outage is the whole recovery.
+OnCalendar=*-*-* 03,09,15,21:15:00
+Persistent=true
+
+# Spread out from the Facebook scrape and the report timers, and from a boot-time
+# catch-up landing on all of them at once.
+RandomizedDelaySec=15min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

@@ -65,9 +65,16 @@
                 <h1 style="font-size:1.05rem;font-weight:600;margin:.5rem 0 .35rem;">{{ listing.title or '(untitled)' }}</h1>
                 <div class="text-dim" style="font-size:.82rem;">
                     {{ listing.location_text or '—' }}
-                    {% if listing.age_days is not none %} · listed {{ listing.age_days }} days ago{% endif %}
+                    {% if listing.is_auction %}
+                        {% if listing.auction_ends_in %} · {{ listing.auction_ends_in }}{% endif %}
+                    {% elif listing.age_days is not none %} · listed {{ listing.age_days }} days ago{% endif %}
                     {% if listing.last_checked_at %} · page checked {{ listing.last_checked_at.strftime('%d %b') }}{% endif %}
                 </div>
+                {% if listing.is_auction %}
+                    <div class="text-faint mt-1" style="font-size:.76rem;">
+                        {{ listing.price_note }}
+                    </div>
+                {% endif %}
                 {% if listing.price_drop_summary %}
                     <div class="mt-2" style="font-size:.82rem;color:var(--fb-green);font-weight:600;">
                         <i class="bi bi-graph-down-arrow me-1"></i>{{ listing.price_drop_summary }}
@@ -75,7 +82,7 @@
                 {% endif %}
                 {% if listing.url %}
                 <a class="btn btn-fb w-100 mt-3" href="{{ listing.url }}" target="_blank" rel="noopener noreferrer">
-                    <i class="bi bi-box-arrow-up-right me-1"></i>Open on Facebook
+                    <i class="bi bi-box-arrow-up-right me-1"></i>Open on {{ listing.source_label }}
                 </a>
                 {% endif %}
             </div>
@@ -91,7 +98,11 @@
                                ('Transmission', listing.transmission), ('Fuel', listing.fuel_type),
                                ('Drivetrain', listing.drivetrain), ('Engine', listing.engine),
                                ('Colour', listing.colour_ext), ('Condition', listing.condition),
-                               ('Seller', listing.seller_name)] %}
+                               ('Seller', listing.seller_name),
+                               ('Damage', listing.damage), ('Write-off status', listing.wovr),
+                               ('Driveable', None if listing.driveable is none else ('Yes' if listing.driveable else 'No')),
+                               ('Starts', None if listing.starts is none else ('Yes' if listing.starts else 'No')),
+                               ('Keys', None if listing.has_keys is none else ('Yes' if listing.has_keys else 'No'))] %}
                 {% for label, value in rows %}{% if value %}
                     <tr><td class="text-dim" style="width:42%;">{{ label }}</td><td>{{ value }}</td></tr>
                 {% endif %}{% endfor %}

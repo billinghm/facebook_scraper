@@ -22,8 +22,9 @@ from filelock import FileLock
 
 from facebook_scraper import pricing, runner
 from facebook_scraper.db_instance import db
-from facebook_scraper.models import (VEHICLE_CATEGORY_ID, CompSearch, Listing, PriceHistory,
-                                     PriceSnapshot, SearchCategory, SearchLocation, utcnow)
+from facebook_scraper.models import (VEHICLE_CATEGORY_ID, CategoryPlace, CompSearch, Listing,
+                                     PriceHistory, PriceSnapshot, SearchCategory,
+                                     SearchLocation, utcnow)
 from facebook_scraper.scrapers import search as fb_search
 from facebook_scraper.tests.test_fixer_categories import make_app
 
@@ -258,10 +259,12 @@ class Statistics(unittest.TestCase):
         self.assertAlmostEqual(pricing.theil_sen_slope(points), -0.04, places=2)
 
 
-def pool(prices, *, year=2009, state="QLD", make="honda", tokens=("jazz",), kms=None, **kw):
+def pool(prices, *, year=2009, state="QLD", make="honda", tokens=("jazz",), kms=None,
+         place="", prefix="c", **kw):
     kms = kms or [None] * len(prices)
-    return [pricing.Comp(f"c{i}", float(p), kw.get("years", [year] * len(prices))[i], kms[i], state,
-                         NOW, make, tuple(tokens), True, False) for i, p in enumerate(prices)]
+    return [pricing.Comp(f"{prefix}{i}", float(p), kw.get("years", [year] * len(prices))[i], kms[i],
+                         state, NOW, make, tuple(tokens), True, False, False, place)
+            for i, p in enumerate(prices)]
 
 
 class Estimate(unittest.TestCase):
@@ -323,18 +326,20 @@ class Estimate(unittest.TestCase):
             self.assertEqual(self.est(pool([6000] * 8))["est_sold_median"], 5580)
         self.assertIn("assumed", out["method"])
 
-    def test_state_preferred_when_it_has_four(self):
-        comps = pool([6000] * 5, state="QLD") + pool([9000] * 6, state="NSW")
+    def test_requested_state_outweighs_interstate(self):
+        # No home area is known here, so the state is the primary region: its
+        # cars weigh 0.6 against 0.35 and the median stays with them.
+        comps = pool([6000] * 5, state="QLD") + pool([9000] * 6, state="NSW", prefix="n")
         out = self.est(comps)
-        self.assertEqual((out["n"], out["median"]), (5, 6000))
-        self.assertTrue(out["method"].startswith("QLD:"))
+        self.assertEqual((out["n"], out["median"]), (11, 6000))
+        self.assertEqual(out["tiers"], {"home": 0, "state": 5, "interstate": 6})
+        self.assertTrue(out["method"].startswith("QLD 5 + interstate 6"))
 
-    def test_falls_back_to_national_below_four_in_state_and_says_so(self):
-        comps = pool([6000] * 3, state="QLD") + pool([8000] * 6, state="NSW")
-        out = self.est(comps)
-        self.assertEqual(out["n"], 9)
-        self.assertIn("national", out["method"])
-        self.assertIn("QLD had 3", out["method"])
+    def test_a_national_request_counts_every_car_equally(self):
+        comps = pool([6000] * 3, state="QLD") + pool([8000] * 6, state="NSW", prefix="n")
+        out = self.est(comps, state="AU")
+        self.assertEqual((out["n"], out["median"]), (9, 8000))
+        self.assertTrue(out["scope"].startswith("national"))
 
     def test_exclude_fb_id_removes_the_listing_from_its_own_comparables(self):
         comps = pool([6000, 6100, 6200, 6300])

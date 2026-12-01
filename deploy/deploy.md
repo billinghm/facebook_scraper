@@ -201,6 +201,10 @@ Changing one needs `sudo systemctl daemon-reload`.
 | `FB_MAX_PAGES` | 10 | Hard ceiling per search. |
 | `FB_MATCH_THRESHOLD` | 90 | Auto-assign at or above this score. |
 | `FB_REVIEW_THRESHOLD` | 80 | Send to the review queue at or above this score. |
+| `FB_AUCTION_BUDGET` | 40 | Auction queries (source x model/category) fetched per run, stalest first. Set in `fb-auctions.service`. 0 disables. |
+| `FB_AUCTION_MAX_PAGES` | 3 | Result pages per auction query. |
+| `FB_AUCTION_SOURCES` | all four | Comma list of auction sources to run (`pickles,manheim,grays,slattery`). Drops a blocking site without a code change. |
+| `FB_AUCTION_PHOTO_BUDGET` | 60 | Thumbnails downloaded per auction run, for classified lots only. |
 
 Thresholds are also settable **per model** on the Cars page, which is usually
 what you want — the env vars are only the fallback default.
@@ -290,6 +294,42 @@ sqlite3 instance/marketplace.db "PRAGMA wal_checkpoint(TRUNCATE); VACUUM;"
 
 ---
 
+## The auction unit: `fb-auctions`
+
+A third service/timer pair, separate from the Facebook scrape and **not part of
+`tasks.py all`**. It fetches lots from four auction sites (Pickles, Manheim,
+Grays, Slattery) and stores them as ordinary listings with a `source` other than
+`facebook`; see "Auction sources" in the README for what that means.
+
+| Unit | Runs | Command | Per-run cap |
+|---|---|---|---|
+| `fb-auctions` | 03:15, 09:15, 15:15, 21:15 | `tasks.py auctions` | `FB_AUCTION_BUDGET=40` |
+
+```bash
+sudo cp fb-auctions.service fb-auctions.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now fb-auctions.timer
+```
+
+`OnCalendar=` with `Persistent=true`, like the report units: a slot missed while
+the server was off fires once at the next boot. The run is staleness-driven, not
+clock-driven: each run fetches the `FB_AUCTION_BUDGET` queries fetched longest
+ago (one per source per enabled model, plus one per source per enabled *local*
+category), so a long outage means one ordinary run, not a burst.
+
+Smoke-test an adapter by hand, read-only (no DB, no lock):
+
+```bash
+python tasks.py auction-test pickles mazda mx-5
+python tasks.py auctions --source pickles --limit 2    # real run, one source, two queries
+```
+
+A source that fails (blocked, site changed) is logged and skipped for the rest of
+the run, and its lots are **not** expired on account of it. To switch one off
+until it is fixed, set `FB_AUCTION_SOURCES` to the others.
+
+---
+
 ## The report units: `fb-report-mx5` and `fb-report-fixers`
 
 Two more service/timer pairs, separate from the scrape. They do not scrape for
@@ -298,8 +338,8 @@ and text to the **Claude Code CLI**, and email the results.
 
 | Unit | Runs | Command | Per-run cap |
 |---|---|---|---|
-| `fb-report-mx5` | daily, ~07:00 | `tasks.py report-mx5` | `MX5_MAX_PER_RUN=20` |
-| `fb-report-fixers` | 00:30, 06:30, 12:30, 18:30 | `tasks.py report-fixers` | `FIXER_MAX_PER_RUN=15` |
+| `fb-report-mx5` | daily, ~07:00 | `tasks.py report-mx5` | `MX5_MAX_PER_RUN=40` |
+| `fb-report-fixers` | 00:30, 06:30, 12:30, 18:30 | `tasks.py report-fixers` | `FIXER_MAX_PER_RUN=30` |
 
 Install them the same way as the scrape units (enable the **timers**):
 
@@ -350,9 +390,9 @@ not money, it is **usage against the weekly limit**, so the caps matter:
 
 | Variable | Default | Effect |
 |---|---|---|
-| `MX5_MAX_PER_RUN` | 20 | CLI calls per MX-5 run. At most ~20 a day. |
+| `MX5_MAX_PER_RUN` | 40 | CLI calls per MX-5 run (~35 s each, so a full run is ~25 min holding the lock). |
 | `MX5_MAX_PHOTOS` | 10 | Photos per call. |
-| `FIXER_MAX_PER_RUN` | 15 | CLI calls per fixer run. At most ~60 a day on the 6-hourly timer. |
+| `FIXER_MAX_PER_RUN` | 30 | CLI calls per fixer run (~20 min at the cap). Only the first runs hit it — the backlog. |
 | `FIXER_MAX_PHOTOS` | 10 | Photos per call. |
 | `FIXER_MAX_PRICE` | 6000 | Asking-price ceiling for fixer prospects. |
 | `FIXER_RECHECK_MAX` | 20 | Shortlisted cars re-fetched per run to confirm they are still for sale. |

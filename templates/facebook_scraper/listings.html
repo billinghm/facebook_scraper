@@ -70,6 +70,15 @@
                 </select>
             </div>
             <div class="col-6 col-md-2 col-xl-1">
+                <label class="form-label">Source</label>
+                <select class="form-select form-select-sm" name="source">
+                    <option value="">All</option>
+                    {% for key, label in source_labels.items() %}
+                        <option value="{{ key }}" {{ 'selected' if filters.source == key }}>{{ label }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="col-6 col-md-2 col-xl-1">
                 <label class="form-label">Type</label>
                 <select class="form-select form-select-sm" name="kind">
                     <option value="all"  {{ 'selected' if filters.kind == 'all' }}>Cars + parts</option>

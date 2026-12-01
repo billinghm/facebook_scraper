@@ -26,6 +26,9 @@ Usage:
                                      # email the matches (MX5_MAX_PER_RUN caps usage)
     python tasks.py report-fixers    # recheck shortlist, analyse new Brisbane fixer prospects,
                                      # email them (FIXER_MAX_PER_RUN caps usage)
+    python tasks.py auctions         # fetch auction lots (Pickles, Manheim, Grays, Slattery) + match
+    python tasks.py auctions --source pickles --limit 2   # smoke test: one source, two queries
+    python tasks.py auction-test pickles mazda mx-5       # one adapter fetch, printed, nothing written
 """
 import os
 import sys
@@ -52,12 +55,66 @@ def main(argv=None) -> int:
         i = argv.index("--limit")
         try:
             os.environ["FB_SWEEP_BUDGET"] = str(int(argv[i + 1]))
+            # The auction run has its own budget; one flag caps whichever
+            # command is being smoke-tested.
+            os.environ["FB_AUCTION_BUDGET"] = os.environ["FB_SWEEP_BUDGET"]
             del argv[i:i + 2]
         except (IndexError, ValueError):
             logger.error("--limit needs a number, e.g. --limit 1")
             return 2
 
+    # --source X limits an `auctions` run to one source.
+    if "--source" in argv:
+        i = argv.index("--source")
+        try:
+            os.environ["FB_AUCTION_SOURCES"] = argv[i + 1]
+            del argv[i:i + 2]
+        except IndexError:
+            logger.error("--source needs a name, e.g. --source pickles")
+            return 2
+
     cmd = argv[0] if argv else "all"
+
+    # One adapter fetch, printed. Read-only and lock-free: no app, no DB, so it
+    # is safe beside a running scrape and is how an adapter is checked by hand.
+    if cmd == "auction-test":
+        if len(argv) < 2:
+            logger.error("Usage: tasks.py auction-test <source> [make] [model] [state]")
+            return 2
+        import importlib
+        from facebook_scraper.scrapers.auctions.base import (AuctionQuery,
+                                                             AuctionSourceError, SOURCES)
+        name = argv[1].lower()
+        if name not in SOURCES:
+            logger.error("Unknown source '%s'. Valid: %s", name, ", ".join(SOURCES))
+            return 2
+        try:
+            adapter = importlib.import_module(
+                f"facebook_scraper.scrapers.auctions.{name}")
+        except Exception as exc:
+            logger.error("Adapter '%s' can't be loaded: %s: %s", name, type(exc).__name__, exc)
+            return 1
+        query = AuctionQuery(
+            make=argv[2] if len(argv) > 2 else None,
+            model=argv[3] if len(argv) > 3 else None,
+            state=argv[4].upper() if len(argv) > 4 else None, max_pages=1)
+        try:
+            lots = adapter.fetch(query)
+        except AuctionSourceError as exc:
+            logger.error("%s fetch failed: %s", name, exc)
+            return 1
+        print(f"{len(lots)} lot(s) from {name} for {query}")
+        for lot in lots:
+            price = "no price" if lot.price is None else f"${lot.price:,.0f}"
+            end = lot.auction_end.strftime("%d %b %H:%M UTC") if lot.auction_end else "no end"
+            where = f"{lot.location_text or '?'}" + ("" if lot.lat is not None else " (no coords)")
+            print(f"  {lot.listing_id:<22} {price:>9} [{lot.price_kind or '-'}] {end:<17} "
+                  f"{(lot.title or '')[:48]:<48} {where}")
+            cond = [x for x in (lot.damage, lot.wovr) if x]
+            if cond or lot.driveable is False or lot.starts is False:
+                print(f"      {' | '.join(cond)}  driveable={lot.driveable} starts={lot.starts} "
+                      f"keys={lot.has_keys}  photos={len(lot.image_urls)}")
+        return 0
 
     # Resale estimate for one make/model[/year]. Read-only: it never searches
     # Facebook (that's ensure_comps, which needs the lock), so it's safe to run
@@ -78,8 +135,24 @@ def main(argv=None) -> int:
         with app.app_context():
             est = estimate_resale(argv[1], argv[2], year)
         for key in ("make", "model", "year", "n", "median", "p25", "p75",
-                    "est_sold_median", "confidence", "year_window", "method"):
+                    "est_sold_median", "confidence", "year_window", "scope", "method"):
             print(f"  {key:<16} {est.get(key)}")
+        # Both prices: the Brisbane-biased figure above is the one that matters;
+        # the national one is every comparable, unweighted and unadjusted.
+        def money(value):
+            return "n/a" if value is None else f"${value:,.0f}"
+        for name, block in (("Brisbane", est.get("home")), ("National", est.get("national"))):
+            if block:
+                print(f"  {name:<16} {money(block['median'])} (IQR {money(block['p25'])}-"
+                      f"{money(block['p75'])}, est. sold {money(block['est_sold_median'])}, "
+                      f"n={block['n']})")
+            else:
+                print(f"  {name:<16} no estimate")
+        tiers = est.get("tiers") or {}
+        print(f"  {'tiers':<16} Brisbane {tiers.get('home', 0)}, QLD {tiers.get('state', 0)}, "
+              f"interstate {tiers.get('interstate', 0)}")
+        factor = est.get("regional_factor") or {}
+        print(f"  {'regional factor':<16} {factor.get('factor')} ({factor.get('reason')})")
         return 0
 
     # wait-idle deliberately does NOT build the Flask app or touch the DB.
@@ -115,7 +188,9 @@ def main(argv=None) -> int:
             print(f"Created category 'MX-5 Parts' (id {outcome['id']}, {outcome['terms']} terms).")
         else:
             print(f"Category 'MX-5 Parts' already exists (id {outcome['id']}, "
-                  f"{outcome['terms']} terms); left alone.")
+                  f"{outcome['terms']} terms); left alone"
+                  + (", except that statutory write-offs are now allowed." if
+                     outcome.get("allow_statutory_wo_set") else "."))
         return 0
 
     # Re-derive columns from payloads already on disk. No network, no

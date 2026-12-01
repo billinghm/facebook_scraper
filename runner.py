@@ -26,6 +26,7 @@ from .analysis.mx5_parts import main as run_mx5_report
 from .logging_setup import logger
 from .matcher import run_matching
 from .pricing import take_snapshot as run_price_snapshot
+from .scrapers.auctions.ingest import main as run_auctions, main_photos as run_auction_photos
 from .scrapers.detail import main as run_detail, recheck as run_recheck
 from .scrapers.search import main as run_search
 
@@ -68,6 +69,10 @@ STEPS = {
     # writes the DB goes through the one lock.
     "mx5_report": ("MX-5 parts report", run_mx5_report),
     "fixers_report": ("Fixer prospect report", run_fixers_report),
+    # Auction sources (Pickles, Manheim, Grays, Slattery): lots become Listing
+    # rows with source != 'facebook'. Writes the DB, hence the lock.
+    "auctions": ("Auction sources", run_auctions),
+    "auction_photos": ("Auction thumbnails", run_auction_photos),
 }
 
 # Named jobs = ordered lists of steps.
@@ -95,6 +100,11 @@ JOBS = {
     # report-fixers: recheck the shortlist, analyse new Brisbane fixer prospects
     # with the Claude CLI, email them. Not in "all" for the same reason.
     "report-fixers": ["fixers_report"],
+    # auctions: fetch lots from the auction sites, classify them, then download
+    # thumbnails for the ones that matched. Deliberately NOT part of "all": it
+    # has its own six-hourly timer and its own budget (FB_AUCTION_BUDGET), and
+    # the Facebook pipeline must not wait on, or be slowed by, a third-party site.
+    "auctions": ["auctions", "match", "auction_photos"],
 }
 
 

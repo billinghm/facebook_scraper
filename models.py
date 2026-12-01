@@ -51,6 +51,36 @@ def fb_category_ids_for(scope: str | None) -> list[str]:
     return [VEHICLE_CATEGORY_ID]
 
 
+TOKEN_BID_BELOW = 50
+
+
+def is_token_auction_price(kind: str | None, price: float | None) -> bool:
+    """True when an auction "price" is just where bidding starts, not a number
+    that says anything about the car: a starting or current bid under $50
+    ($1 opening bids are the norm), or a starting bid of exactly $1,000 (a
+    placeholder some houses use). Such a figure is never stored as the lot's
+    price, so no price sort, price filter or category ceiling can mistake the
+    lot for cheap."""
+    if price is None or kind not in ("starting", "current_bid"):
+        return False
+    return price < TOKEN_BID_BELOW or (kind == "starting" and price == 1000)
+
+
+def auction_price_text(kind: str | None, price: float | None) -> str:
+    """The price as an auction card shows it: "bid $1,200", "buy now $3,000",
+    "no bids", "starting bid" (an opening bid that means nothing). Stored in
+    ``formatted_price`` so every existing place that shows a price shows the
+    honest one."""
+    if is_token_auction_price(kind, price):
+        return "starting bid"
+    if price is None:
+        return "no price" if kind in ("guide", "sold") else "no bids"
+    label = {"current_bid": "bid", "buy_now": "buy now", "starting": "starting bid",
+             "guide": "guide", "sold": "sold"}.get(kind or "", "")
+    amount = f"${price:,.0f}"
+    return f"{label} {amount}" if label else amount
+
+
 def utcnow() -> datetime:
     """Naive UTC, matching how the rest of the portal stores timestamps."""
     return datetime.now(timezone.utc).replace(tzinfo=None)
@@ -82,7 +112,43 @@ _ADDED_COLUMNS = [
     ("search_category", "radius_km", "INTEGER"),
     ("search_category", "exclude_parts", "BOOLEAN DEFAULT 1"),
     ("search_category", "fb_scope", "VARCHAR NOT NULL DEFAULT 'vehicles'"),
+    ("search_category", "allow_statutory_wo", "BOOLEAN NOT NULL DEFAULT 0"),
+    # Auction sources. Existing rows are all Marketplace, so the default is the
+    # backfill: SQLite applies it to every row already in the table.
+    ("listing", "source", "VARCHAR NOT NULL DEFAULT 'facebook'"),
+    ("listing", "auction_end", "DATETIME"),
+    ("listing", "price_kind", "VARCHAR"),
+    ("listing", "damage", "VARCHAR"),
+    ("listing", "wovr", "VARCHAR"),
+    ("listing", "driveable", "BOOLEAN"),
+    ("listing", "starts", "BOOLEAN"),
+    ("listing", "has_keys", "BOOLEAN"),
 ]
+
+# ALTER TABLE ADD COLUMN cannot create an index, and create_all() skips tables
+# that already exist, so an indexed column added later needs its index made by
+# hand. Names match what SQLAlchemy generates for ``index=True``.
+_ADDED_INDEXES = [
+    ("ix_listing_source", "listing", "source"),
+]
+
+SOURCE_FACEBOOK = "facebook"
+# Display names for the ``Listing.source`` filter and badges.
+SOURCE_LABELS = {
+    "facebook": "Facebook",
+    "pickles": "Pickles",
+    "manheim": "Manheim",
+    "grays": "Grays",
+    "slattery": "Slattery",
+}
+# What a price on an auction lot MEANS. None of these is an asking price.
+PRICE_KIND_LABELS = {
+    "current_bid": "current bid",
+    "buy_now": "buy now",
+    "starting": "starting bid",
+    "guide": "guide price",
+    "sold": "sold price",
+}
 
 # Seed dictionary for the parts/car split, loadable from the Cars page.
 #
@@ -267,6 +333,28 @@ def ensure_schema() -> list[str]:
             db.session.rollback()
             continue
         applied.append(f"{table}.{column}")
+
+    # One-off data step, tied to the column's arrival so a later decision in the
+    # UI sticks: the MX-5 Parts hunt wants donor cars, statutory write-offs
+    # included (a bonnet and a door don't need a registrable car).
+    if "search_category.allow_statutory_wo" in applied:
+        try:
+            db.session.execute(text(
+                "UPDATE search_category SET allow_statutory_wo = 1 "
+                "WHERE lower(name) = 'mx-5 parts'"))
+            db.session.commit()
+        except OperationalError:
+            db.session.rollback()
+
+    # Indexes for columns added above (only once the column is really there).
+    for index, table, column in _ADDED_INDEXES:
+        if table in existing_tables and column in {c["name"] for c in inspect(db.engine).get_columns(table)}:
+            try:
+                db.session.execute(text(
+                    f"CREATE INDEX IF NOT EXISTS {index} ON {table} ({column})"))
+                db.session.commit()
+            except OperationalError:
+                db.session.rollback()
     return applied
 
 
@@ -552,6 +640,12 @@ class SearchCategory(db.Model):
     # request itself — see scrapers/gql_client.build_variables.
     fb_scope = db.Column(db.String, nullable=False, default="vehicles",
                          server_default="vehicles")
+    # A statutory write-off can never be re-registered in Australia, so a car
+    # that is one is worthless to a repair-and-resell hunt and is kept out of the
+    # category. A PARTS hunt (MX-5 Parts) wants the donor car regardless, hence
+    # the switch. Default False: veto.
+    allow_statutory_wo = db.Column(db.Boolean, nullable=False, default=False,
+                                   server_default=db.text("0"))
 
     location = db.relationship("SearchLocation")
     terms = db.relationship(
@@ -790,6 +884,27 @@ class CategoryScanState(db.Model):
                 f"@{self.last_scanned_at}>")
 
 
+class AuctionScanState(db.Model):
+    """Last-fetched bookkeeping for one (auction source, query) pair.
+
+    The auction axis is sources x (enabled models + local categories), rotated
+    by staleness exactly like ScanState, but keyed on a text ``query_key``
+    ("model:12", "category:3") because the queries come from two tables. See
+    scrapers/auctions/ingest.py.
+    """
+    __bind_key__ = BIND_KEY
+
+    source = db.Column(db.String, primary_key=True)
+    query_key = db.Column(db.String, primary_key=True)
+    last_scanned_at = db.Column(db.DateTime, index=True)
+    last_result_count = db.Column(db.Integer, default=0)
+    last_new_count = db.Column(db.Integer, default=0)
+    last_error = db.Column(db.String)
+
+    def __repr__(self):
+        return f"<AuctionScanState {self.source}/{self.query_key} @{self.last_scanned_at}>"
+
+
 # ── Data ──────────────────────────────────────────────────────────────────────
 class Listing(db.Model):
     """One Marketplace listing.
@@ -802,8 +917,26 @@ class Listing(db.Model):
     __bind_key__ = BIND_KEY
 
     # ── Identity ──
+    # Despite the name this is "the listing id" for every source: Facebook's own
+    # numeric id, or ``<source>-<site id>`` ("pickles-12345") for an auction lot.
     fb_id = db.Column(db.String, primary_key=True)
     url = db.Column(db.String)
+    # Where the listing came from: 'facebook', or one of scrapers/auctions SOURCES.
+    # Everything Facebook-specific (enrichment, recheck, staleness, comparables)
+    # must filter on this; an auction lot has no Facebook page to fetch.
+    source = db.Column(db.String, nullable=False, default=SOURCE_FACEBOOK,
+                       server_default=SOURCE_FACEBOOK, index=True)
+
+    # ── Auction lots only (NULL on Facebook listings) ──
+    # price_amount holds the figure the site shows; ``price_kind`` says what it
+    # is (current bid, buy now, ...). A bid is not an asking price.
+    auction_end = db.Column(db.DateTime)
+    price_kind = db.Column(db.String)
+    damage = db.Column(db.String)
+    wovr = db.Column(db.String)
+    driveable = db.Column(db.Boolean)
+    starts = db.Column(db.Boolean)
+    has_keys = db.Column(db.Boolean)
 
     # ── From the search payload ──
     title = db.Column(db.String, index=True)
@@ -945,8 +1078,7 @@ class Listing(db.Model):
             # A placeholder price ($1, $1234) is "make me an offer", not a
             # number a model should compare against anything.
             "price": None if self.price_is_placeholder else self.price_amount,
-            "price_note": ("seller used a placeholder price; enquire"
-                           if self.price_is_placeholder else None),
+            "price_note": self.price_note,
             "location": self.location_text,
             "year": self.year,
             "make": self.make,
@@ -966,6 +1098,17 @@ class Listing(db.Model):
             "categories": [c.name for c in self.categories],
             "is_sold": self.is_sold,
         }
+        if self.is_auction:
+            data.update({
+                "source": self.source,
+                "auction_ends": (self.auction_end.strftime("%Y-%m-%d %H:%M UTC")
+                                 if self.auction_end else None),
+                "damage": self.damage,
+                "write_off_status": self.wovr,
+                "driveable": self.driveable,
+                "starts": self.starts,
+                "keys": self.has_keys,
+            })
         history = self.price_drop_summary
         if history:
             data["price_history"] = history
@@ -979,6 +1122,43 @@ class Listing(db.Model):
         for key, value in d.items():
             lines.append(f"- **{key.replace('_', ' ')}**: {value}")
         return "\n".join(lines)
+
+    @property
+    def is_auction(self) -> bool:
+        return (self.source or SOURCE_FACEBOOK) != SOURCE_FACEBOOK
+
+    @property
+    def source_label(self) -> str:
+        return SOURCE_LABELS.get(self.source or SOURCE_FACEBOOK, (self.source or "").title())
+
+    @property
+    def price_note(self) -> str | None:
+        """What the price figure means, when it is not a plain asking price."""
+        if self.is_auction:
+            kind = PRICE_KIND_LABELS.get(self.price_kind or "", "")
+            what = f"{kind}, " if kind else ""
+            return (f"{what}at {self.source_label} auction; an auction price "
+                    f"is not an asking price")
+        if self.price_is_placeholder:
+            return "seller used a placeholder price; enquire"
+        return None
+
+    @property
+    def auction_ends_in(self) -> str | None:
+        """"ends in 2d 4h" / "ends in 35m" / "ended". Relative on purpose: the
+        stored time is naive UTC and the viewer is not."""
+        if not self.auction_end:
+            return None
+        secs = int((self.auction_end - utcnow()).total_seconds())
+        if secs <= 0:
+            return "ended"
+        days, rem = divmod(secs, 86400)
+        hours, rem = divmod(rem, 3600)
+        if days:
+            return f"ends in {days}d {hours}h"
+        if hours:
+            return f"ends in {hours}h {rem // 60}m"
+        return f"ends in {max(rem // 60, 1)}m"
 
     @property
     def age_days(self) -> int | None:

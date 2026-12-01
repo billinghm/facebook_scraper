@@ -27,16 +27,20 @@ import html as _html
 import json
 import os
 import re
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 from ..db_instance import db
 from ..logging_setup import logger
-from ..models import (CarModel, CategoryTerm, Listing, ListingAnalysis, SearchCategory,
-                      SearchLocation, utcnow)
+from ..models import (SOURCE_FACEBOOK, CarModel, CategoryTerm, Listing,
+                      ListingAnalysis, SearchCategory, SearchLocation, place_key, utcnow)
 from ..notify import mailer
 from . import claude_cli, galleries
 
 KIND = "mx5_parts"
+# Auction lots are analysed under their own kind: the same schema and verdict, a
+# different prompt and email section, and no chance of a Facebook row and an
+# auction row ever being confused (retries, notified_at, the digest).
+AUCTION_KIND = "mx5_auction"
 CATEGORY_NAME = "MX-5 Parts"
 ANCHOR_NAME = "Brisbane"
 RADIUS_KM = 100
@@ -135,7 +139,7 @@ def _env_int(name: str, default: int) -> int:
 
 def max_per_run() -> int:
     """CLI analyses per run. Every one spends the owner's weekly usage."""
-    return _env_int("MX5_MAX_PER_RUN", 20)
+    return _env_int("MX5_MAX_PER_RUN", 40)
 
 
 def max_photos() -> int:
@@ -153,7 +157,14 @@ def setup_category() -> dict:
     existing = SearchCategory.query.filter(
         db.func.lower(SearchCategory.name) == CATEGORY_NAME.lower()).first()
     if existing:
-        return {"created": False, "id": existing.id, "terms": len(existing.terms)}
+        # Donor cars are fine for a parts hunt, statutory write-offs included.
+        # (Also done once by ensure_schema when the column first appears.)
+        fixed = not existing.allow_statutory_wo
+        if fixed:
+            existing.allow_statutory_wo = True
+            db.session.commit()
+        return {"created": False, "id": existing.id, "terms": len(existing.terms),
+                "allow_statutory_wo_set": fixed}
 
     anchor = SearchLocation.query.filter(
         db.func.lower(SearchLocation.name) == ANCHOR_NAME.lower()).first()
@@ -170,6 +181,8 @@ def setup_category() -> dict:
         enabled=True,
         # Parts are the whole point; the default would hide exactly them.
         exclude_parts=False,
+        # A parts hunt wants the donor car whatever its write-off status.
+        allow_statutory_wo=True,
     )
     db.session.add(cat)
     db.session.flush()
@@ -183,7 +196,8 @@ def setup_category() -> dict:
 
 # ── Part D.1: candidates ──────────────────────────────────────────────────────
 def mentions_mx5(listing: Listing) -> bool:
-    return bool(MX5_RE.search(f"{listing.title or ''}\n{listing.description or ''}"))
+    return bool(MX5_RE.search(
+        f"{listing.title or ''}\n{listing.description or ''}\n{listing.model or ''}"))
 
 
 def year_could_fit_nb(listing: Listing) -> bool:
@@ -204,8 +218,31 @@ def needs_analysis(row: ListingAnalysis | None) -> bool:
     return row.status == "error" and (row.attempts or 0) < ListingAnalysis.MAX_ATTEMPTS
 
 
-def find_candidates(limit: int | None = None) -> list[Listing]:
-    """Listings worth spending a CLI call on, newest first, capped at ``limit``."""
+def mx5_places(cat: SearchCategory | None) -> frozenset[str]:
+    """The place keys a Facebook MX-5 listing must be in to count as Brisbane.
+
+    The MX-5 Parts category's own admitted places (learned from its Brisbane
+    100 km searches), else the pricing module's home area (the category has not
+    learned anything yet, or does not exist)."""
+    places = cat.allowed_place_keys if cat is not None else frozenset()
+    if places:
+        return places
+    from .. import pricing
+    return pricing.home_places()
+
+
+def kind_for(listing: Listing) -> str:
+    """Which report a listing belongs to: auction lots have their own kind so
+    their analyses, retries and emails never mix with Facebook's. (Same schema,
+    same verdict code; a different prompt, and a different email section.)"""
+    return AUCTION_KIND if listing.is_auction else KIND
+
+
+def find_facebook_candidates() -> list[Listing]:
+    """Facebook listings worth a CLI call, newest first: found by the MX-5 Parts
+    category's own searches, or matched to the MX-5 model, and in either case
+    inside the Brisbane area (see :func:`mx5_places`). The old "any QLD MX-5"
+    rule pulled in Yeppoon, Bundaberg and Cairns, which are not a drive."""
     cutoff = utcnow() - timedelta(days=FRESH_DAYS)
     cat = SearchCategory.query.filter(
         db.func.lower(SearchCategory.name) == CATEGORY_NAME.lower()).first()
@@ -217,18 +254,81 @@ def find_candidates(limit: int | None = None) -> list[Listing]:
     if cat is not None:
         ways.append(Listing.found_via_category_id == cat.id)
     if mx5 is not None:
-        ways.append(db.and_(Listing.car_model_id == mx5.id, Listing.location_state == STATE))
+        ways.append(Listing.car_model_id == mx5.id)
     if not ways:
         return []
 
     rows = (Listing.query
             .filter(Listing.is_active.is_(True), Listing.is_sold.is_(False),
+                    Listing.source == SOURCE_FACEBOOK,
                     Listing.last_seen_at >= cutoff, db.or_(*ways))
             .order_by(Listing.first_seen_at.desc()).all())
 
+    places = mx5_places(cat)
     analyses = {a.listing_id: a for a in ListingAnalysis.query.filter_by(kind=KIND).all()}
-    out = [l for l in rows if mentions_mx5(l) and year_could_fit_nb(l) and needs_analysis(analyses.get(l.fb_id))]
-    return out if limit is None else out[:limit]
+    def in_area(l: Listing) -> bool:
+        place = place_key(l.location_text)
+        if place in places:
+            return True
+        # The category's own search is Brisbane 100 km server-side, so a hit
+        # with no location at all is still one of its hits. A model-matched
+        # listing has no such guarantee and must be placed.
+        return not place and cat is not None and l.found_via_category_id == cat.id
+
+    return [l for l in rows
+            if in_area(l) and mentions_mx5(l)
+            and year_could_fit_nb(l) and needs_analysis(analyses.get(l.fb_id))]
+
+
+def auction_is_live(listing: Listing, now=None) -> bool:
+    """Still bid-able: active, not sold, and the auction has not ended (an
+    unknown end time counts as live; ingest expires such lots by age)."""
+    now = now or utcnow()
+    return (listing.is_active is not False and not listing.is_sold
+            and (listing.auction_end is None or listing.auction_end > now))
+
+
+def find_auction_candidates() -> list[Listing]:
+    """Auction MX-5 lots, NATIONALLY (auction houses transport, so a Perth yard
+    is as good as a Brisbane one), live, NB-compatible by year, not yet analysed.
+    Ordered by auction end, soonest first: a lot ending tonight must be judged
+    before one ending next week, and may be the only thing the cap leaves room for."""
+    now = utcnow()
+    cutoff = now - timedelta(days=FRESH_DAYS)
+    mx5 = (CarModel.query.filter(db.func.lower(CarModel.name) == "mx-5").first())
+    text = [Listing.title.ilike(f"%{w}%") for w in ("mx5", "mx-5", "miata", "eunos")]
+    text += [Listing.model.ilike(f"%{w}%") for w in ("mx5", "mx-5", "miata", "eunos")]
+    if mx5 is not None:
+        text.append(Listing.car_model_id == mx5.id)
+    rows = (Listing.query
+            .filter(Listing.source != SOURCE_FACEBOOK,
+                    Listing.is_active.is_(True), Listing.is_sold.is_(False),
+                    Listing.last_seen_at >= cutoff,
+                    db.or_(Listing.auction_end > now, Listing.auction_end.is_(None)),
+                    db.or_(*text))
+            .order_by(Listing.auction_end.asc().nulls_last(), Listing.first_seen_at.desc())
+            .all())
+    analyses = {a.listing_id: a for a in ListingAnalysis.query.filter_by(kind=AUCTION_KIND).all()}
+    return [l for l in rows
+            if mentions_mx5(l) and year_could_fit_nb(l) and needs_analysis(analyses.get(l.fb_id))]
+
+
+def find_candidates(limit: int | None = None) -> list[Listing]:
+    """Listings worth spending a CLI call on: Facebook ones (newest first) and
+    auction lots (ending soonest first), capped at ``limit`` TOGETHER.
+
+    Auctions are guaranteed up to half the cap: they are few, time-limited and
+    often more valuable (a whole car) than a ninth bonnet listing, but a
+    backlog of them must not starve Facebook either. Whichever side has less
+    than its share hands the unused room to the other.
+    """
+    facebook = find_facebook_candidates()
+    auctions = find_auction_candidates()
+    if limit is None:
+        return facebook + auctions
+    n_auction = min(len(auctions), max(limit // 2, limit - len(facebook)))
+    n_facebook = min(len(facebook), limit - n_auction)
+    return facebook[:n_facebook] + auctions[:n_auction]
 
 
 # ── Part D.3: the prompt ──────────────────────────────────────────────────────
@@ -262,6 +362,58 @@ Title: {listing.title or "(untitled)"}
 Price: {price}
 Location: {listing.location_text or "unknown"}
 Year (as listed): {listing.year or "not stated"}
+Description:
+{description}"""
+
+
+def build_auction_prompt(listing: Listing) -> str:
+    """The prompt for an auction lot. Same buyer, same schema, but the thing for
+    sale is the WHOLE CAR, so "available" means something different."""
+    description = (listing.description or "(no description)").strip()[:6000]
+    ends = brisbane_time(listing.auction_end) if listing.auction_end else "unknown"
+
+    def yn(value):
+        return "unknown" if value is None else ("yes" if value else "no")
+
+    price = listing.formatted_price or (
+        f"${listing.price_amount:,.0f}" if listing.price_amount is not None else "not stated")
+    facts = "\n".join(f"{k}: {v}" for k, v in (
+        ("Auction house", listing.source_label), ("Title", listing.title or "(untitled)"),
+        ("Year (as listed)", listing.year or "not stated"),
+        ("Colour (as listed)", listing.colour_ext or "not stated"),
+        ("Odometer", f"{listing.odometer_km:,} km" if listing.odometer_km else "not stated"),
+        ("Where the car is", listing.location_text or "unknown"),
+        ("Current price", f"{price} (an auction price, not an asking price)"),
+        ("Auction ends", f"{ends} Brisbane time"),
+        ("Damage (per the auction house)", listing.damage or "not stated"),
+        ("Write-off status", listing.wovr or "not stated"),
+        ("Driveable", yn(listing.driveable)), ("Starts", yn(listing.starts)),
+        ("Keys", yn(listing.has_keys))))
+    return f"""You are helping a buyer in Australia find parts for their car. Judge the AUCTION LOT below from its photos and text ONLY. The whole car is being sold at auction; the buyer would win the car and take the parts they want off it.
+
+THE BUYER'S CAR: a blue 1998-2005 Mazda MX-5 (the NB generation). Its paint is believed to be Strato Blue, but treat ANY shade of blue as blue.
+
+WHAT THE BUYER WANTS FROM THE CAR:
+1. A bonnet, in blue.
+2. The driver's side FRONT GUARD, in blue.
+3. The driver's side DOOR, in blue.
+4. A SOFT TOP (colour irrelevant) in usable condition.
+
+AUSTRALIAN TERMS: cars here are RIGHT-hand drive, so the DRIVER'S side is the RIGHT-hand side of the car (the right when sitting in the driver's seat facing forward). A "fender" is called a "front guard" in Australia. This lot is a right-hand-drive Australian-delivered car unless the photos suggest otherwise.
+
+HOW TO ANSWER, FOR AN AUCTION LOT:
+- For each part, "available" means: the panel (or soft top) is PRESENT on the car and looks undamaged enough to take off and use. Mark it "no" if it is missing, crushed, creased, torn or visibly in the damage zone, and "unknown" if the photos do not let you tell. A whole car IS the source of its panels, so, unlike a wrecker's listing, you do not need the seller to offer them separately.
+- "is_blue" for a panel is the colour of THAT panel in the photos. A blue car can have a repainted or replacement panel in another colour; say so in the evidence.
+- A soft top is "available" only if the car has a soft (fabric) roof fitted and it looks usable. A hard top only, or a torn, mouldy or missing soft top, is "no" or "unknown".
+- Say where the damage is, from the photos and the auction's damage field, in each part's "evidence" and in "summary", so the buyer can see which panels the damage spares. A statutory write-off is fine for parts (the car just can't be re-registered); mention it as a fact, not a red flag.
+- Report whether each part would fit an NB MX-5. Parts from the other generations (NA 1989-97, NC 2005-15, ND 2015+) mostly do NOT fit an NB; state your uncertainty. Set "generation" from the photos and year.
+- "listing_type" is "whole_car" for a complete car; use "wrecking" only if the lot is clearly a stripped or shell car sold for parts.
+- If you cannot tell, say "unknown" rather than guess; never assume a part is present or blue because it would be convenient.
+- List red flags: stock or mismatched photos, a lot that is really a different car, signs of fire, flood or structural damage that make the car a poor donor, and so on.
+- "summary" is two sentences at most, for the buyer.
+
+THE LOT:
+{facts}
 Description:
 {description}"""
 
@@ -319,9 +471,10 @@ def record_analysis(listing: Listing, outcome: dict, photos_used: int) -> Listin
     A retry re-uses the existing error row and bumps ``attempts``, which is what
     makes UNIQUE(listing_id, kind) and the three-strikes rule agree.
     """
-    row = ListingAnalysis.query.filter_by(listing_id=listing.fb_id, kind=KIND).first()
+    kind = kind_for(listing)
+    row = ListingAnalysis.query.filter_by(listing_id=listing.fb_id, kind=kind).first()
     if row is None:
-        row = ListingAnalysis(listing_id=listing.fb_id, kind=KIND, attempts=0)
+        row = ListingAnalysis(listing_id=listing.fb_id, kind=kind, attempts=0)
         db.session.add(row)
     row.attempts = (row.attempts or 0) + 1
     row.analysed_at = utcnow()
@@ -342,55 +495,126 @@ def record_analysis(listing: Listing, outcome: dict, photos_used: int) -> Listin
 
 # ── Part D.6: the email ───────────────────────────────────────────────────────
 def listing_url(listing: Listing) -> str:
+    if listing.is_auction:
+        return listing.url or ""
     return listing.url or f"https://www.facebook.com/marketplace/item/{listing.fb_id}/"
 
 
-def build_digest(rows: list[ListingAnalysis]) -> tuple[str, str, str]:
-    """(subject, html, text) for a digest of matching analyses."""
-    esc = _html.escape
-    n = len(rows)
-    subject = f"MX-5 parts: {n} new listing{'s' if n != 1 else ''} with what you want"
+# Brisbane has no daylight saving, so a fixed +10:00 is exactly right and needs
+# no tz database (which Windows doesn't ship).
+BRISBANE_TZ = timezone(timedelta(hours=10), "AEST")
 
-    html_items, text_items = [], []
-    for row in rows:
-        listing, data = row.listing, row.result
-        found = wanted_parts_found(data)
-        flags = [str(f) for f in data.get("red_flags") or []]
+
+def brisbane_time(naive_utc) -> str:
+    """"Thu 4 Dec, 3:30 pm" in Brisbane time, from the naive UTC the database holds."""
+    local = naive_utc.replace(tzinfo=timezone.utc).astimezone(BRISBANE_TZ)
+    hour = local.hour % 12 or 12
+    return f"{local:%a} {local.day} {local:%b}, {hour}:{local:%M} {'am' if local.hour < 12 else 'pm'}"
+
+
+def _facts_html(facts) -> str:
+    esc = _html.escape
+    return "".join(
+        f"<tr><td style='color:#666;padding:1px 12px 1px 0;vertical-align:top'>{esc(k)}</td>"
+        f"<td>{esc(str(v))}</td></tr>" for k, v in facts)
+
+
+def _yn(value) -> str:
+    return "unknown" if value is None else ("yes" if value else "no")
+
+
+def _item(row: ListingAnalysis) -> tuple[str, str]:
+    """(html, text) for one matching analysis: a Facebook listing or an auction lot."""
+    esc = _html.escape
+    listing, data = row.listing, row.result
+    found = wanted_parts_found(data)
+    flags = [str(f) for f in data.get("red_flags") or []]
+    common = [("Found", ", ".join(found)),
+              ("Body colour", data.get("body_colour") or "unknown"),
+              ("Generation", data.get("generation") or "unknown"),
+              ("Type", (data.get("listing_type") or "").replace("_", " ")),
+              ("Confidence", data.get("confidence") or "unknown")]
+    url = listing_url(listing)
+    if listing.is_auction:
+        price = listing.formatted_price or (
+            f"${listing.price_amount:,.0f}" if listing.price_amount is not None else "no price")
+        ends = "unknown"
+        if listing.auction_end:
+            ends = f"{brisbane_time(listing.auction_end)} Brisbane time"
+            if listing.auction_ends_in:
+                ends += f" ({listing.auction_ends_in})"
+        facts = common + [
+            ("Auction", f"{listing.source_label}, ends {ends}"),
+            ("Yard", listing.location_text or "unknown"),
+            ("Price now", price),
+            ("Damage", listing.damage or "not stated"),
+            ("Write-off status", listing.wovr or "not stated"),
+            ("Driveable", _yn(listing.driveable)),
+        ]
+        sub = f"{price} &middot; {esc(listing.location_text or 'unknown yard')} &middot; ends {esc(ends)}"
+        sub_text = f"{price} - {listing.location_text or 'unknown yard'} - ends {ends}"
+    else:
         price = listing.formatted_price or (
             f"${listing.price_amount:,.0f}" if listing.price_amount is not None else "price n/a")
         if listing.price_is_placeholder:
             price = "price on enquiry"
-        facts = [("Found", ", ".join(found)),
-                 ("Body colour", data.get("body_colour") or "unknown"),
-                 ("Generation", data.get("generation") or "unknown"),
-                 ("Type", (data.get("listing_type") or "").replace("_", " ")),
-                 ("Confidence", data.get("confidence") or "unknown")]
-        url = listing_url(listing)
-
-        facts_html = "".join(
-            f"<tr><td style='color:#666;padding:1px 12px 1px 0'>{esc(k)}</td><td>{esc(str(v))}</td></tr>"
-            for k, v in facts)
-        flags_html = ("<p style='margin:6px 0 0;color:#a33'><b>Red flags:</b> "
-                      + esc("; ".join(flags)) + "</p>") if flags else ""
-        html_items.append(
-            "<div style='border:1px solid #ddd;border-radius:6px;padding:12px;margin:0 0 14px'>"
+        facts = common
+        sub = f"{esc(price)} &middot; {esc(listing.location_text or 'unknown location')}"
+        sub_text = f"{price} - {listing.location_text or 'unknown location'}"
+    flags_html = ("<p style='margin:6px 0 0;color:#a33'><b>Red flags:</b> "
+                  + esc("; ".join(flags)) + "</p>") if flags else ""
+    html = ("<div style='border:1px solid #ddd;border-radius:6px;padding:12px;margin:0 0 14px'>"
             f"<div style='font-size:16px;font-weight:bold'><a href='{esc(url, quote=True)}'>{esc(listing.title or '(untitled)')}</a></div>"
-            f"<div style='color:#444;margin:2px 0 8px'>{esc(price)} &middot; {esc(listing.location_text or 'unknown location')}</div>"
-            f"<table style='font-size:14px;border-collapse:collapse'>{facts_html}</table>"
+            f"<div style='color:#444;margin:2px 0 8px'>{sub}</div>"
+            f"<table style='font-size:14px;border-collapse:collapse'>{_facts_html(facts)}</table>"
             f"<p style='margin:8px 0 0'>{esc(data.get('summary') or '')}</p>{flags_html}</div>")
-
-        text_items.append(
-            f"{listing.title or '(untitled)'}\n  {price} - {listing.location_text or 'unknown location'}\n"
-            f"  {url}\n" + "".join(f"  {k}: {v}\n" for k, v in facts)
+    text = (f"{listing.title or '(untitled)'}\n  {sub_text}\n  {url}\n"
+            + "".join(f"  {k}: {v}\n" for k, v in facts)
             + f"  {data.get('summary') or ''}\n"
             + (f"  Red flags: {'; '.join(flags)}\n" if flags else ""))
+    return html, text
+
+
+def build_digest(rows: list[ListingAnalysis]) -> tuple[str, str, str]:
+    """(subject, html, text) for a digest of matching analyses: Facebook
+    listings, then a separate "At auction" section for auction lots (soonest
+    ending first)."""
+    esc = _html.escape
+    facebook = [r for r in rows if not r.listing.is_auction]
+    auctions = sorted((r for r in rows if r.listing.is_auction),
+                      key=lambda r: (r.listing.auction_end is None, r.listing.auction_end or 0))
+    n, a = len(facebook), len(auctions)
+    plural = lambda k: "s" if k != 1 else ""
+    if auctions and not facebook:
+        subject = f"MX-5 parts: {a} auction lot{plural(a)} with what you want"
+    elif auctions:
+        subject = (f"MX-5 parts: {n} new listing{plural(n)} with what you want, "
+                   f"plus {a} at auction")
+    else:
+        subject = f"MX-5 parts: {n} new listing{plural(n)} with what you want"
+
+    html_parts, text_parts = [], []
+    for title, group in (("Facebook Marketplace", facebook), ("At auction", auctions)):
+        if not group:
+            continue
+        titled = bool(facebook and auctions) or title == "At auction"
+        items = [_item(r) for r in group]
+        if titled:
+            note = (" Whole cars sold by auction, nationwide; check the end time, the yard "
+                    "and what the car would cost to collect." if title == "At auction" else "")
+            html_parts.append(f"<h3 style='margin:18px 0 6px'>{esc(title)}</h3>"
+                              + (f"<p style='color:#666;margin:0 0 10px'>{esc(note.strip())}</p>"
+                                 if note else ""))
+            text_parts.append(f"== {title} ==\n" + (note.strip() + "\n" if note else ""))
+        html_parts += [h for h, _ in items]
+        text_parts.append("\n".join(t for _, t in items))
 
     html = ("<html><body style='font-family:Arial,Helvetica,sans-serif;max-width:640px'>"
             f"<h2 style='margin:0 0 4px'>{esc(subject)}</h2>"
             "<p style='color:#666;margin:0 0 14px'>Judged from the listing photos and text by an AI "
             "model, so check the photos yourself before you drive anywhere.</p>"
-            + "".join(html_items) + "</body></html>")
-    text = (subject + "\n\n" + "\n".join(text_items)
+            + "".join(html_parts) + "</body></html>")
+    text = (subject + "\n\n" + "\n".join(text_parts)
             + "\nJudged from photos and text by an AI model; check before you go.\n")
     return subject, html, text
 
@@ -400,42 +624,50 @@ def notify_pending() -> dict:
 
     ``notified_at`` is set only when the mailer reports a real send or a
     dry-run write, so a failed SMTP attempt leaves the matches queued for the
-    next run. No matches means no email at all.
+    next run. No matches means no email at all. An auction lot whose auction
+    has ended since it was analysed is NOT emailed (and stays queued: it is
+    simply never worth sending), and counts in ``ended``.
     """
     pending = (ListingAnalysis.query
-               .filter_by(kind=KIND, status="ok", is_match=True)
-               .filter(ListingAnalysis.notified_at.is_(None))
+               .filter(ListingAnalysis.kind.in_([KIND, AUCTION_KIND]),
+                       ListingAnalysis.status == "ok", ListingAnalysis.is_match.is_(True),
+                       ListingAnalysis.notified_at.is_(None))
                .order_by(ListingAnalysis.analysed_at.desc()).all())
-    if not pending:
-        return {"matches": 0, "emailed": False, "paths": {}, "error": None}
+    now = utcnow()
+    live = [r for r in pending if not r.listing.is_auction or auction_is_live(r.listing, now)]
+    ended = len(pending) - len(live)
+    if not live:
+        return {"matches": 0, "emailed": False, "paths": {}, "error": None, "ended": ended}
 
-    subject, body_html, body_text = build_digest(pending)
+    subject, body_html, body_text = build_digest(live)
     outcome = mailer.send(subject, body_html, body_text)
     delivered = outcome["sent"] or outcome["dry_run"]
     if delivered:
-        now = utcnow()
-        for row in pending:
+        for row in live:
             row.notified_at = now
         db.session.commit()
-    return {"matches": len(pending), "emailed": delivered, "dry_run": outcome["dry_run"],
-            "paths": outcome["paths"], "error": outcome["error"]}
+    return {"matches": len(live), "emailed": delivered, "dry_run": outcome["dry_run"],
+            "paths": outcome["paths"], "error": outcome["error"], "ended": ended}
 
 
 # ── The job ───────────────────────────────────────────────────────────────────
 def main() -> dict:
-    """One report run: analyse unanalysed candidates, then email new matches.
-    Called by runner.py as the 'mx5_report' step, so it holds the scrape lock."""
-    stats = {"candidates": 0, "analysed": 0, "errors": 0, "skipped": 0,
-             "new_matches": 0, "cost_usd": 0.0}
+    """One report run: analyse unanalysed candidates (Facebook and auction),
+    then email new matches. Called by runner.py as the 'mx5_report' step, so it
+    holds the scrape lock."""
+    stats = {"candidates": 0, "auction_candidates": 0, "analysed": 0, "errors": 0,
+             "skipped": 0, "new_matches": 0, "cost_usd": 0.0}
     candidates = find_candidates(limit=max_per_run())
     stats["candidates"] = len(candidates)
+    stats["auction_candidates"] = sum(1 for l in candidates if l.is_auction)
 
     for listing in candidates:
         photos = prepare_photos(listing)
         if not listing.is_active:         # turned out to be gone on enrichment
             stats["skipped"] += 1
             continue
-        outcome = claude_cli.analyse(build_prompt(listing), photos, SCHEMA)
+        prompt = build_auction_prompt(listing) if listing.is_auction else build_prompt(listing)
+        outcome = claude_cli.analyse(prompt, photos, SCHEMA)
         row = record_analysis(listing, outcome, len(photos))
         stats["cost_usd"] += outcome.get("cost_usd") or 0.0
         if row.status == "ok":
@@ -449,10 +681,12 @@ def main() -> dict:
     mail = notify_pending()
     stats["emailed_matches"] = mail["matches"] if mail["emailed"] else 0
     stats["email_paths"] = mail["paths"]
+    stats["ended_not_emailed"] = mail["ended"]
     if mail["error"]:
         stats["email_error"] = mail["error"]
-    logger.info("MX-5 report: %d candidate(s), %d analysed, %d error(s), %d skipped, "
-                "%d new match(es), %d emailed, $%.2f", stats["candidates"], stats["analysed"],
-                stats["errors"], stats["skipped"], stats["new_matches"],
-                stats["emailed_matches"], stats["cost_usd"])
+    logger.info("MX-5 report: %d candidate(s) (%d at auction), %d analysed, %d error(s), "
+                "%d skipped, %d new match(es), %d emailed, $%.2f", stats["candidates"],
+                stats["auction_candidates"], stats["analysed"], stats["errors"],
+                stats["skipped"], stats["new_matches"], stats["emailed_matches"],
+                stats["cost_usd"])
     return stats

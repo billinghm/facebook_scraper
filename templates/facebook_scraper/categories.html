@@ -84,8 +84,11 @@
                         <label class="form-label">Notes</label>
                         <textarea class="form-control form-control-sm" name="notes" rows="2"></textarea>
                     </div>
-                    <label class="d-flex align-items-center gap-1 text-dim mb-3 small-label">
+                    <label class="d-flex align-items-center gap-1 text-dim mb-1 small-label">
                         <input type="checkbox" name="exclude_parts" checked> exclude parts
+                    </label>
+                    <label class="d-flex align-items-center gap-1 text-dim mb-3 small-label" title="A statutory write-off can never be re-registered; only a parts hunt wants one.">
+                        <input type="checkbox" name="allow_statutory_wo"> allow statutory write-offs
                     </label>
                     <button class="btn btn-fb w-100 btn-sm" type="submit">Create</button>
                 </form>
@@ -270,6 +273,11 @@
                         <div class="col-auto">
                             <label class="d-flex align-items-center gap-1 text-dim mb-0 small-label">
                                 <input type="checkbox" name="exclude_parts" {{ 'checked' if cat.exclude_parts }}> exclude parts
+                            </label>
+                        </div>
+                        <div class="col-auto">
+                            <label class="d-flex align-items-center gap-1 text-dim mb-0 small-label" title="A statutory write-off can never be re-registered; only a parts hunt wants one.">
+                                <input type="checkbox" name="allow_statutory_wo" {{ 'checked' if cat.allow_statutory_wo }}> allow statutory write-offs
                             </label>
                         </div>
                         <div class="col-auto"><button class="btn btn-soft btn-sm" type="submit">Save</button></div>

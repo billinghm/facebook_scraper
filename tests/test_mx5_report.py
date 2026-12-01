@@ -224,8 +224,9 @@ class Candidates(ReportBase):
         self.seed()
         old = utcnow() - timedelta(days=30)
         self.add("1", "NB MX5 bonnet", found_via_category_id=self.cat.id)       # yes
-        self.add("2", "Mazda MX-5 2001", car_model_id=self.mx5.id)               # yes: model + QLD
-        self.add("3", "Mazda MX-5 2001", car_model_id=self.mx5.id, location_state="NSW")  # no: NSW
+        self.add("2", "Mazda MX-5 2001", car_model_id=self.mx5.id)               # yes: model + Brisbane
+        self.add("3", "Mazda MX-5 2001", car_model_id=self.mx5.id, location_state="NSW",
+                 location_text="Sydney, NSW")                                    # no: NSW
         self.add("4", "Bonnet for Mazda 3", found_via_category_id=self.cat.id)   # no: not mx5 text
         self.add("5", "Spare bits", found_via_category_id=self.cat.id,
                  description="from a Miata I wrecked")                           # yes: description

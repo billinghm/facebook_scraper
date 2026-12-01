@@ -250,6 +250,35 @@ class Comps(Base):
         self.assertIn("median $7,500 (IQR $6,800-$8,200)", prompt)
         self.assertIn("about $7,000", prompt)
 
+    def test_the_prompt_leads_with_the_brisbane_price_and_shows_the_national_one(self):
+        row = self.add("1")
+        est = dict(self.EST, scope="Brisbane 3 + QLD 4 + interstate 9 (x0.96)",
+                   tiers={"home": 3, "state": 4, "interstate": 9},
+                   national={"n": 16, "median": 6900.0, "p25": 6000.0, "p75": 7600.0,
+                             "est_sold_median": 6417.0})
+        prompt = fixers.build_prompt(row, est)
+        self.assertIn("BRISBANE PRICE", prompt)
+        self.assertIn("Brisbane 3 + QLD 4 + interstate 9 (x0.96)", prompt)
+        self.assertIn("median $7,500 (IQR $6,800-$8,200)", prompt)
+        self.assertIn("NATIONAL price", prompt)
+        self.assertIn("median of $6,900", prompt)
+
+    def test_the_digest_shows_both_prices(self):
+        row = self.add("1")
+        analysis_row = ListingAnalysis(
+            listing_id="1", kind=fixers.KIND, status="ok", is_match=True, score=70.0,
+            result_json=json.dumps({"resale_basis": "comparables", "verdict": "consider",
+                                    "summary": "s", "resale_low": 7000, "resale_high": 8000,
+                                    "_computed": {"comps_n": 16, "comps_median": 7500.0,
+                                                  "comps_national_median": 6900.0,
+                                                  "comps_scope": "Brisbane 3 + QLD 4 (x0.96)",
+                                                  "margin_low": 100, "margin_high": 900}}))
+        db.session.add(analysis_row)
+        db.session.commit()
+        _, html, text = fixers.build_digest([analysis_row], [])
+        self.assertIn("Brisbane $7,500, national $6,900 (Brisbane 3 + QLD 4 (x0.96))", text)
+        self.assertIn("Market price", html)
+
     def test_no_comps_demands_a_wide_range(self):
         row = self.add("1")
         for pricing in (None, self.pricing({"n": 0, "confidence": "none"}),

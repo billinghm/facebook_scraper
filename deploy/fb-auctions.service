@@ -1,0 +1,44 @@
+[Unit]
+Description=Marketplace Scraper — auction sources (Pickles, Manheim, Grays, Slattery)
+Documentation=file:///home/billinghm/Documents/projects/portal/apps/facebook_scraper/deploy/deploy.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+
+# Same user as fb-scrape.service: the database, the scrape lock and the cached
+# photos must line up.
+User=billinghm
+WorkingDirectory=/home/billinghm/Documents/projects/portal/apps/facebook_scraper
+
+# ── What gets fetched is NOT configured here ─────────────────────────────────
+# Each run builds its queries from the taxonomy: one per (source x enabled car
+# model), nationwide, plus one per (source x enabled LOCAL category) for the
+# category anchor's state and price ceiling. Add a model in the browser and the
+# next run includes it. These only control how hard it works.
+
+# Queries (source x model/category) fetched per run, stalest first. A run with
+# fewer than the whole plan simply resumes where the last one stopped, so a
+# server that was off for a week does ONE run of work, not a burst of catch-up.
+Environment=FB_AUCTION_BUDGET=40
+
+# Result pages per query. Adapters wait between pages themselves.
+Environment=FB_AUCTION_MAX_PAGES=3
+
+# Comma list; unset = all four. Drop a source here the day its site starts
+# blocking, without touching code: FB_AUCTION_SOURCES=pickles,slattery
+#Environment=FB_AUCTION_SOURCES=pickles,manheim,grays,slattery
+
+# Thumbnails downloaded per run, for lots that matched a model or category only.
+Environment=FB_AUCTION_PHOTO_BUDGET=60
+
+# This runs through the same lock as the Facebook scrape, so it waits for one in
+# progress (and the other way round).
+ExecStart=/home/billinghm/Documents/projects/portal/venv/bin/python /home/billinghm/Documents/projects/portal/apps/facebook_scraper/tasks.py auctions
+
+# Generous, because a run waits on the scrape lock if one is already going.
+TimeoutStartSec=2700
+Nice=10
+IOSchedulingClass=idle
+CPUSchedulingPolicy=batch

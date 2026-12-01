@@ -9,7 +9,7 @@ from .matcher import normalize, score_title
 from .models import (DEFAULT_CATEGORIES, DEFAULT_PART_TERMS, CarBrand, CarModel,
                      CategoryExclusion, CategoryPlace, CategoryTerm, FB_SCOPES, Listing,
                      ModelKeyword, PartTerm, SearchCategory, SearchLocation,
-                     listing_categories, place_key)
+                     SOURCE_LABELS, listing_categories, place_key)
 from .refresh import get_status, start_refresh
 from .scrapers.search import category_budget
 
@@ -152,6 +152,9 @@ def _listing_filters() -> dict:
         "year_max":  request.args.get("year_max", type=int),
         "km_max":    request.args.get("km_max", type=int),
         "state":     (request.args.get("state") or "").strip(),
+        # '' (all) | facebook | pickles | manheim | grays | slattery. Combines
+        # with every other filter; an unknown value is ignored, not an error.
+        "source":    (request.args.get("source") or "").strip().lower(),
         # all | car | part — parts are kept and browsable, just separable.
         "kind":      request.args.get("kind") or "all",
         # Default to classified listings only. A search for "mx-5" drags back
@@ -205,6 +208,8 @@ def _listings_context() -> dict:
         query = query.filter(Listing.odometer_km <= f["km_max"])
     if f["state"]:
         query = query.filter(Listing.location_state == f["state"])
+    if f["source"] in SOURCE_LABELS:
+        query = query.filter(Listing.source == f["source"])
     if f["kind"] == "car":
         query = query.filter(Listing.is_part.is_(False))
     elif f["kind"] == "part":
@@ -230,6 +235,7 @@ def _listings_context() -> dict:
 
     return {
         "pagination": pagination, "filters": f, "states": states, "undated": undated,
+        "source_labels": SOURCE_LABELS,
         "brands": CarBrand.query.order_by(CarBrand.name).all(),
         "models": (CarModel.query.options(joinedload(CarModel.brand))
                    .order_by(CarModel.name).all()),
@@ -644,6 +650,7 @@ def category_add():
             # A radius only means anything for a pinned category.
             radius_km=_int_or_none("radius_km") if location_id else None,
             exclude_parts=_checkbox("exclude_parts"),
+            allow_statutory_wo=_checkbox("allow_statutory_wo"),
             fb_scope=_fb_scope(),
             enabled=True,
         ))
@@ -665,6 +672,7 @@ def category_update(category_id):
         cat.priority = _int_or_none("priority") or 1
         cat.enabled = _checkbox("enabled")
         cat.exclude_parts = _checkbox("exclude_parts")
+        cat.allow_statutory_wo = _checkbox("allow_statutory_wo")
         cat.fb_scope = _fb_scope()
         cat.location_id = _int_or_none("location_id")
         cat.radius_km = _int_or_none("radius_km") if cat.location_id else None

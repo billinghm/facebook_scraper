@@ -29,7 +29,10 @@ GALLERY_FIXED_AT = datetime(2026, 12, 1, 12, 0, 0)
 
 
 def needs_repair(listing) -> bool:
-    return (listing.detail_fetched_at is not None
+    # Auction lots never had a polluted Facebook gallery, and have no Facebook
+    # page to rebuild one from.
+    return (not listing.is_auction
+            and listing.detail_fetched_at is not None
             and listing.detail_fetched_at < GALLERY_FIXED_AT)
 
 
@@ -62,7 +65,9 @@ def enrich(listing) -> bool:
     """Fetch and apply the item page if it has never been fetched. Returns
     False when the listing turns out to be gone (it is marked inactive). One
     Facebook request, so only while holding the scrape lock."""
-    if listing.detail_fetched_at is not None:
+    if listing.detail_fetched_at is not None or listing.is_auction:
+        # An auction lot is complete at ingest and has no Facebook page: never
+        # fetched here, whatever its stamp says.
         return listing.is_active
     parsed, gone = detail.fetch_detail(listing.fb_id)
     if gone:

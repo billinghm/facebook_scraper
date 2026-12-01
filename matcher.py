@@ -39,6 +39,7 @@ where ``partial_ratio`` would have returned a false 100.
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 
@@ -336,12 +337,68 @@ class CategoryEntry:
     min_price: int | None = None
     max_price: int | None = None
     exclude_parts: bool = True
+    # False: a listing that is a statutory write-off is not admitted. See
+    # is_statutory_write_off.
+    allow_statutory_wo: bool = False
     # Geography. A local category (pinned to an anchor) admits only listings
     # whose "City, STATE" label it has learned or been given — see
     # CategoryPlace. An empty set on a pinned category admits nothing, which is
     # the right answer before its first sweep has taught it any towns.
     geo_gated: bool = False
     places: frozenset[str] = frozenset()
+    # The pinned anchor and the radius around it, for admitting NON-Facebook
+    # listings (auction lots) by distance. None on a category that isn't pinned.
+    anchor: tuple[float, float] | None = None
+    radius_km: float | None = None
+
+    def admits_auction_lot(self, lat: float | None, lng: float | None, place: str) -> bool:
+        """Geography gate for a listing that did not come from Facebook.
+
+        DEPARTURE from the Facebook rule (``place in self.places``): a place
+        label is only evidence of "inside the radius" because Facebook applied
+        that radius server-side to the search that returned it. An auction
+        adapter filters by state at best, so a label proves nothing, and the
+        yard's own coordinates are the better data anyway. So: haversine from
+        the lot to the anchor against the category's radius. A lot with no
+        coordinates is NOT admitted — an unknown yard fails closed. Only a
+        place-gated category with no anchor (hand-typed places on a national
+        category) falls back to the label.
+        """
+        if self.anchor is None or self.radius_km is None:
+            return place in self.places
+        if lat is None or lng is None:
+            return False
+        return haversine_km(self.anchor[0], self.anchor[1], lat, lng) <= self.radius_km
+
+
+# "Statutory write-off" however sellers and auction sites abbreviate it: "stat
+# write off", "stat. w/o", "statutory wovr", "Statutory Write-Off". Deliberately
+# NOT "repairable write-off", "WOVR" alone or "written off": those can be put
+# back on the road, which is what the owner buys cars for.
+_STATUTORY_WO = re.compile(
+    r"\bstat(?:utory)?\b[\s.\-/]*(?:write[\s\-]*off|writeoff|w[\s/\-]?o\b|wovr)", re.I)
+_STATUTORY_FIELD = re.compile(r"\bstat(?:utory)?\b", re.I)
+_NEGATED = re.compile(r"\b(?:no|not|never|isn['’]?t|non)(?:\s+(?:been|a|an))*\s+$", re.I)
+
+
+def is_statutory_write_off(listing) -> bool:
+    """True when the listing says the car is a statutory write-off: the
+    structured ``wovr`` field (auction lots) names it, or the title or
+    description does. A negated mention ("not a statutory write off", "no stat
+    write off") does not count."""
+    if _STATUTORY_FIELD.search(getattr(listing, "wovr", None) or ""):
+        return True
+    text = (listing.title or "") + "\n" + (listing.description or "")
+    return any(not _NEGATED.search(text[max(0, m.start() - 16):m.start()])
+               for m in _STATUTORY_WO.finditer(text))
+
+
+def haversine_km(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Great-circle distance in kilometres."""
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = p2 - p1, math.radians(lng2 - lng1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 6371.0 * 2 * math.asin(min(1.0, math.sqrt(a)))
 
 
 def build_category_index() -> list[CategoryEntry]:
@@ -401,8 +458,13 @@ def build_category_index() -> list[CategoryEntry]:
             min_price=cat.min_price,
             max_price=cat.max_price,
             exclude_parts=cat.exclude_parts,
+            allow_statutory_wo=bool(cat.allow_statutory_wo),
             geo_gated=cat.is_local or bool(cat.allowed_place_keys),
             places=cat.allowed_place_keys,
+            anchor=((cat.location.latitude, cat.location.longitude)
+                    if cat.is_local and cat.location is not None else None),
+            radius_km=(cat.effective_radius(cat.location)
+                       if cat.is_local and cat.location is not None else None),
         ))
     return index
 
@@ -446,7 +508,13 @@ def match_categories(listing: Listing, index: list[CategoryEntry]) -> set[int]:
     # it exactly like a missing one so the floor doesn't drop a real fixer.
     price_known = price is not None and not listing.price_is_placeholder
     place = place_key(listing.location_text)
+    is_auction = listing.is_auction
+    statutory = is_statutory_write_off(listing)
     for entry in index:
+        # A statutory write-off can never go back on the road, so a repair-and-
+        # resell hunt has no use for it. A parts hunt opts out of this.
+        if statutory and not entry.allow_statutory_wo:
+            continue
         # A parts listing is never a project car, however it is worded. is_part
         # was rebuilt earlier in this same pass, so it is current.
         if entry.exclude_parts and listing.is_part:
@@ -454,15 +522,27 @@ def match_categories(listing: Listing, index: list[CategoryEntry]) -> set[int]:
         # Geography, for a local category. Listings arrive from the national
         # model sweeps too, and a Perth Corolla that "needs work" is not a
         # Brisbane fixer. The label is the only geography Facebook gives us.
-        if entry.geo_gated and place not in entry.places:
-            continue
+        if entry.geo_gated:
+            if is_auction:
+                # Auction lots carry coordinates, not Facebook place labels:
+                # admitted by distance from the anchor. See admits_auction_lot.
+                if not entry.admits_auction_lot(listing.location_lat,
+                                                listing.location_lng, place):
+                    continue
+            elif place not in entry.places:
+                continue
         # The price bounds are part of what the category MEANS, not just a
         # search filter. Listings arrive here from every axis — a $19,000 Soarer
         # found by a car-model sweep would otherwise sit inside a category whose
         # stated ceiling is $8,000. A missing price is not held against a
         # listing: unpriced is unknown, not out of range.
         if price_known:
-            if entry.min_price is not None and price < entry.min_price:
+            # The floor exists to drop "$50 RC car" junk. An auction's current
+            # bid is a number still on its way up (a $1 opening bid is the
+            # norm), so it says nothing about the lot's worth: floor skipped,
+            # ceiling kept (a bid already past the ceiling is out of reach).
+            if (entry.min_price is not None and price < entry.min_price
+                    and not is_auction):
                 continue
             if entry.max_price is not None and price > entry.max_price:
                 continue
@@ -534,7 +614,9 @@ def run_matching() -> dict:
 
         # Placeholder prices are a property of the listing, not of either axis,
         # so they are rebuilt here alongside is_part and read by both.
-        placeholder = is_placeholder_price(listing.price_amount)
+        # Never for an auction lot: its $1 opening bid is a bid, not a token.
+        placeholder = (not listing.is_auction
+                       and is_placeholder_price(listing.price_amount))
         if listing.price_is_placeholder != placeholder:
             listing.price_is_placeholder = placeholder
         if placeholder:

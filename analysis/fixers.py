@@ -30,8 +30,8 @@ from datetime import timedelta
 
 from ..db_instance import db
 from ..logging_setup import logger
-from ..models import (VEHICLE_CATEGORY_ID, Listing, ListingAnalysis, PriceHistory,
-                      SearchCategory, utcnow)
+from ..models import (SOURCE_FACEBOOK, VEHICLE_CATEGORY_ID, Listing, ListingAnalysis,
+                      PriceHistory, SearchCategory, utcnow)
 from ..notify import mailer
 from ..scrapers import detail
 from . import claude_cli, galleries
@@ -114,7 +114,7 @@ def max_price() -> int:
 
 def max_per_run() -> int:
     """CLI analyses per run. Every one spends the owner's weekly usage."""
-    return _env_int("FIXER_MAX_PER_RUN", 15)
+    return _env_int("FIXER_MAX_PER_RUN", 30)
 
 
 def max_photos() -> int:
@@ -202,6 +202,9 @@ def find_candidates() -> list[Listing]:
     cutoff = utcnow() - timedelta(days=FRESH_DAYS)
     rows = (Listing.query
             .filter(Listing.is_active.is_(True), Listing.is_sold.is_(False),
+                    # Facebook only, for now: an auction lot's price is a
+                    # current bid, not something you can buy it for.
+                    Listing.source == SOURCE_FACEBOOK,
                     Listing.fb_category_id == VEHICLE_CATEGORY_ID,
                     Listing.location_state == STATE,
                     Listing.price_is_placeholder.is_(False),
@@ -266,16 +269,31 @@ def comps_block(est: dict | None, listing: Listing) -> str:
                 "data: give a WIDE resale range, say plainly in resale_basis "
                 "(model_estimate) and in your summary that it is a guess, and lower your "
                 "confidence.")
-    line = (f"{est['n']} comparable clean listings in QLD ({est.get('make') or make_of(listing)} "
-            f"{est.get('model') or listing.model}, +/-{est.get('year_window', '?')} years of "
-            f"{listing.year}): median {_money(est.get('median'))} "
-            f"(IQR {_money(est.get('p25'))}-{_money(est.get('p75'))})")
-    if est.get("est_sold_median") is not None:
-        line += f", estimated sold price about {_money(est['est_sold_median'])}"
+    what = (f"{est.get('make') or make_of(listing)} {est.get('model') or listing.model}, "
+            f"+/-{est.get('year_window', '?')} years of {listing.year}")
+    if est.get("tiers") is None:       # an estimate from before the Brisbane-first pricing
+        line = (f"{est['n']} comparable clean listings in QLD ({what}): median "
+                f"{_money(est.get('median'))} (IQR {_money(est.get('p25'))}-{_money(est.get('p75'))})")
+        if est.get("est_sold_median") is not None:
+            line += f", estimated sold price about {_money(est['est_sold_median'])}"
+        national_line = ""
+    else:
+        line = (f"{est['n']} comparable clean listings ({what}; {est.get('scope') or 'scope n/a'}). "
+                f"BRISBANE PRICE (the buyer repairs and resells in Brisbane; Brisbane-area "
+                f"asking prices first, rest of QLD and interstate adjusted to Brisbane level): "
+                f"median {_money(est.get('median'))} "
+                f"(IQR {_money(est.get('p25'))}-{_money(est.get('p75'))})")
+        if est.get("est_sold_median") is not None:
+            line += f", estimated sold price about {_money(est['est_sold_median'])}"
+        nat = est.get("national")
+        national_line = (f" For reference, the NATIONAL price (every comparable, unweighted, "
+                         f"unadjusted; {nat['n']} listings) is a median of {_money(nat['median'])} "
+                         f"(IQR {_money(nat['p25'])}-{_money(nat['p75'])}); do not anchor on it, "
+                         f"Brisbane is the market that matters." if nat else "")
     return (f"COMPARABLE LISTINGS (real market data, your PRIMARY evidence for resale; "
-            f"asking prices run higher than sold prices): {line}. Confidence in this "
-            f"estimate: {est.get('confidence')}. Anchor resale_low/resale_high on it and set "
-            f"resale_basis to \"comparables\".")
+            f"asking prices run higher than sold prices): {line}.{national_line} Confidence in this "
+            f"estimate: {est.get('confidence')}. Anchor resale_low/resale_high on the Brisbane "
+            f"price and set resale_basis to \"comparables\".")
 
 
 # ── The prompt ────────────────────────────────────────────────────────────────
@@ -412,6 +430,8 @@ def record_analysis(listing: Listing, outcome: dict, photos_used: int,
         data["_computed"] = {"margin_low": lo, "margin_high": hi,
                              "comps_n": (est or {}).get("n", 0),
                              "comps_median": (est or {}).get("median"),
+                             "comps_national_median": ((est or {}).get("national") or {}).get("median"),
+                             "comps_scope": (est or {}).get("scope"),
                              "comps_confidence": (est or {}).get("confidence", "none")}
         row.status = "ok"
         row.result_json = json.dumps(data, separators=(",", ":"))
@@ -440,6 +460,7 @@ def recheck_shortlist() -> dict:
     rows = (Listing.query.join(ListingAnalysis, ListingAnalysis.listing_id == Listing.fb_id)
             .filter(ListingAnalysis.kind == KIND, ListingAnalysis.status == "ok",
                     ListingAnalysis.is_match.is_(True),
+                    Listing.source == SOURCE_FACEBOOK,
                     Listing.is_active.is_(True), Listing.is_sold.is_(False))
             .order_by(db.func.coalesce(Listing.last_checked_at, Listing.detail_fetched_at).asc())
             .limit(budget).all())
@@ -490,6 +511,13 @@ def build_digest(new: list[ListingAnalysis], still: list[ListingAnalysis]) -> tu
         basis = d.get("resale_basis", "model_estimate")
         basis_txt = (f"comparables, n={comp.get('comps_n', 0)}" if basis == "comparables"
                      else f"model estimate, no market data (n={comp.get('comps_n', 0)})")
+        market = ""
+        if comp.get("comps_median") is not None:
+            market = f"Brisbane {_money(comp['comps_median'])}"
+            if comp.get("comps_national_median") is not None:
+                market += f", national {_money(comp['comps_national_median'])}"
+            if comp.get("comps_scope"):
+                market += f" ({comp['comps_scope']})"
         repairs = "; ".join(
             f"{r.get('item')} ({_range(r.get('parts_cost_low'), r.get('parts_cost_high'))}, "
             f"{str(r.get('difficulty', '')).replace('_', ' ')})" for r in d.get("repairs") or [])
@@ -500,6 +528,7 @@ def build_digest(new: list[ListingAnalysis], still: list[ListingAnalysis]) -> tu
                  ("Repairs", repairs or "none listed"),
                  ("Repair cost", _range(d.get("repair_cost_low"), d.get("repair_cost_high"))),
                  ("Resale", f"{_range(d.get('resale_low'), d.get('resale_high'))} ({basis_txt})"),
+                 *([("Market price", market)] if market else []),
                  ("Margin", _range(lo, hi)),
                  ("Hidden damage risk", d.get("hidden_damage_risk") or "unknown"),
                  ("Confidence", d.get("confidence") or "unknown")]

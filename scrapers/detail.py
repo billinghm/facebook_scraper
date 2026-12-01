@@ -18,7 +18,8 @@ import time
 
 from ..db_instance import db
 from ..logging_setup import logger
-from ..models import Listing, ListingPhoto, PriceHistory, listing_categories, utcnow
+from ..models import (SOURCE_FACEBOOK, Listing, ListingPhoto, PriceHistory,
+                      listing_categories, utcnow)
 from . import images
 from .parse import parse_detail_payload
 from .session import INSTANCE_DIR, load_gql_session
@@ -105,7 +106,13 @@ def fetch_detail(fb_id: str) -> tuple[dict | None, bool]:
     says the listing no longer exists — a parse that simply finds nothing is
     treated as a transient miss, not a dead listing, so a shape change can't
     quietly deactivate the whole database.
+
+    Only Facebook ids are numeric. An auction lot's id ("pickles-123") has no
+    page here, and asking Facebook about it would 404 and read as "gone", so
+    refuse it outright: this is the backstop behind the per-caller filters.
     """
+    if not str(fb_id).isdigit():
+        return None, False
     _throttle()
     try:
         resp = _http.get(ITEM_URL.format(fb_id), cookies=_cookies(),
@@ -196,6 +203,18 @@ def ensure_gallery(listing: Listing) -> int:
     pending = [p for p in listing.photos if not p.local_path]
     if not pending:
         return 0
+    if listing.is_auction:
+        # Auction lots keep their image URLs from ingest. They are plain
+        # URLs, not signed Facebook ones, and there is no page to refetch.
+        downloaded = 0
+        for photo in pending:
+            path = images.cache_image(f"{listing.fb_id}_{photo.idx}", photo.remote_url)
+            if path:
+                photo.local_path = path
+                downloaded += 1
+        if downloaded:
+            db.session.commit()
+        return downloaded
 
     downloaded = 0
     for photo in pending:
@@ -252,7 +271,8 @@ def main() -> dict:
         else_=2,
     )
     pending = (Listing.query
-               .filter(Listing.detail_fetched_at.is_(None), Listing.is_active.is_(True))
+               .filter(Listing.detail_fetched_at.is_(None), Listing.is_active.is_(True),
+                       Listing.source == SOURCE_FACEBOOK)
                .order_by(tier, Listing.first_seen_at.desc())
                .limit(detail_budget()).all())
 
@@ -305,6 +325,7 @@ def recheck() -> dict:
                    .exists())
     pending = (Listing.query
                .filter(Listing.is_active.is_(True), Listing.is_sold.is_(False),
+                       Listing.source == SOURCE_FACEBOOK,
                        Listing.detail_fetched_at.isnot(None),
                        db.or_(Listing.car_model_id.isnot(None), in_category))
                .order_by(db.func.coalesce(Listing.last_checked_at,

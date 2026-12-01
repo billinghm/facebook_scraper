@@ -2,7 +2,8 @@
 {{ url_for('facebook.home', page=page, q=filters.q or None, model_id=filters.model_id,
            price_min=filters.price_min, price_max=filters.price_max,
            year_min=filters.year_min, year_max=filters.year_max, km_max=filters.km_max,
-           state=filters.state or None, status=filters.status, kind=filters.kind,
+           state=filters.state or None, source=filters.source or None,
+           status=filters.status, kind=filters.kind,
            category_id=filters.category_id, sort=filters.sort) }}
 {%- endmacro %}
 
@@ -55,8 +56,12 @@
 <div class="row g-3">
     {% for l in pagination.items %}
     <div class="col-sm-6 col-lg-4 col-xxl-3">
+        {# An auction lot links straight to the auction site: the lot page is
+           where you bid, and its photos and condition report are richer than
+           anything stored here. Facebook listings open the local detail page. #}
         <a class="fb-card h-100 d-block text-decoration-none text-reset"
-           href="{{ url_for('facebook.listing_detail', fb_id=l.fb_id) }}">
+           {% if l.is_auction and l.url %}href="{{ l.url }}" target="_blank" rel="noopener noreferrer"
+           {% else %}href="{{ url_for('facebook.listing_detail', fb_id=l.fb_id) }}"{% endif %}>
             <div style="position:relative;">
                 {% if l.thumbnail_path %}
                     <img src="{{ url_for('facebook.static', filename=l.thumbnail_path) }}"
@@ -67,7 +72,12 @@
                 {% endif %}
                 {% if l.is_sold or not l.is_active %}
                     <span class="band band-none" style="position:absolute;top:8px;left:8px;background:rgba(5,5,5,.75);color:#fff;">
-                        {{ 'SOLD' if l.is_sold else 'GONE' }}
+                        {{ 'SOLD' if l.is_sold else ('ENDED' if l.is_auction else 'GONE') }}
+                    </span>
+                {% endif %}
+                {% if l.is_auction %}
+                    <span class="band band-review" style="position:absolute;top:8px;right:8px;">
+                        <i class="bi bi-hammer me-1"></i>{{ l.source_label }}
                     </span>
                 {% endif %}
             </div>
@@ -91,6 +101,14 @@
                         · found {{ l.age_days }}d ago
                     {% endif %}
                 </div>
+                {% if l.is_auction %}
+                    <div class="text-dim mt-1" style="font-size:.74rem;">
+                        {% if l.auction_ends_in %}<i class="bi bi-clock me-1"></i>{{ l.auction_ends_in }}{% endif %}
+                        {% if l.damage %} · {{ l.damage }}{% endif %}
+                        {% if l.wovr %} · {{ l.wovr }}{% endif %}
+                        {% if l.driveable is false or l.starts is false %} · non-runner{% endif %}
+                    </div>
+                {% endif %}
                 {% if l.car_model %}
                     <span class="chip chip-pos mt-2">
                         {{ l.car_model.display_name }}

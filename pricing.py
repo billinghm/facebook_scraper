@@ -45,15 +45,16 @@ import os
 import re
 import statistics
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 
 from sqlalchemy.orm import defer
 
 from .db_instance import db
 from .logging_setup import logger
-from .models import (VEHICLE_CATEGORY_ID, CompSearch, Listing, PriceHistory,
-                     PriceSnapshot, SearchLocation, utcnow)
+from .models import (SOURCE_FACEBOOK, VEHICLE_CATEGORY_ID, CategoryPlace, CompSearch,
+                     Listing, PriceHistory, PriceSnapshot, SearchCategory, SearchLocation,
+                     place_key, utcnow)
 
 
 # ── Tuning knobs ──────────────────────────────────────────────────────────────
@@ -86,7 +87,6 @@ SOURCE = "facebook"            # recorded on every PriceSnapshot, for a future s
 MIN_COMPS_HIGH = 8             # n >= this: "high" (or "medium" if the window widened)
 MIN_COMPS_LOW = 4              # n >= this: "low"; below it there is no estimate at all
 YEAR_WINDOWS = (1, 2, 3)       # +/- years tried, narrowest first
-MIN_STATE_COMPS = 4            # fewer than this in the requested state -> national
 MIN_ODOMETER_KM = 1_000        # known odometer outside [1,000, 600,000] means a
 MAX_ODOMETER_KM = 600_000      # typo or a placeholder, not a car
 MIN_REAL_PRICE = 500           # prices at or below this are tokens, not asking prices
@@ -102,6 +102,32 @@ KM_MAX_ADJUST_FRACTION = 0.30  # no comparable moves more than 30% on km alone
 # A listing whose price fell more than this before it vanished was probably a
 # fire sale or a stale ad, not a sale at its last asking price.
 SOLD_PROXY_MAX_DROP = 0.15
+
+# ── Home-area pricing ─────────────────────────────────────────────────────────
+# The owner buys, repairs and resells in Brisbane, so the price that matters is a
+# BRISBANE price. Comparables are sorted into three tiers by where the seller is:
+#   home       the "Brisbane area": every enabled place learned by a local
+#              SearchCategory anchored at HOME_ANCHOR (see home_places())
+#   state      the rest of HOME_STATE (Toowoomba, Rockhampton, Cairns ...)
+#   interstate everywhere else
+# With HOME_MIN_COMPS or more home comparables in the year window the estimate
+# uses those alone. Otherwise all tiers are blended: each comparable carries its
+# tier's weight, and the state and interstate prices are first multiplied by the
+# measured regional factor (below) so they are stated at Brisbane level.
+HOME_ANCHOR = os.environ.get("PRICING_HOME_ANCHOR", "Brisbane")
+HOME_STATE = os.environ.get("PRICING_HOME_STATE", "QLD").upper()
+HOME_MIN_COMPS = 6                       # home-only at or above this many (after trimming)
+TIER_WEIGHTS = {"home": 1.0, "state": 0.6, "interstate": 0.35}
+# Used only when no local category anchored at HOME_ANCHOR has learned a place
+# yet (a fresh install): the metro towns Marketplace labels Brisbane-area cars with.
+DEFAULT_HOME_TOWNS = ("Brisbane", "Ipswich", "Logan", "Gold Coast", "Redcliffe",
+                      "Caboolture", "Cleveland", "Strathpine", "Springfield", "Capalaba",
+                      "Beenleigh", "Morayfield", "North Lakes", "Redland Bay")
+# The regional factor: home-area price / elsewhere price, measured, then clamped.
+FACTOR_BOUNDS = (0.85, 1.15)
+FACTOR_MIN_SIDE = 3            # comparables needed on EACH side of a make/model/year-band
+FACTOR_MIN_GROUPS = 3          # make/model/year-bands with both sides needed for a measurement
+FACTOR_YEAR_BAND = 3           # model years per band
 
 COMPS_RADIUS_KM = 300          # the on-demand search is wide: any QLD/N-NSW car will do
 
@@ -561,8 +587,11 @@ def rule_report(listings: list | None = None, now: datetime | None = None) -> di
     ``duplicates_removed`` adds up to ``total``.
     """
     if listings is None:
-        listings = Listing.query.options(
-            defer(Listing.raw_search_json), defer(Listing.raw_detail_json)).all()
+        # Facebook only: an auction lot's price is a bid, not an asking price.
+        listings = (Listing.query
+                    .filter(Listing.source == SOURCE_FACEBOOK)
+                    .options(defer(Listing.raw_search_json), defer(Listing.raw_detail_json))
+                    .all())
     now = now or utcnow()
     rules = [(name, fn) for name, fn in RULES] + [("stale", lambda l: rule_stale(l, now))]
     standalone = {name: 0 for name, _ in rules}
@@ -607,6 +636,8 @@ class Comp:
     # re-fetch (scrapers.detail.recheck) found it gone. Merely not having been
     # SEEN lately flips is_active too, and is not evidence of anything.
     gone_confirmed: bool = False
+    # place_key of the seller's "Town, STATE" label: what decides the home area.
+    place: str = ""
 
 
 def build_comp(listing) -> Comp | None:
@@ -619,7 +650,8 @@ def build_comp(listing) -> Comp | None:
         last_seen_at=listing.last_seen_at, make=make, model_tokens=tuple(toks),
         is_active=listing.is_active is not False, is_sold=bool(listing.is_sold),
         gone_confirmed=bool(listing.is_sold) or (
-            listing.is_active is False and listing.last_checked_at is not None))
+            listing.is_active is False and listing.last_checked_at is not None),
+        place=place_key(listing.location_text))
 
 
 def load_pool(now: datetime | None = None, listings: list | None = None) -> list[Comp]:
@@ -636,7 +668,8 @@ def load_pool(now: datetime | None = None, listings: list | None = None) -> list
         cutoff = now - timedelta(days=comps_max_age_days())
         listings = (Listing.query
                     .options(defer(Listing.raw_search_json), defer(Listing.raw_detail_json))
-                    .filter(Listing.fb_category_id == VEHICLE_CATEGORY_ID,
+                    .filter(Listing.source == SOURCE_FACEBOOK,   # bids are not asking prices
+                            Listing.fb_category_id == VEHICLE_CATEGORY_ID,
                             Listing.price_amount.isnot(None), Listing.year.isnot(None),
                             Listing.last_seen_at >= cutoff)
                     .all())
@@ -724,12 +757,115 @@ def km_adjusted_prices(comps: list[Comp], odometer_km: int) -> tuple[list[float]
                       f"over {len(known)} readings; {band})")
 
 
+# ── Regions ───────────────────────────────────────────────────────────────────
+def default_home_places() -> frozenset[str]:
+    return frozenset(place_key(f"{town}, {HOME_STATE}") for town in DEFAULT_HOME_TOWNS)
+
+
+def home_places() -> frozenset[str]:
+    """The place keys that count as the home area ("the Brisbane area").
+
+    The union of the ENABLED places of every local SearchCategory anchored at
+    ``HOME_ANCHOR`` (Fixer Cars, MX-5 Parts ...): each learned its towns from
+    Facebook searches run around that anchor, so the union is "where a search
+    around Brisbane found cars". Filtered to ``HOME_STATE``, because a learned
+    label can be a state away (Facebook's radius is not perfectly respected, and
+    a category's own geography gate is not a pricing region). Falls back to
+    :data:`DEFAULT_HOME_TOWNS` when no category has learned anything yet.
+    One cheap query; callers that need it more than once hold on to the result.
+    """
+    rows = (db.session.query(CategoryPlace.label)
+            .join(SearchCategory, SearchCategory.id == CategoryPlace.category_id)
+            .join(SearchLocation, SearchLocation.id == SearchCategory.location_id)
+            .filter(db.func.lower(SearchLocation.name) == HOME_ANCHOR.lower(),
+                    CategoryPlace.enabled.is_(True)).all())
+    suffix = f", {HOME_STATE.lower()}"
+    keys = {k for k in (place_key(label) for (label,) in rows) if k.endswith(suffix)}
+    return frozenset(keys) if keys else default_home_places()
+
+
+def tier_of(comp: Comp, home: frozenset[str], state: str) -> str:
+    """"home", "state" or "interstate" for one comparable."""
+    if home and comp.place in home:
+        return "home"
+    if state and (comp.state or "").upper() == state:
+        return "state"
+    return "interstate"
+
+
+def compute_regional_factor(pool: list[Comp], home: frozenset[str]) -> dict:
+    """How much cheaper (<1) or dearer (>1) the home area is than elsewhere.
+
+    For every make/model/year-band (``FACTOR_YEAR_BAND`` model years) with at
+    least ``FACTOR_MIN_SIDE`` comparables BOTH at home and elsewhere, the ratio
+    of the two medians; the factor is the median of those ratios, clamped to
+    ``FACTOR_BOUNDS``. Comparing like with like is the point: a raw home/elsewhere
+    median would mostly measure which models happen to be sold where. With fewer
+    than ``FACTOR_MIN_GROUPS`` usable bands there is no measurement, and the
+    factor is 1.0 (no adjustment). Asking prices throughout, like everything here.
+    """
+    out = {"factor": 1.0, "raw": None, "groups": 0, "used": False,
+           "bounds": list(FACTOR_BOUNDS), "reason": ""}
+    if not home:
+        out["reason"] = "no home area"
+        return out
+    groups: dict[tuple, tuple[list[float], list[float]]] = {}
+    for c in pool:
+        model_key = canonical_model_key(c.model_tokens)
+        if not model_key:
+            continue
+        side = groups.setdefault((c.make, model_key, c.year // FACTOR_YEAR_BAND), ([], []))
+        side[0 if c.place in home else 1].append(c.price)
+    ratios = [statistics.median(h) / statistics.median(e)
+              for h, e in groups.values()
+              if len(h) >= FACTOR_MIN_SIDE and len(e) >= FACTOR_MIN_SIDE
+              and statistics.median(e) > 0]
+    out["groups"] = len(ratios)
+    if len(ratios) < FACTOR_MIN_GROUPS:
+        out["reason"] = (f"only {len(ratios)} model/year group(s) with {FACTOR_MIN_SIDE}+ "
+                         f"listings at home and elsewhere (need {FACTOR_MIN_GROUPS}); not adjusted")
+        return out
+    raw = statistics.median(ratios)
+    clamped = max(FACTOR_BOUNDS[0], min(FACTOR_BOUNDS[1], raw))
+    out.update(raw=round(raw, 4), factor=round(clamped, 4), used=True,
+               reason=f"median of {len(ratios)} model/year home:elsewhere price ratios")
+    return out
+
+
+_FACTOR_CACHE: dict = {}
+
+
+def regional_factor(pool: list[Comp], home: frozenset[str]) -> dict:
+    """:func:`compute_regional_factor`, remembered for the process. The key is
+    the pool's size and total price plus the home set, so a changed pool is
+    recomputed and an unchanged one (a report pricing forty cars) is not."""
+    key = (len(pool), round(sum(c.price for c in pool), 2), frozenset(home))
+    if _FACTOR_CACHE.get("key") != key:
+        _FACTOR_CACHE["key"] = key
+        _FACTOR_CACHE["value"] = compute_regional_factor(pool, home)
+    return dict(_FACTOR_CACHE["value"])
+
+
+def reset_caches() -> None:
+    _FACTOR_CACHE.clear()
+
+
+def regional_factor_info(now: datetime | None = None) -> dict:
+    """The factor as it stands on the live database, for inspection."""
+    home = home_places()
+    return {**regional_factor(load_pool(now), home), "home_places": len(home)}
+
+
 # ── The estimate ──────────────────────────────────────────────────────────────
 def _empty(make, model, year, *, method: str, year_window: int = YEAR_WINDOWS[-1],
-           n: int = 0, ids: list[str] | None = None) -> dict:
+           n: int = 0, ids: list[str] | None = None, tiers: dict | None = None,
+           regional: dict | None = None) -> dict:
     return {"make": make, "model": model, "year": year, "n": n, "median": None,
             "p25": None, "p75": None, "est_sold_median": None, "confidence": "none",
             "year_window": year_window, "method": method, "comparable_ids": ids or [],
+            "home": None, "national": None, "scope": None,
+            "tiers": tiers or {"home": 0, "state": 0, "interstate": 0},
+            "regional_factor": regional,
             "sold_proxy": {"n": 0, "median": None, "unconfirmed": 0}}
 
 
@@ -737,80 +873,188 @@ def _match(pool: list[Comp], make_key: str, model_key: str) -> list[Comp]:
     return [c for c in pool if c.make == make_key and model_matches(c.model_tokens, model_key)]
 
 
-def _select(matched: list[Comp], year: int, state: str, window: int):
-    """The comparables for one year window: the requested state if it has at
-    least MIN_STATE_COMPS, else everywhere. Returns (comps, scope_label)."""
+def weighted_quantiles(values: list[float], weights: list[float],
+                       qs: tuple = (0.25, 0.5, 0.75)) -> tuple[float, ...]:
+    """Weighted p25/median/p75. With equal weights this IS :func:`quartiles`
+    (the inclusive method): point i sits at C(i-1) / (W - w_i), which is
+    i/(n-1) for equal weights, and a quantile interpolates between neighbours."""
+    pairs = sorted(zip(values, weights))
+    if len(pairs) == 1:
+        return tuple(pairs[0][0] for _ in qs)
+    total, before, pos = sum(w for _, w in pairs), 0.0, []
+    for _, w in pairs:
+        pos.append(before / (total - w) if total > w else 0.0)
+        before += w
+    pos[-1] = 1.0
+    out = []
+    for q in qs:
+        i = next((k for k in range(len(pairs)) if pos[k] >= q), len(pairs) - 1)
+        if i == 0 or pos[i] == pos[i - 1]:
+            out.append(pairs[i][0])
+        else:
+            frac = (q - pos[i - 1]) / (pos[i] - pos[i - 1])
+            out.append(pairs[i - 1][0] + frac * (pairs[i][0] - pairs[i - 1][0]))
+    return tuple(out)
+
+
+@dataclass
+class _Window:
+    """One year window's candidates."""
+    window: int
+    in_window: list          # every matching comparable in the window (originals)
+    selected: list           # what the estimate uses: home level prices (adjusted copies) or home comps
+    home_only: bool
+    tiers: dict              # kept comparables per tier, blend view
+    tier_by_id: dict
+    trimmed: int             # outliers removed from the selection's own population
+
+
+def _window_selection(matched: list[Comp], year: int, window: int, home: frozenset[str],
+                      state: str, factor: float) -> _Window:
+    """Home-only when the home area alone has HOME_MIN_COMPS comparables (after
+    its own outlier trim); otherwise every tier, state and interstate prices
+    multiplied by ``factor`` first, then trimmed together."""
     in_window = [c for c in matched if abs(c.year - year) <= window]
-    local = [c for c in in_window if (c.state or "").upper() == state]
-    if state and len(local) >= MIN_STATE_COMPS:
-        return local, state
-    if not state:
-        return in_window, "national"
-    return in_window, f"national ({state} had {len(local)}, need {MIN_STATE_COMPS})"
+    tier_by_id = {c.fb_id: tier_of(c, home, state) for c in in_window}
+    home_all = [c for c in in_window if tier_by_id[c.fb_id] == "home"]
+    home_kept, _ = remove_outliers(home_all)
+    adjusted = [c if tier_by_id[c.fb_id] == "home" else replace(c, price=round(c.price * factor, 2))
+                for c in in_window]
+    blend_kept, _ = remove_outliers(adjusted)
+    tiers = {t: sum(1 for c in blend_kept if tier_by_id[c.fb_id] == t)
+             for t in ("home", "state", "interstate")}
+    if home and len(home_kept) >= HOME_MIN_COMPS:
+        return _Window(window, in_window, home_kept, True, tiers, tier_by_id,
+                       len(home_all) - len(home_kept))
+    return _Window(window, in_window, blend_kept, False, tiers, tier_by_id,
+                   len(in_window) - len(blend_kept))
+
+
+def _summary(prices: list[float], weights: list[float], discount: float) -> dict:
+    p25, median, p75 = weighted_quantiles(prices, weights)
+    return {"n": len(prices), "median": round(median, 2), "p25": round(p25, 2),
+            "p75": round(p75, 2), "est_sold_median": round(median * (1 - discount), 2)}
 
 
 def estimate_from_comps(pool: list[Comp], make_key: str, model_key: str, year: int,
                         odometer_km: int | None = None, *, state: str = "QLD",
-                        exclude_fb_id: str | None = None,
-                        discount: float | None = None) -> tuple[dict, list[Comp], tuple | None]:
+                        exclude_fb_id: str | None = None, discount: float | None = None,
+                        home: frozenset[str] | None = None,
+                        regional: dict | None = None) -> tuple[dict, list[Comp], tuple | None]:
     """The estimate, as a pure function of an already-built pool.
 
-    Returns (result, comps_in_window_before_outlier_removal, fences) — the last
-    two let the caller compute the sold proxy over exactly the same set. The
-    result has no ``sold_proxy`` yet.
+    ``home`` is the set of home-area place keys (none: there is no home tier and
+    the requested state is the primary region); ``regional`` is a
+    :func:`regional_factor` result (omitted: measured from ``pool``). A request
+    for the whole country (``state`` "AU"/"ALL"/"NATIONAL") ignores both: every
+    comparable counts equally, unadjusted.
+
+    Returns (result, comparables_used, None). The comparables are the originals
+    (never the factor-adjusted copies), so the sold proxy sees real prices, and
+    outliers are already out, hence no fences. The result has no ``sold_proxy`` yet.
     """
     discount = NEGOTIATION_DISCOUNT if discount is None else discount
     state = (state or "").upper()
-    if state in ("AU", "ALL", "NATIONAL"):
-        state = ""
+    national_request = state in ("AU", "ALL", "NATIONAL", "")
+    if national_request:
+        state, home = "", frozenset()
+    home = frozenset(home or ())
     matched = _match([c for c in pool if c.fb_id != exclude_fb_id], make_key, model_key)
+    if national_request:
+        regional = {"factor": 1.0, "raw": None, "groups": 0, "used": False,
+                    "bounds": list(FACTOR_BOUNDS), "reason": "national request"}
+        tier_weights = {"home": 1.0, "state": 1.0, "interstate": 1.0}
+    else:
+        regional = regional or compute_regional_factor(pool, home)
+        tier_weights = TIER_WEIGHTS
+    factor = regional["factor"]
 
-    chosen = None
     for window in YEAR_WINDOWS:
-        comps, scope = _select(matched, year, state, window)
-        kept, fences = remove_outliers(comps)
-        chosen = (window, comps, scope, kept, fences)
-        if len(kept) >= MIN_COMPS_HIGH:
+        w = _window_selection(matched, year, window, home, state, factor)
+        if len(w.selected) >= MIN_COMPS_HIGH or w.home_only:
             break
-    window, comps, scope, kept, fences = chosen
-    n = len(kept)
-    ids = [c.fb_id for c in kept]
-    base = {"make": make_key, "model": model_key, "year": year}
+    selected, tiers = w.selected, w.tiers
+    n = len(selected)
+    originals = {c.fb_id: c for c in w.in_window}
+    used = [originals[c.fb_id] for c in selected]
+    ids = [c.fb_id for c in selected]
+    label = HOME_ANCHOR
+
+    if national_request:
+        scope = f"national {n}"
+    elif w.home_only:
+        unused = [f"{name} {tiers[t]}" for t, name in (("state", state), ("interstate", "interstate"))
+                  if tiers[t]]
+        scope = f"{label} {n} (home area only" + (f"; {' and '.join(unused)} not needed)" if unused else ")")
+    else:
+        bits = [f"{name} {tiers[t]}" for t, name in
+                (("home", label), ("state", state), ("interstate", "interstate")) if tiers[t]]
+        scope = " + ".join(bits) or "no comparables"
+        if tiers["state"] or tiers["interstate"]:
+            scope += f" (x{factor:.2f})"
 
     if n < MIN_COMPS_LOW:
-        result = _empty(make_key, model_key, year, year_window=window, n=n, ids=ids, method=(
+        result = _empty(make_key, model_key, year, year_window=w.window, n=n, ids=ids,
+                        tiers=tiers, regional=regional, method=(
             f"{scope}: only {n} usable comparable asking price(s) for {make_key} {model_key} "
-            f"{year} within +/-{window}y (need {MIN_COMPS_LOW}); no estimate"))
+            f"{year} within +/-{w.window}y (need {MIN_COMPS_LOW}); no estimate"))
+        result["scope"] = scope
         result.pop("sold_proxy")
-        return result, comps, fences
+        return result, used, None
 
-    prices = [c.price for c in kept]
+    prices = [c.price for c in selected]
     notes = []
     km_adjusted = False
     if odometer_km is not None and n >= MIN_COMPS_HIGH:
-        prices, note = km_adjusted_prices(kept, int(odometer_km))
+        prices, note = km_adjusted_prices(selected, int(odometer_km))
         km_adjusted = note.startswith("km-adjusted")
         notes.append(note)
     elif odometer_km is not None:
         notes.append(f"km not adjusted (only {n} comparables, need {MIN_COMPS_HIGH})")
-    p25, median, p75 = quartiles(prices)
+    weights = [1.0 if w.home_only else tier_weights[w.tier_by_id[c.fb_id]] for c in selected]
+    brisbane = _summary(prices, weights, discount)
 
-    confidence = ("medium" if window != YEAR_WINDOWS[0] else "high") if n >= MIN_COMPS_HIGH else "low"
-    method = [f"{scope}: {n} asking prices for {make_key} {model_key} {year} within +/-{window}y"]
-    if window != YEAR_WINDOWS[0]:
+    # The national figure: every comparable in the window, equally weighted and
+    # unadjusted, which is what this module reported before it had a home area.
+    nat_kept, _ = remove_outliers(w.in_window)
+    national = None
+    if len(nat_kept) >= MIN_COMPS_LOW:
+        nat_prices = [c.price for c in nat_kept]
+        if odometer_km is not None and len(nat_kept) >= MIN_COMPS_HIGH:
+            nat_prices = km_adjusted_prices(nat_kept, int(odometer_km))[0]
+        national = _summary(nat_prices, [1.0] * len(nat_prices), discount)
+
+    local_n = tiers["home"] + tiers["state"]
+    if n >= MIN_COMPS_HIGH:
+        first = w.window == YEAR_WINDOWS[0]
+        confidence = "high" if first and (national_request or w.home_only
+                                          or local_n >= MIN_COMPS_LOW) else "medium"
+    elif w.home_only:
+        confidence = "medium" if w.window == YEAR_WINDOWS[0] else "low"
+    else:
+        confidence = "low"
+    method = [f"{scope}: {n} asking prices for {make_key} {model_key} {year} within +/-{w.window}y"]
+    if w.window != YEAR_WINDOWS[0]:
         method.append(f"year window widened from +/-{YEAR_WINDOWS[0]}y (fewer than {MIN_COMPS_HIGH})")
-    if len(comps) != n:
-        method.append(f"{len(comps) - n} outlier(s) removed (Tukey 1.5xIQR)")
+    if w.trimmed:
+        method.append(f"{w.trimmed} outlier(s) removed (Tukey 1.5xIQR)")
+    if not w.home_only and (tiers["state"] or tiers["interstate"]) and not national_request:
+        method.append(f"{state} and interstate prices x{factor:.2f} ({regional['reason']}); weights "
+                      f"{label} {TIER_WEIGHTS['home']}, {state} {TIER_WEIGHTS['state']}, "
+                      f"interstate {TIER_WEIGHTS['interstate']}")
     method += notes
     method.append(f"est. sold = median x (1 - {discount:.0%}), an assumed haggle, not a measured one")
 
     result = {
-        **base, "n": n, "median": round(median, 2), "p25": round(p25, 2), "p75": round(p75, 2),
-        "est_sold_median": round(median * (1 - discount), 2), "confidence": confidence,
-        "year_window": window, "method": "; ".join(method), "comparable_ids": ids,
-        "km_adjusted": km_adjusted,
+        "make": make_key, "model": model_key, "year": year, **brisbane,
+        "confidence": confidence, "year_window": w.window, "method": "; ".join(method),
+        "comparable_ids": ids, "km_adjusted": km_adjusted, "scope": scope, "tiers": tiers,
+        "home_only": w.home_only, "regional_factor": regional,
+        "home": {**brisbane, "label": "national" if national_request else label,
+                 "home_only": w.home_only},
+        "national": national,
     }
-    return result, comps, fences
+    return result, used, None
 
 
 def sold_proxy(comps: list[Comp], fences: tuple[float, float] | None = None) -> dict:
@@ -866,23 +1110,34 @@ def estimate_resale(make, model, year, odometer_km=None, *, state="QLD", exclude
 
         make, model, year   normalised echo of the query ("honda", "jazz", 2009)
         n                   comparables used (found, when below the 4 needed)
-        median, p25, p75    asking prices after Tukey outlier removal
+        median, p25, p75    the BRISBANE-biased asking prices (see below)
         est_sold_median     median x (1 - NEGOTIATION_DISCOUNT)  (an ASSUMPTION)
-        confidence          "high" n>=8 and +/-1y; "medium" n>=8 but widened;
-                            "low" n 4-7; "none" n<4 (prices are None)
+        confidence          "high" n>=8 and +/-1y; "medium" n>=8 but widened (or
+                            home-only n 6-7); "low" otherwise; "none" n<4
         year_window         +/- years actually used (1, then 2, then 3)
         method              one line saying how the figure was made
         comparable_ids      fb_ids used, for transparency
 
-    plus the extras ``sold_proxy`` ({"n", "median", "unconfirmed"}; see :func:`sold_proxy`) and,
-    when there are enough comparables, ``km_adjusted``.
+    plus the extras ``sold_proxy`` ({"n", "median", "unconfirmed"}; see :func:`sold_proxy`),
+    ``km_adjusted`` when there are enough comparables, and the regional detail:
+
+        home                {"label", "n", "median", "p25", "p75", "est_sold_median",
+                            "home_only"}: the same figures as the top level, named
+        national            the same keys without label: every comparable in the
+                            window, equally weighted, unadjusted (None below 4)
+        scope               "Brisbane 3 + QLD 4 + interstate 9 (x0.96)"
+        tiers               {"home", "state", "interstate"}: comparables per tier
+        regional_factor     {"factor", "raw", "groups", "used", "reason", ...}
 
     Matching is by normalised make and model (see :func:`norm_model`) and year
     within +/-1, widened to 2 then 3 while fewer than 8 comparables remain. The
-    requested ``state`` is preferred when it has at least 4 comparables,
-    otherwise national data is used and ``method`` says so. With ``odometer_km``
-    and 8 or more comparables, prices are restated to that km by a Theil-Sen fit
-    (:func:`km_adjusted_prices`); otherwise the km band is reported.
+    figure is a Brisbane price: with 6 or more comparables in the home area
+    (:func:`home_places`) it uses those alone; otherwise it blends home (weight
+    1.0), rest-of-``state`` (0.6) and interstate (0.35) comparables, the last two
+    first multiplied by the measured regional factor (:func:`compute_regional_factor`).
+    ``state`` "AU" asks for the unweighted national figure instead. With
+    ``odometer_km`` and 8 or more comparables, prices are restated to that km by
+    a Theil-Sen fit (:func:`km_adjusted_prices`); otherwise the km band is reported.
     ``exclude_fb_id`` removes a listing from its own comparables, so pricing a
     car you have found does not count that car.
     """
@@ -896,9 +1151,10 @@ def estimate_resale(make, model, year, odometer_km=None, *, state="QLD", exclude
             return _empty(make_key, model_key, year_i,
                           method="cannot estimate: make, model and year are all required")
         pool = load_pool()
+        home = home_places()
         result, comps, fences = estimate_from_comps(
             pool, make_key, model_key, year_i, odometer_km, state=state,
-            exclude_fb_id=exclude_fb_id)
+            exclude_fb_id=exclude_fb_id, home=home, regional=regional_factor(pool, home))
         if "sold_proxy" not in result:
             result["sold_proxy"] = sold_proxy(comps, fences)
         return result
@@ -987,12 +1243,28 @@ def _refresh_flags(since: datetime) -> int:
     set, and only on the listings seen since ``since``."""
     from .matcher import build_part_index, is_placeholder_price, part_match
     part_index = build_part_index()
-    touched = Listing.query.filter(Listing.last_seen_at >= since).all()
+    touched = Listing.query.filter(Listing.source == SOURCE_FACEBOOK,
+                                   Listing.last_seen_at >= since).all()
     for item in touched:
         item.is_part = bool(part_index) and part_match(item.title or "", part_index) is not None
         item.price_is_placeholder = is_placeholder_price(item.price_amount)
     db.session.commit()
     return len(touched)
+
+
+def _local_comps(make, model, make_key, model_key, year, state, now) -> tuple[int, int]:
+    """(home + rest-of-state comparables, home-area comparables) for a make/model:
+    the estimate's own tier counts for ``year``, else every year of the model."""
+    if year is not None:
+        tiers = estimate_resale(make, model, year, state=state).get("tiers") or {}
+        return tiers.get("home", 0) + tiers.get("state", 0), tiers.get("home", 0)
+    home, st = home_places(), (state or "").upper()
+    tiers = [tier_of(c, home, st) for c in _match(load_pool(now), make_key, model_key)]
+    return tiers.count("home") + tiers.count("state"), tiers.count("home")
+
+
+def _enough_local(home_n: int, local_n: int) -> bool:
+    return home_n >= HOME_MIN_COMPS or local_n >= MIN_COMPS_HIGH
 
 
 def ensure_comps(make, model, year=None, *, state="QLD", max_pages: int | None = None,
@@ -1002,8 +1274,11 @@ def ensure_comps(make, model, year=None, *, state="QLD", max_pages: int | None =
 
     Does nothing (and says why in ``reason``) when:
 
-    * the estimate already has 8 or more comparables ("enough"); with ``year``
-      this is the estimate's own count, without it every year of the model;
+    * there are already enough LOCAL comparables ("enough"): 6 in the home area,
+      or 8 in the home area and the rest of the state together. Interstate cars
+      don't count: the search is for Brisbane's market, and a plentiful national
+      pool must not stop it. With ``year`` these are the estimate's own tier
+      counts, without it every year of the model;
     * this make/model was searched within COMPS_RESEARCH_DAYS ("recent"), or
       within a day if that search found nothing;
     * this process has already made COMPS_MAX_SEARCHES_PER_RUN searches ("cap").
@@ -1026,11 +1301,8 @@ def ensure_comps(make, model, year=None, *, state="QLD", max_pages: int | None =
     if not make_key or not model_key:
         return {"searched": False, "reason": "make and model are required"}
 
-    if year is not None:
-        have = estimate_resale(make, model, year, state=state)["n"]
-    else:
-        have = len(_match(load_pool(now), make_key, model_key))
-    if have >= MIN_COMPS_HIGH:
+    have, home_have = _local_comps(make, model, make_key, model_key, year, state, now)
+    if _enough_local(home_have, have):
         return {"searched": False, "reason": "enough", "n_before": have}
 
     last = _last_search(make_key, model_key)
@@ -1079,8 +1351,7 @@ def ensure_comps(make, model, year=None, *, state="QLD", max_pages: int | None =
     db.session.add(CompSearch(make=make_key, model=model_key, term=term, searched_at=now,
                               found=seen, new=new, requests=requests))
     db.session.commit()
-    after = (estimate_resale(make, model, year, state=state)["n"] if year is not None
-             else len(_match(load_pool(now), make_key, model_key)))
+    after = _local_comps(make, model, make_key, model_key, year, state, now)[0]
     logger.info("Comparables for %r: %d seen, %d new, %d request(s); n %d -> %d",
                 term, seen, new, requests, have, after)
     return {"searched": True, "term": term, "seen": seen, "new": new, "requests": requests,
