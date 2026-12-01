@@ -19,6 +19,8 @@ Usage:
     python tasks.py purge-unmatched         # dry run: count listings matching no model
     python tasks.py purge-unmatched --yes   # delete them (disk reclamation only)
     python tasks.py wait-idle        # block until no scrape is running, then exit
+    python tasks.py price-snapshot   # record today's resale prices (also runs in "all")
+    python tasks.py price honda jazz 2009   # resale estimate from Facebook comparables
     python tasks.py setup-mx5        # create the "MX-5 Parts" category (idempotent)
     python tasks.py report-mx5       # analyse new MX-5 candidates with the Claude CLI,
                                      # email the matches (MX5_MAX_PER_RUN caps usage)
@@ -56,6 +58,29 @@ def main(argv=None) -> int:
             return 2
 
     cmd = argv[0] if argv else "all"
+
+    # Resale estimate for one make/model[/year]. Read-only: it never searches
+    # Facebook (that's ensure_comps, which needs the lock), so it's safe to run
+    # any time, including while a scrape is going.
+    if cmd == "price":
+        if len(argv) < 3:
+            logger.error("Usage: tasks.py price <make> <model> [year]")
+            return 2
+        from facebook_scraper.app import app
+        from facebook_scraper.pricing import estimate_resale
+        year = None
+        if len(argv) > 3:
+            try:
+                year = int(argv[3])
+            except ValueError:
+                logger.error("Year must be a number, e.g. 2009")
+                return 2
+        with app.app_context():
+            est = estimate_resale(argv[1], argv[2], year)
+        for key in ("make", "model", "year", "n", "median", "p25", "p75",
+                    "est_sold_median", "confidence", "year_window", "method"):
+            print(f"  {key:<16} {est.get(key)}")
+        return 0
 
     # wait-idle deliberately does NOT build the Flask app or touch the DB.
     if cmd == "wait-idle":

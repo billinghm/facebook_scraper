@@ -25,6 +25,7 @@ from .analysis.fixers import main as run_fixers_report
 from .analysis.mx5_parts import main as run_mx5_report
 from .logging_setup import logger
 from .matcher import run_matching
+from .pricing import take_snapshot as run_price_snapshot
 from .scrapers.detail import main as run_detail, recheck as run_recheck
 from .scrapers.search import main as run_search
 
@@ -59,6 +60,9 @@ STEPS = {
     "detail":  ("Listing enrichment", run_detail),
     "recheck": ("Availability recheck", run_recheck),
     "match":   ("Taxonomy matching", run_matching),
+    # Price history. DB-only and idempotent per day (a second run updates
+    # that day's rows), so it can ride along with every scrape.
+    "price_snapshot": ("Price history snapshot", run_price_snapshot),
     # Not a scrape: it spends the owner's Claude usage on listings already in
     # the DB. It lives here anyway because it writes the DB, and everything that
     # writes the DB goes through the one lock.
@@ -79,7 +83,11 @@ JOBS = {
     # category's bounds.
     "recheck": ["recheck", "match"],
     "rematch": ["match"],
-    "all":     ["search", "detail", "recheck", "match"],
+    # all: also snapshots prices. It is the job that runs whenever the server
+    # is up, so history accrues on every day the box is on — a dedicated
+    # daily timer would just miss the days it happened to be off.
+    "all":     ["search", "detail", "recheck", "match", "price_snapshot"],
+    "price-snapshot": ["price_snapshot"],
     # report-mx5: analyse unanalysed MX-5 candidates with the Claude CLI, then
     # email the matches. Deliberately NOT part of "all" — it costs usage, so it
     # runs on its own timer, capped by MX5_MAX_PER_RUN.

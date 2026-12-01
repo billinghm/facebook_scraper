@@ -11,6 +11,9 @@ Three groups of tables:
   request budget, and the towns a local category has learned it covers.
 * **Data** (``Listing``, ``ListingPhoto``, ``PriceHistory``) — what we found.
   Nothing here is ever deleted; listings that disappear flip ``is_active``.
+* **Pricing** (``PriceSnapshot``, ``CompSearch``) — resale-price bookkeeping for
+  pricing.py: dated market statistics that outlive the listings they came from,
+  and a record of which make/models were already searched for comparables.
 """
 import json
 import os
@@ -1116,3 +1119,75 @@ class ListingAnalysis(db.Model):
 
     def __repr__(self):
         return f"<ListingAnalysis {self.listing_id} {self.kind} {self.status}>"
+
+
+# ── Pricing ───────────────────────────────────────────────────────────────────
+class PriceSnapshot(db.Model):
+    """One dated market statistic for a make/model/year, kept after the
+    listings behind it have vanished.
+
+    Listings come and go (sold, deleted, relisted), so the asking-price
+    distribution on any one day can't be reconstructed later. pricing.py's
+    ``take_snapshot`` therefore writes the day's statistics down, and a trend is
+    simply these rows read in ``period`` order.
+
+    ``source`` is part of the key so a second data source (a paid valuation API,
+    say) can sit beside the Facebook asking prices without the two ever being
+    averaged together by accident. ``make`` and ``model`` hold pricing.py's
+    normalised keys ("honda", "jazz", "mx5"), not display names. ``state`` is a
+    state code or "AU" for the national figure. ``period`` is a YYYY-MM-DD
+    string rather than a date so the unique constraint is the day, exactly.
+    """
+    __bind_key__ = BIND_KEY
+
+    id = db.Column(db.Integer, primary_key=True)
+    source = db.Column(db.String, nullable=False, default="facebook")
+    make = db.Column(db.String, nullable=False)
+    model = db.Column(db.String, nullable=False)
+    year = db.Column(db.Integer, nullable=False)
+    period = db.Column(db.String, nullable=False)
+    n = db.Column(db.Integer, nullable=False)
+    median = db.Column(db.Float)
+    p25 = db.Column(db.Float)
+    p75 = db.Column(db.Float)
+    state = db.Column(db.String, nullable=False, default="AU")
+    created_at = db.Column(db.DateTime, default=utcnow)
+
+    __table_args__ = (
+        db.UniqueConstraint("source", "make", "model", "year", "period", "state",
+                            name="uix_price_snapshot"),
+        db.Index("ix_price_snapshot_model", "make", "model"),
+    )
+
+    def __repr__(self):
+        return (f"<PriceSnapshot {self.make} {self.model} {self.year} "
+                f"{self.period} {self.state} n={self.n} median={self.median}>")
+
+
+class CompSearch(db.Model):
+    """A search made to find comparables for one make/model.
+
+    Whether a model is due another search is a property of THIS table (is there
+    a recent row?), never of the clock or of "since the last run": the jobs run
+    on a server that is not always on, so a fortnight's gap must simply mean
+    "stale", not "missed". Same principle as ListingAnalysis.
+
+    ``found`` is how many listings the search returned. A row with ``found=0``
+    is kept too, because it can mean a genuinely rare model or a Facebook
+    request that failed, and pricing.py retries those sooner than the others.
+    """
+    __bind_key__ = BIND_KEY
+
+    id = db.Column(db.Integer, primary_key=True)
+    make = db.Column(db.String, nullable=False)       # pricing.py's normalised keys
+    model = db.Column(db.String, nullable=False)
+    term = db.Column(db.String)                       # what was actually sent to Facebook
+    searched_at = db.Column(db.DateTime, nullable=False, default=utcnow, index=True)
+    found = db.Column(db.Integer, nullable=False, default=0)
+    new = db.Column(db.Integer, nullable=False, default=0)
+    requests = db.Column(db.Integer, nullable=False, default=0)
+
+    __table_args__ = (db.Index("ix_comp_search_model", "make", "model"),)
+
+    def __repr__(self):
+        return f"<CompSearch {self.make} {self.model} @{self.searched_at} found={self.found}>"
