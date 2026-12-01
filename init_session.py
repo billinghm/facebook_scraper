@@ -64,18 +64,40 @@ def main() -> int:
         # The profile directory also makes "remember this device" mean
         # something. Without it every re-auth is a fresh browser to Facebook
         # and you get challenged every time.
-        context = p.chromium.launch_persistent_context(
-            user_data_dir=PROFILE_DIR,
-            headless=False,
-            viewport={"width": 1280, "height": 900},
-            locale="en-AU",
-            timezone_id="Australia/Brisbane",
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            ),
-            args=["--disable-blink-features=AutomationControlled"],
-        )
+        context = None
+        # Your real Chrome first. Playwright's bundled Chromium is a different
+        # build with a different user agent, and no amount of flag-setting makes
+        # it indistinguishable; installed Chrome simply is the thing Facebook
+        # expects. Spoofing a user agent is only done on the fallback, where
+        # the alternative is a UA that says HeadlessChrome — on real Chrome a
+        # spoof would be a mismatch, and so a signal in itself.
+        for channel in ("chrome", "msedge", None):
+            options = dict(
+                user_data_dir=PROFILE_DIR,
+                headless=False,
+                viewport={"width": 1280, "height": 900},
+                locale="en-AU",
+                timezone_id="Australia/Brisbane",
+                args=["--disable-blink-features=AutomationControlled"],
+            )
+            if channel:
+                options["channel"] = channel
+            else:
+                options["user_agent"] = (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                )
+            try:
+                context = p.chromium.launch_persistent_context(**options)
+                print(f"Using {channel or 'the bundled Chromium'}.")
+                break
+            except Exception:
+                continue
+
+        if context is None:
+            print("Couldn't launch a browser at all. Run `playwright install chromium`.")
+            return 1
+
         # The CDP-level flag survives navigation, unlike patching it per page.
         context.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
@@ -84,7 +106,7 @@ def main() -> int:
         page.goto(LOGIN_URL)
 
         print("If a verification screen hangs on a blank page, reload it once "
-              "(F5) — the profile is now persistent, so you keep your place.\n")
+              "(F5) — the profile is persistent, so you keep your place.\n")
         input("Press Enter once you're logged in... ")
 
         # Confirm the session actually works before saving it, so a half-finished
