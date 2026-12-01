@@ -147,7 +147,9 @@ def apply_detail(listing: Listing, parsed: dict) -> None:
     the guesses the search sweep made from the title."""
     for field in ("description", "posted_at", "year", "make", "model", "variant",
                   "body_style", "transmission", "fuel_type", "odometer_km",
-                  "condition", "colour_ext", "colour_int", "drivetrain", "engine"):
+                  "condition", "colour_ext", "colour_int", "drivetrain", "engine",
+                  "seller_join_time", "seller_rating", "seller_rating_count",
+                  "seller_ratings_private"):
         value = parsed.get(field)
         if value not in (None, "", [], {}):
             setattr(listing, field, value)

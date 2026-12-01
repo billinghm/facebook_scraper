@@ -238,6 +238,10 @@ def parse_listing(node: dict) -> dict | None:
         "seller_id": str(_first(seller, "id") or "") or None if isinstance(seller, dict) else None,
         "is_sold": bool(_first(node, "is_sold", "is_pending") or False),
         "photo_url": _parse_photo_url(node),
+        # Facebook's own category. The only trustworthy car/not-car signal we
+        # get for free on every search result.
+        "fb_category_id": (str(_first(node, "marketplace_listing_category_id") or "")
+                           or None),
     }
     data.update(_parse_location(node))
 
@@ -328,6 +332,29 @@ def parse_detail_payload(payload: dict, fb_id: str | None = None) -> dict:
                     desc = _first(desc, "text")
                 if isinstance(desc, str) and len(desc) > 20:
                     out["description"] = desc
+
+            # Seller trust. `join_time` and the ratings block each appear
+            # exactly once on an item page — the "more like this" listings
+            # carry no seller profile — so the first hit is this seller's.
+            if "seller_join_time" not in out:
+                joined = node.get("join_time")
+                if isinstance(joined, (int, float)) and joined > 1_000_000_000:
+                    out["seller_join_time"] = datetime.fromtimestamp(
+                        joined, tz=timezone.utc).replace(tzinfo=None)
+
+            if "seller_rating" not in out and "marketplace_ratings_stats_by_role_v2" in node:
+                stats = node["marketplace_ratings_stats_by_role_v2"] or {}
+                if isinstance(stats, dict):
+                    out["seller_ratings_private"] = bool(
+                        stats.get("seller_ratings_are_private"))
+                    role = stats.get("seller_stats") or stats.get("seller_buyer_combined")
+                    if isinstance(role, dict):
+                        avg = role.get("five_star_ratings_average")
+                        cnt = role.get("five_star_total_rating_count_by_role")
+                        if isinstance(avg, (int, float)):
+                            out["seller_rating"] = float(avg)
+                        if isinstance(cnt, (int, float)):
+                            out["seller_rating_count"] = int(cnt)
 
             if "posted_at" not in out:
                 ts = _first(node, "creation_time", "created_time", "listing_creation_time")

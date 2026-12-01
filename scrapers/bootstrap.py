@@ -33,7 +33,30 @@ from .session import (STORAGE_STATE_PATH, has_storage_state, save_gql_session,
 GRAPHQL_PATH = "/api/graphql/"
 # A search that is guaranteed to return results, so the page definitely issues
 # the query we're trying to observe.
-SEED_SEARCH_URL = "https://www.facebook.com/marketplace/search/?query=toyota"
+#
+# Scoped to VEHICLES, which matters more than it looks. Every search the app
+# ever makes replays this captured template, swapping only the query, location,
+# radius and price — so whatever category scope is captured here is the scope
+# of the whole system, permanently. Seeded from an unscoped search, a hunt for
+# "needs work" asks all of Marketplace and comes back half car parts and Hot
+# Wheels: measured on a real corpus, only 52% of retrieved listings were
+# vehicles at all.
+#
+# Overridable so the captured template can be checked against alternatives
+# without editing code — see `tasks.py bootstrap` and deploy.md.
+# Tried in order, first one that yields a search request wins. The vehicles
+# URL is preferred but not guaranteed: a category page may browse rather than
+# search, and Facebook moves these around. Falling back to the unscoped search
+# keeps bootstrap working — a broad scope is worse than a narrow one, but both
+# beat no credentials at all.
+SEED_SEARCH_URLS = [
+    "https://www.facebook.com/marketplace/category/vehicles?query=toyota",
+    "https://www.facebook.com/marketplace/search/?query=toyota&category_id=807311116002614",
+    "https://www.facebook.com/marketplace/search/?query=toyota",
+]
+if os.environ.get("FB_SEED_SEARCH_URL"):
+    SEED_SEARCH_URLS = [os.environ["FB_SEED_SEARCH_URL"]]
+SEED_SEARCH_URL = SEED_SEARCH_URLS[0]
 NAV_TIMEOUT_MS = 45_000
 CAPTURE_TIMEOUT_MS = 30_000
 
@@ -54,6 +77,24 @@ def _looks_like_search_request(form: dict) -> bool:
     markers = ("filter_location_latitude", "marketplace_search",
                "commerce_search", "marketplace_seo_search")
     return any(m in variables for m in markers)
+
+
+def _looks_logged_out(page) -> bool:
+    """Is Facebook serving the anonymous Marketplace rather than the real one?
+
+    Checked by DOM, not by URL: the logged-out page keeps the /marketplace/
+    path (adding a default US city slug) and renders listings, so it reads as
+    success until you notice nothing was ever requested over GraphQL.
+    """
+    try:
+        if page.query_selector('input[name="pass"]'):
+            return True
+        # /marketplace/search/ becomes /marketplace/<city>/search/ when there is
+        # no session to infer a location from.
+        return "/marketplace/" in page.url and bool(
+            page.query_selector('form[action*="login"]'))
+    except Exception:
+        return False
 
 
 def _parse_form_body(post_data: str) -> dict:
@@ -135,26 +176,48 @@ def capture(headless: bool = True) -> dict:
         page.on("request", on_request)
         page.on("response", on_response)
 
-        try:
-            page.goto(SEED_SEARCH_URL, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
-        except Exception as exc:
-            browser.close()
-            raise RuntimeError(f"Couldn't load Marketplace: {exc}") from exc
+        for attempt, url in enumerate(SEED_SEARCH_URLS):
+            if captured:
+                break
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
+            except Exception as exc:
+                if attempt == len(SEED_SEARCH_URLS) - 1:
+                    browser.close()
+                    raise RuntimeError(f"Couldn't load Marketplace: {exc}") from exc
+                continue
 
-        if "login" in page.url or "checkpoint" in page.url:
-            browser.close()
-            raise RuntimeError(
-                f"Facebook redirected to {page.url} — the saved session has expired. "
-                "Re-run `python init_session.py`."
-            )
+            if "login" in page.url or "checkpoint" in page.url:
+                browser.close()
+                raise RuntimeError(
+                    f"Facebook redirected to {page.url} — the saved session has expired. "
+                    "Re-run `python init_session.py`."
+                )
 
-        # Scrolling forces the paginated search query if the initial render was
-        # served from an inline cache rather than a live request.
-        deadline = CAPTURE_TIMEOUT_MS
-        while not captured and deadline > 0:
-            page.mouse.wheel(0, 2000)
-            page.wait_for_timeout(1000)
-            deadline -= 1000
+            # A logged-OUT Marketplace does not redirect to /login. It serves a
+            # perfectly normal-looking search page with a login form bolted on,
+            # defaulted to a US city, rendered server-side — and it issues no
+            # GraphQL at all. Without this check that lands on the "changed its
+            # request shape" error below, which sends you debugging Facebook's
+            # API when the real answer is that the session died.
+            if _looks_logged_out(page):
+                browser.close()
+                raise RuntimeError(
+                    f"Facebook served a logged-out page ({page.url}). The saved session "
+                    "has expired — cookie expiry dates are not a reliable guide, since "
+                    "Facebook invalidates server-side. Re-run `python init_session.py` "
+                    "and log in by hand."
+                )
+
+            # Scrolling forces the paginated search query if the initial render
+            # was served from an inline cache rather than a live request.
+            deadline = CAPTURE_TIMEOUT_MS // len(SEED_SEARCH_URLS)
+            while not captured and deadline > 0:
+                page.mouse.wheel(0, 2000)
+                page.wait_for_timeout(1000)
+                deadline -= 1000
+            if not captured:
+                logger.info("No search request from %s — trying the next seed URL", url)
 
         # Give the matching response a moment to arrive after the request.
         waited = 0

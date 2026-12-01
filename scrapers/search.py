@@ -161,7 +161,7 @@ def upsert_listing(data: dict, location_id: int,
 
     for field in ("url", "title", "price_amount", "price_currency", "formatted_price",
                   "location_text", "location_state", "location_lat", "location_lng",
-                  "seller_name", "seller_id", "is_sold"):
+                  "seller_name", "seller_id", "is_sold", "fb_category_id"):
         value = data.get(field)
         if value is not None:
             setattr(listing, field, value)

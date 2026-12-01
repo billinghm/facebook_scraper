@@ -75,6 +75,41 @@ def main(argv=None) -> int:
         print(f"Added: {', '.join(applied)}" if applied else "Schema already up to date.")
         return 0
 
+    # Re-derive columns from payloads already on disk. No network, no
+    # re-scrape: raw_search_json was kept precisely so a field nobody thought
+    # to extract could be filled in later.
+    if cmd == "backfill":
+        import json as _json
+        from facebook_scraper.app import app
+        from facebook_scraper.db_instance import db
+        from facebook_scraper.models import Listing, VEHICLE_CATEGORY_ID
+
+        with app.app_context():
+            rows = Listing.query.filter(Listing.raw_search_json.isnot(None),
+                                        Listing.fb_category_id.is_(None)).all()
+            filled = 0
+            for listing in rows:
+                try:
+                    cat = _json.loads(listing.raw_search_json).get(
+                        "marketplace_listing_category_id")
+                except ValueError:
+                    continue
+                if cat:
+                    listing.fb_category_id = str(cat)
+                    filled += 1
+            db.session.commit()
+
+            total = Listing.query.count()
+            known = Listing.query.filter(Listing.fb_category_id.isnot(None)).count()
+            cars = Listing.query.filter(
+                Listing.fb_category_id == VEHICLE_CATEGORY_ID).count()
+            print(f"Back-filled fb_category_id on {filled} listing(s).")
+            print(f"  {known:,} of {total:,} now carry a category")
+            if known:
+                print(f"  {cars:,} are vehicles ({cars / known * 100:.1f}%), "
+                      f"{known - cars:,} are not")
+        return 0
+
     # Deletion is the one irreversible thing here, so it reports first and acts
     # only when explicitly told to.
     if cmd == "purge-unmatched":

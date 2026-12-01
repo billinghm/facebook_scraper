@@ -21,6 +21,12 @@ from .db_instance import db, BIND_KEY
 # Global classification bands, overridable per CarModel. A listing scoring at or
 # above MATCH is auto-assigned; between REVIEW and MATCH it goes to the review
 # queue; below REVIEW it is ignored entirely so the queue stays quiet.
+# Facebook's category id for vehicles, observed on real listings ("2005 Mazda
+# MX-5" and friends). Measured against a 4,772-listing corpus gathered by
+# unscoped searches, only 52% carried it: the rest were parts, Hot Wheels
+# models, hire ads and club caps.
+VEHICLE_CATEGORY_ID = "807311116002614"
+
 DEFAULT_MATCH_THRESHOLD = int(os.environ.get("FB_MATCH_THRESHOLD", 90))
 DEFAULT_REVIEW_THRESHOLD = int(os.environ.get("FB_REVIEW_THRESHOLD", 80))
 
@@ -45,6 +51,11 @@ _ADDED_COLUMNS = [
     ("car_model", "search_with_brand", "BOOLEAN DEFAULT 1"),
     ("listing", "is_part", "BOOLEAN DEFAULT 0"),
     ("listing", "found_via_category_id", "INTEGER"),
+    ("listing", "seller_join_time", "DATETIME"),
+    ("listing", "seller_rating", "FLOAT"),
+    ("listing", "seller_rating_count", "INTEGER"),
+    ("listing", "seller_ratings_private", "BOOLEAN"),
+    ("listing", "fb_category_id", "VARCHAR"),
     ("listing", "price_is_placeholder", "BOOLEAN DEFAULT 0"),
     ("listing", "last_checked_at", "DATETIME"),
     ("search_category", "location_id", "INTEGER"),
@@ -770,6 +781,25 @@ class Listing(db.Model):
     location_lng = db.Column(db.Float)
     seller_name = db.Column(db.String)
     seller_id = db.Column(db.String)
+
+    # Seller trust signals, from Facebook's own profile node. These exist for
+    # the "too good to be true" test: an account created last week, with no
+    # ratings, selling a car well under market is the classic setup. Facebook
+    # sends all three on the item page and the parser simply never kept them.
+    #
+    # `seller_ratings_private` matters as much as the rating — a hidden rating
+    # is not a bad one, and treating absence as a red flag would junk every
+    # private seller. Unknown is unknown.
+    seller_join_time = db.Column(db.DateTime)
+    seller_rating = db.Column(db.Float)
+    seller_rating_count = db.Column(db.Integer)
+    seller_ratings_private = db.Column(db.Boolean)
+
+    # Facebook's own category for this listing. The reliable car/not-car
+    # signal: `is_part` guesses from title keywords, this one knows. Present in
+    # every SEARCH payload, so it back-fills from raw_search_json with no
+    # re-scrape — which is exactly what those raw payloads are kept for.
+    fb_category_id = db.Column(db.String, index=True)
     thumbnail_path = db.Column(db.String)               # relative to static/
     found_via_location_id = db.Column(
         db.Integer, db.ForeignKey("search_location.id", ondelete="SET NULL")
