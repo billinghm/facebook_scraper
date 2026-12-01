@@ -2,32 +2,83 @@
 
     python init_session.py
 
-Opens a real, visible Chromium window on facebook.com. **You** log in — this
-script never sees, asks for, or stores your password. Doing it manually is also
-what makes two-factor auth and Facebook's checkpoint flows work; an automated
-login would trip both.
+Opens a real Chrome window on facebook.com. **You** log in — this script never
+sees, asks for, or stores your password or your verification code. Doing it
+manually is also what makes two-factor auth and Facebook's checkpoint flows
+work; an automated login would trip both.
 
 When you're done, come back to the terminal and press Enter. The cookies are
 written to ``instance/storage_state.json`` and are typically good for months.
+
+## Why Chrome is started by hand and then attached to
+
+Facebook's two-step verification screen renders a blank page under a browser
+Playwright *launched*, whichever build it is. Playwright adds roughly
+twenty-five command line flags — ``--enable-automation``, a long
+``--disable-features`` list including ``PaintHolding`` and
+``ThirdPartyStoragePartitioning`` — and the bundled Chromium additionally
+reports ``HeadlessChrome`` in its user agent even with ``headless=False``. The
+page's JavaScript runs, logs an ``UNAUTHENTICATED`` subscription failure, and
+never mounts.
+
+So Chrome is started as an ordinary subprocess, with only a debugging port and
+its own profile directory, and Playwright merely *attaches* to it. That browser
+carries six flags rather than twenty-five, no automation flag, a normal user
+agent, and ``navigator.webdriver === false``. It is the same thing as the
+incognito window that works when you do this by hand.
 
 Use a dedicated secondary Facebook account. Scraping Marketplace is against
 Facebook's terms of service, and the realistic consequence is that the account
 gets restricted — you don't want that to be your main one.
 """
 import os
+import socket
+import subprocess
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from facebook_scraper.scrapers.session import (STORAGE_STATE_PATH, ensure_instance_dir,
                                                has_storage_state)
 
-# Kept next to the cookies, and gitignored with them. Holds the logged-in
-# browser profile so Facebook can recognise this device on the next re-auth.
+# Kept next to the cookies, and gitignored with them. A real profile directory
+# is what lets Facebook recognise this device on the next re-auth, instead of
+# challenging a brand new browser every few months.
 PROFILE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "instance", "browser_profile")
 LOGIN_URL = "https://www.facebook.com/login"
 CHECK_URL = "https://www.facebook.com/marketplace/"
+
+CHROME_PATHS = [
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+    os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    "/usr/bin/google-chrome",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+]
+
+
+def _find_browser() -> str | None:
+    return next((p for p in CHROME_PATHS if p and os.path.exists(p)), None)
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _wait_for_port(port: int, timeout: float = 25.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.5).close()
+            return True
+        except OSError:
+            time.sleep(0.4)
+    return False
 
 
 def main() -> int:
@@ -48,89 +99,68 @@ def main() -> int:
             print("Left the existing session alone.")
             return 0
 
-    print("\nOpening a browser window.")
-    print("  1. Log in to Facebook yourself (2FA and checkpoints all work normally).")
-    print("  2. Once you can see Marketplace, come back here and press Enter.\n")
+    browser_exe = _find_browser()
+    if not browser_exe:
+        print("Couldn't find Chrome or Edge in the usual places. Install Chrome, or "
+              "set one of the paths in CHROME_PATHS.")
+        return 1
 
-    with sync_playwright() as p:
-        # A persistent profile, an ordinary user agent, and automation flags
-        # off. Not cosmetic: Facebook's two-step verification page is the most
-        # heavily guarded screen on the site, and against a default Playwright
-        # Chromium — navigator.webdriver true, a HeadlessChrome-derived UA,
-        # a blank profile — it renders as a white page with a spinner that
-        # never resolves. The login form itself is more forgiving, so this only
-        # bites once you have 2FA switched on.
-        #
-        # The profile directory also makes "remember this device" mean
-        # something. Without it every re-auth is a fresh browser to Facebook
-        # and you get challenged every time.
-        context = None
-        # Your real Chrome first. Playwright's bundled Chromium is a different
-        # build with a different user agent, and no amount of flag-setting makes
-        # it indistinguishable; installed Chrome simply is the thing Facebook
-        # expects. Spoofing a user agent is only done on the fallback, where
-        # the alternative is a UA that says HeadlessChrome — on real Chrome a
-        # spoof would be a mismatch, and so a signal in itself.
-        for channel in ("chrome", "msedge", None):
-            options = dict(
-                user_data_dir=PROFILE_DIR,
-                headless=False,
-                viewport={"width": 1280, "height": 900},
-                locale="en-AU",
-                timezone_id="Australia/Brisbane",
-                args=["--disable-blink-features=AutomationControlled"],
-            )
-            if channel:
-                options["channel"] = channel
-            else:
-                options["user_agent"] = (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                )
+    port = _free_port()
+    print(f"\nStarting {os.path.basename(browser_exe)} on debugging port {port}.")
+    print("  1. Log in to Facebook yourself. 2FA and checkpoints work normally —")
+    print("     this is an ordinary Chrome window, not an automated one.")
+    print("  2. Tick 'remember this device' if you're offered it.")
+    print("  3. Once you can see Marketplace, come back here and press Enter.\n")
+
+    proc = subprocess.Popen(
+        [browser_exe, f"--remote-debugging-port={port}",
+         f"--user-data-dir={PROFILE_DIR}",
+         "--no-first-run", "--no-default-browser-check", LOGIN_URL],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+    if not _wait_for_port(port):
+        print("The browser never opened its debugging port. If a Chrome window did "
+              "appear, close every Chrome window and try again — an already-running "
+              "Chrome can swallow the new one.")
+        proc.terminate()
+        return 1
+
+    exit_code = 1
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+            context = browser.contexts[0]
+
+            input("Press Enter once you're logged in... ")
+
+            # Confirm the session actually works before saving it, so a
+            # half-finished login isn't written and then fails mysteriously
+            # hours later.
+            page = context.pages[0] if context.pages else context.new_page()
             try:
-                context = p.chromium.launch_persistent_context(**options)
-                print(f"Using {channel or 'the bundled Chromium'}.")
-                break
-            except Exception:
-                continue
+                page.goto(CHECK_URL, wait_until="domcontentloaded", timeout=30000)
+                landed = page.url
+                logged_out = bool(page.query_selector('input[name="pass"]'))
+            except Exception as exc:
+                print(f"Couldn't load Marketplace to verify the session: {exc}")
+                landed, logged_out = "", True
 
-        if context is None:
-            print("Couldn't launch a browser at all. Run `playwright install chromium`.")
-            return 1
+            if "login" in landed or "checkpoint" in landed or logged_out:
+                print(f"\nStill not logged in ({landed or 'no page'}).")
+                print("Nothing was saved — finish logging in and run this again.")
+            else:
+                context.storage_state(path=STORAGE_STATE_PATH)
+                print(f"\nSaved to {STORAGE_STATE_PATH}")
+                print("Next:  python tasks.py bootstrap     (capture GraphQL credentials)")
+                print("Then:  python tasks.py all --limit 1 (smoke-test a single search)")
+                exit_code = 0
 
-        # The CDP-level flag survives navigation, unlike patching it per page.
-        context.add_init_script(
-            "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"
-        )
-        page = context.pages[0] if context.pages else context.new_page()
-        page.goto(LOGIN_URL)
+            browser.close()        # detaches; Chrome itself keeps running
+    finally:
+        proc.terminate()
 
-        print("If a verification screen hangs on a blank page, reload it once "
-              "(F5) — the profile is persistent, so you keep your place.\n")
-        input("Press Enter once you're logged in... ")
-
-        # Confirm the session actually works before saving it, so a half-finished
-        # login doesn't get written and then fail mysteriously hours later.
-        try:
-            page.goto(CHECK_URL, wait_until="domcontentloaded", timeout=30000)
-            landed = page.url
-        except Exception as exc:
-            print(f"Couldn't load Marketplace to verify the session: {exc}")
-            landed = ""
-
-        if "login" in landed or "checkpoint" in landed:
-            print(f"\nStill on a login/checkpoint page ({landed}).")
-            print("Nothing was saved — finish logging in and run this again.")
-            context.close()
-            return 1
-
-        context.storage_state(path=STORAGE_STATE_PATH)
-        context.close()
-
-    print(f"\nSaved to {STORAGE_STATE_PATH}")
-    print("Next:  python tasks.py bootstrap     (capture the GraphQL credentials)")
-    print("Then:  python tasks.py all --limit 1 (smoke-test a single search)")
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":
