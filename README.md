@@ -182,10 +182,36 @@ stalest `FB_SWEEP_BUDGET` pairs and stamps them, so every pair comes round in
 rotation. Adding models stretches the revisit interval smoothly instead of
 overrunning the schedule. Per-model **priority** weights the rotation.
 
-## Built for an LLM that hasn't arrived yet
+## The analysis layer
 
-The analysis layer (via `nexus_chat`) comes later, but the schema is shaped for
-it now:
+Listings are judged by Claude through the **Claude Code CLI** in headless mode
+(`analysis/claude_cli.py`), never the API: the owner's subscription covers the
+CLI, while API credits cost money. Code does everything deterministic — choosing
+candidates, fetching photos, pricing, scoring, emailing — and the CLI is called
+once per listing, with all its photos, only for the judgement. See "Scope, and
+the MX-5 parts report" above, `analysis/fixers.py`, and `deploy/deploy.md`.
+
+### Resale prices come from real comparables
+
+`pricing.py` estimates what a car is worth **once repaired**, from clean,
+running Facebook listings — not from a model's recollection, which proved badly
+out (a 2006 Getz the model put at $3,500-4,500 has a real Brisbane median of
+$2,000). Facebook is the only viable source: nothing free in Australia publishes
+sold prices, and RedBook/AutoGrab are commercial.
+
+The hard part is validity. A comparable must be a whole car (Facebook's own
+vehicle category), at a real price (no $1 / $1234 / repeated-digit
+placeholders, no "per week"), that isn't damaged or non-running — since what's
+wanted is the after-repair value. Because the data only covers what has been
+searched, `ensure_comps` fetches clean examples of a make/model on demand.
+`tasks.py price honda jazz 2009` prints an estimate; daily snapshots
+(`PriceSnapshot`) build history as part of every regular scrape. The 7%
+asking-to-sold haggle is an assumption, not a measurement — calibrate it from
+real buys and sells.
+
+### The schema was shaped for this
+
+The groundwork that makes the analysis cheap:
 
 - `raw_search_json` / `raw_detail_json` keep the untouched payloads, so a field
   nobody thought to extract can be back-filled by re-parsing — no re-scrape.
