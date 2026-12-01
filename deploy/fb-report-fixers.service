@@ -1,0 +1,48 @@
+[Unit]
+Description=Marketplace Scraper — Fixer prospect report (Claude CLI analysis + email)
+Documentation=file:///home/billinghm/Documents/projects/portal/apps/facebook_scraper/deploy/deploy.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+
+# Same user as fb-scrape.service: the database, the scrape lock and the cached
+# photos must line up, AND the Claude Code login lives in this user's home.
+User=billinghm
+WorkingDirectory=/home/billinghm/Documents/projects/portal/apps/facebook_scraper
+
+# systemd does not read your shell profile, so `claude` is only found if its
+# directory is listed here. The native installer puts it in ~/.local/bin. If it
+# lives somewhere else, either add that directory or set CLAUDE_BIN to the full
+# path (analysis/claude_cli.py reads it).
+Environment=PATH=/home/billinghm/.local/bin:/usr/local/bin:/usr/bin:/bin
+#Environment=CLAUDE_BIN=/home/billinghm/.local/bin/claude
+
+# ANTHROPIC_API_KEY MUST NOT be set for this unit. The report drives the Claude
+# Code CLI on the owner's SUBSCRIPTION; a key in the environment would move every
+# call onto per-token API billing. (claude_cli.py also strips it from the child
+# process, but don't rely on that: keep it out of this unit and out of .env.)
+
+# SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASSWORD, SMTP_STARTTLS, MAIL_FROM and
+# MAIL_TO are read from apps/facebook_scraper/.env (loaded by tasks.py, gitignored,
+# keep it chmod 600). With none of them set the email is written to
+# instance/outbox/ instead of sent.
+
+# Analyses per run. Each one is a Claude CLI call with up to FIXER_MAX_PHOTOS
+# photos, and spends the owner's weekly usage allowance. See deploy.md.
+Environment=FIXER_MAX_PER_RUN=15
+Environment=FIXER_MAX_PHOTOS=10
+# Asking-price ceiling for a prospect, and how many shortlisted cars are
+# re-fetched per run to confirm they are still for sale (one request each).
+Environment=FIXER_MAX_PRICE=6000
+Environment=FIXER_RECHECK_MAX=20
+
+ExecStart=/home/billinghm/Documents/projects/portal/venv/bin/python /home/billinghm/Documents/projects/portal/apps/facebook_scraper/tasks.py report-fixers
+
+# Up to ~40s per analysis (plus a bounded Facebook search for comparables) and waiting for the scrape lock; a run that hits
+# this is wedged, not slow.
+TimeoutStartSec=5400
+Nice=10
+IOSchedulingClass=idle
+CPUSchedulingPolicy=batch

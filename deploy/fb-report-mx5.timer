@@ -1,0 +1,19 @@
+[Unit]
+Description=Run the MX-5 parts report daily
+
+[Timer]
+Unit=fb-report-mx5.service
+
+# Daily, early morning. The server is often OFF, so this is a wall-clock time
+# with Persistent=true: if the box was down at 07:00, the missed run fires once
+# at the next boot rather than being skipped. The report itself never assumes a
+# schedule: it analyses whatever has not been analysed yet.
+OnCalendar=*-*-* 07:00:00
+Persistent=true
+
+# Jitter, and room for the network to come up after a boot-time catch-up.
+RandomizedDelaySec=20min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

@@ -287,3 +287,88 @@ sqlite3 instance/marketplace.db "PRAGMA wal_checkpoint(TRUNCATE); VACUUM;"
   button. Any leftover cron entry would fight the same lock.
 - **`instance/` and `static/listing_photos/` are gitignored**, so a `git pull`
   never touches the live database, the session cookies or the cached images.
+
+---
+
+## The report units: `fb-report-mx5` and `fb-report-fixers`
+
+Two more service/timer pairs, separate from the scrape. They do not scrape for
+new listings; they take listings already in the database, send each one's photos
+and text to the **Claude Code CLI**, and email the results.
+
+| Unit | Runs | Command | Per-run cap |
+|---|---|---|---|
+| `fb-report-mx5` | daily, ~07:00 | `tasks.py report-mx5` | `MX5_MAX_PER_RUN=20` |
+| `fb-report-fixers` | 00:30, 06:30, 12:30, 18:30 | `tasks.py report-fixers` | `FIXER_MAX_PER_RUN=15` |
+
+Install them the same way as the scrape units (enable the **timers**):
+
+```bash
+sudo cp fb-report-mx5.service fb-report-mx5.timer fb-report-fixers.service fb-report-fixers.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now fb-report-mx5.timer fb-report-fixers.timer
+```
+
+### Scheduling when the server is often off
+
+These use `OnCalendar=` with `Persistent=true`, not `OnUnitInactiveSec=`: a run
+missed while the box was down fires once at the next boot, and
+`RandomizedDelaySec` plus `After=network-online.target` keep that boot-time run
+from firing before the network is up. Nothing in the reports depends on the
+schedule: each run takes whatever has not been analysed yet (no
+`ListingAnalysis` row for that report, or an error row with fewer than 3
+attempts), so one catch-up run after a long outage covers everything.
+
+### Requirements on the server (one-off, by the owner)
+
+1. **Install the Claude Code CLI and log in once, interactively**, as the unit's
+   `User=` (run `claude` and sign in with the subscription account). The reports
+   run headless `claude -p` and reuse that stored login.
+2. **`ANTHROPIC_API_KEY` must NOT be set** for these units, in the unit files, in
+   `apps/facebook_scraper/.env`, or in the service user's environment. With a key
+   present the CLI bills per token instead of using the subscription. The code
+   strips `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from the child process as
+   a backstop, but keep them out.
+3. **`claude` must be findable by the unit.** systemd does not read shell
+   profiles; the units set `PATH` to include `~/.local/bin` (where the native
+   installer puts it). If it is installed elsewhere, edit that line or set
+   `CLAUDE_BIN=/full/path/to/claude`. Check as the service user with
+   `sudo -u billinghm env PATH=... which claude`.
+4. **SMTP settings** go in `apps/facebook_scraper/.env` (gitignored, loaded by
+   `tasks.py`; `chmod 600` it): `SMTP_HOST`, `SMTP_PORT` (587), `SMTP_USER`,
+   `SMTP_PASSWORD`, `SMTP_STARTTLS` (on), `MAIL_FROM`, `MAIL_TO`
+   (comma-separated). With any of host/from/to missing, mail is not sent: each
+   digest is written to `instance/outbox/` as `.html` and `.txt`, and counted as
+   delivered so it is not re-sent later.
+
+### What it costs, and the caps
+
+Every analysis is one CLI call with up to 10 photos (`MX5_MAX_PHOTOS`,
+`FIXER_MAX_PHOTOS`). Measured on three real MX-5 analyses: roughly 30 seconds
+each and about $0.14 each at API-equivalent rates. On the subscription that is
+not money, it is **usage against the weekly limit**, so the caps matter:
+
+| Variable | Default | Effect |
+|---|---|---|
+| `MX5_MAX_PER_RUN` | 20 | CLI calls per MX-5 run. At most ~20 a day. |
+| `MX5_MAX_PHOTOS` | 10 | Photos per call. |
+| `FIXER_MAX_PER_RUN` | 15 | CLI calls per fixer run. At most ~60 a day on the 6-hourly timer. |
+| `FIXER_MAX_PHOTOS` | 10 | Photos per call. |
+| `FIXER_MAX_PRICE` | 6000 | Asking-price ceiling for fixer prospects. |
+| `FIXER_RECHECK_MAX` | 20 | Shortlisted cars re-fetched per run to confirm they are still for sale. |
+| `CLAUDE_ANALYSIS_MODEL` | `claude-opus-5-5` | Model for both reports. A smaller model uses less of the allowance. |
+
+A listing is analysed once per report and never again, so the real usage is set
+by how many NEW candidates appear, not by the schedule. If the weekly limit gets
+tight, lower `FIXER_MAX_PER_RUN` first.
+
+Both reports take the scrape lock for their whole run, because they write the
+database and the fixer report makes Facebook requests (page fetches, photo
+downloads, comparable searches). A report that starts during a scrape waits for
+it, and a scrape that starts during a report waits up to an hour.
+
+```bash
+systemctl list-timers 'fb-report-*' --all
+sudo systemctl start fb-report-fixers.service        # fire one now
+journalctl -u fb-report-fixers.service -n 50 --no-pager
+```

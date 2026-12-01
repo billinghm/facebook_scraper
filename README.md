@@ -131,6 +131,11 @@ API), computes the match in code, and emails new matches through
 to `instance/outbox/` instead. `MX5_MAX_PER_RUN` (default 20) caps CLI calls per
 run, because each one spends the owner's usage allowance.
 
+`python tasks.py report-fixers` does the same for new Brisbane cars to fix: it
+rechecks the shortlist, analyses new prospects (repairs, resale anchored on real
+comparable listings from `pricing.py`, margin), scores them in code, and emails a
+ranked digest. Both run on systemd timers (`deploy/fb-report-*`).
+
 ## Getting started
 
 ```bash

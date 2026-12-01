@@ -1,0 +1,374 @@
+"""Gallery extraction, the MX-5 year pre-filter, and the fixer prospect report.
+
+No network and NO real `claude` calls: the CLI and the pricing module are mocked.
+Run from apps/ with
+
+    python -m unittest discover -s facebook_scraper/tests -t .
+"""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from datetime import timedelta
+from types import SimpleNamespace
+from unittest import mock
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(HERE))          # apps/
+
+from facebook_scraper.analysis import claude_cli, fixers, mx5_parts
+from facebook_scraper.db_instance import db
+from facebook_scraper.models import (VEHICLE_CATEGORY_ID, CarBrand, CarModel, Listing,
+                                     ListingAnalysis, SearchCategory, SearchLocation, utcnow)
+from facebook_scraper.notify import mailer
+from facebook_scraper.scrapers.parse import parse_detail_payload
+from facebook_scraper.tests.test_fixer_categories import make_app
+
+SAMPLE = os.path.join(HERE, "instance", "sample_detail_response.json")
+
+
+# ── Gallery ───────────────────────────────────────────────────────────────────
+def photo(uri):
+    return {"__typename": "Photo", "id": uri, "image": {"uri": uri}}
+
+
+class Gallery(unittest.TestCase):
+    PAYLOAD = [
+        {"viewer": {"target": {"__typename": "GroupCommerceProductItem", "id": "111",
+                               "listing_photos": [photo("own1"), photo("own2"), photo("own1")]}}},
+        {"node": {"marketplace_listings": [
+            {"id": "222", "primary_listing_photo": photo("other1")},
+            {"id": "333", "primary_listing_photo": photo("other2")}]}},
+    ]
+
+    def test_only_the_listings_own_photos(self):
+        self.assertEqual(parse_detail_payload(self.PAYLOAD, fb_id="111")["photo_urls"],
+                         ["own1", "own2"])
+
+    def test_falls_back_to_the_whole_page_when_structure_missing(self):
+        # Unknown id (or no id at all): polluted but never empty.
+        self.assertEqual(set(parse_detail_payload(self.PAYLOAD, fb_id="999")["photo_urls"]),
+                         {"own1", "own2", "other1", "other2"})
+        self.assertEqual(len(parse_detail_payload(self.PAYLOAD)["photo_urls"]), 4)
+
+    @unittest.skipUnless(os.path.exists(SAMPLE), "no sample detail payload on this machine")
+    def test_real_hilux_sample(self):
+        blobs = json.load(open(SAMPLE, encoding="utf-8"))
+        self.assertEqual(len(parse_detail_payload(blobs)["photo_urls"]), 26)
+        self.assertEqual(len(parse_detail_payload(blobs, fb_id="2009241146376770")["photo_urls"]), 6)
+
+
+# ── App-backed tests ──────────────────────────────────────────────────────────
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.app = make_app(self.tmp)
+        self.ctx = self.app.app_context()
+        self.ctx.push()
+        self.outbox = os.path.join(self.tmp, "outbox")
+        p = mock.patch.object(mailer, "OUTBOX_DIR", self.outbox)
+        p.start()
+        self.addCleanup(p.stop)
+        p = mock.patch.dict(os.environ)
+        p.start()
+        self.addCleanup(p.stop)
+        for key in ("SMTP_HOST", "MAIL_FROM", "MAIL_TO", "FIXER_MAX_PRICE", "FIXER_MAX_PER_RUN"):
+            os.environ.pop(key, None)
+        self.cat = SearchCategory(name="Fixer Cars")
+        db.session.add(self.cat)
+        db.session.commit()
+
+    def tearDown(self):
+        db.session.remove()
+        for engine in db.engines.values():
+            engine.dispose()
+        self.ctx.pop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def add(self, fb_id, title="2005 Toyota Camry runs rough", **kw):
+        defaults = dict(is_active=True, is_sold=False, location_state="QLD",
+                        location_text="Brisbane, QLD", last_seen_at=utcnow(),
+                        first_seen_at=utcnow(), fb_category_id=VEHICLE_CATEGORY_ID,
+                        price_amount=2000.0, year=2005, make="Toyota", model="Camry",
+                        found_via_category_id=self.cat.id, is_part=False,
+                        detail_fetched_at=utcnow(), description="Runs rough, needs a service.")
+        defaults.update(kw)
+        row = Listing(fb_id=fb_id, title=title, **defaults)
+        db.session.add(row)
+        db.session.commit()
+        return row
+
+
+class Mx5Year(Base):
+    def test_year_prefilter(self):
+        mazda = CarBrand(name="Mazda")
+        db.session.add(mazda)
+        db.session.flush()
+        for year, expect in ((None, True), (1998, True), (2005, True), (2006, False), (2015, False)):
+            row = self.add(f"y{year}", "MX5 bonnet", year=year)
+            self.assertEqual(mx5_parts.year_could_fit_nb(row), expect, year)
+
+    def test_candidates_skip_known_new_years(self):
+        loc = SearchLocation(name="Brisbane", latitude=-27.0, longitude=153.0)
+        db.session.add(loc)
+        db.session.flush()
+        mx5_parts.setup_category()
+        mcat = SearchCategory.query.filter_by(name="MX-5 Parts").one()
+        self.add("a", "MX5 bonnet", year=2015, found_via_category_id=mcat.id)
+        self.add("b", "MX5 bonnet", year=None, found_via_category_id=mcat.id)
+        self.add("c", "MX5 bonnet", year=2001, found_via_category_id=mcat.id)
+        self.assertEqual({l.fb_id for l in mx5_parts.find_candidates()}, {"b", "c"})
+
+
+# ── Fixer rules ───────────────────────────────────────────────────────────────
+class Shape(Base):
+    def test_rules(self):
+        ok = lambda **kw: fixers.is_prospect_shape(self.add(f"s{len(kw)}{hash(str(kw)) % 9999}", **kw))
+        self.assertTrue(ok())
+        self.assertTrue(ok(make=None, title="1998 Holden Commodore no rego"))     # make from title
+        self.assertFalse(ok(make="Yamaha", title="2008 Yamaha R6"))
+        self.assertFalse(ok(make=None, title="2005 Banana Wagon"))
+        self.assertFalse(ok(year=1984))
+        self.assertFalse(ok(year=None))
+        self.assertFalse(ok(title="2005 Ford Ranger", description="comes with a trailer and a jet ski"))
+        self.assertFalse(ok(title="Toyota Camry wrecking"))
+        self.assertFalse(ok(title="Camry", description="selling for parts"))
+        self.assertFalse(ok(title="Mazda 3", description="125cc pit bike swap"))
+        self.assertTrue(ok(title="Mazda 3", description="has 4 door sedan; cc rating unknown"))
+
+    def test_candidate_query(self):
+        self.add("good")
+        self.add("dear", price_amount=9000.0)
+        self.add("cheap", price_amount=100.0)
+        self.add("placeholder", price_amount=1234.0, price_is_placeholder=True)
+        self.add("part", is_part=True)
+        self.add("bike", fb_category_id="999")
+        self.add("nsw", location_state="NSW")
+        self.add("stale", last_seen_at=utcnow() - timedelta(days=20))
+        self.add("sold", is_sold=True)
+        self.add("elsewhere", found_via_category_id=None)
+        member = self.add("member", found_via_category_id=None)
+        member.categories.append(self.cat)
+        db.session.add(ListingAnalysis(listing_id="good", kind=fixers.KIND, status="ok"))
+        db.session.commit()
+        self.assertEqual([l.fb_id for l in fixers.find_candidates()], ["member"])
+        db.session.get(ListingAnalysis, 1).status = "error"
+        db.session.get(ListingAnalysis, 1).attempts = 2
+        db.session.commit()
+        self.assertEqual({l.fb_id for l in fixers.find_candidates()}, {"good", "member"})
+        db.session.get(ListingAnalysis, 1).attempts = 3
+        db.session.commit()
+        self.assertEqual({l.fb_id for l in fixers.find_candidates()}, {"member"})
+
+    def test_pre_score_ordering(self):
+        rich = self.add("rich", description="x" * 200, price_amount=500.0,
+                        seller_join_time=utcnow() - timedelta(days=1500))
+        for i in range(3):
+            db.session.add(__import__("facebook_scraper.models", fromlist=["ListingPhoto"])
+                           .ListingPhoto(listing_id="rich", idx=i, remote_url="u"))
+        db.session.commit()
+        bare = self.add("bare", description=None, price_amount=5900.0)
+        self.assertGreater(fixers.pre_score(rich), 95)
+        self.assertLess(fixers.pre_score(bare), 5)
+        self.assertEqual([l.fb_id for l in fixers.find_candidates()], ["rich", "bare"])
+
+
+class Scoring(unittest.TestCase):
+    def data(self, **kw):
+        d = {"verdict": "strong_buy", "hidden_damage_risk": "low", "red_flags": [],
+             "resale_low": 6000, "resale_high": 7000, "repair_cost_low": 500,
+             "repair_cost_high": 1000, "margin_low": 9999, "margin_high": 9999}
+        d.update(kw)
+        return d
+
+    def test_margin_is_recomputed_not_trusted(self):
+        # model claims +9999; real arithmetic: 6000 - 2000 - 1000 = 3000 .. 7000 - 2000 - 500
+        self.assertEqual(fixers.computed_margin(self.data(), 2000), (3000, 4500))
+
+    def test_score_formula(self):
+        # margin 3000/4000*40 = 30, strong_buy 45, low risk 15
+        self.assertEqual(fixers.compute_score(self.data(), 2000), 90.0)
+        self.assertEqual(fixers.compute_score(self.data(red_flags=["a", "b"]), 2000), 80.0)
+        self.assertEqual(fixers.compute_score(self.data(red_flags=list("abcdefgh")), 2000), 70.0)
+        self.assertEqual(fixers.compute_score(self.data(verdict="pass", hidden_damage_risk="high"), 2000), 30.0)
+        # a loss earns nothing for margin
+        self.assertEqual(fixers.compute_score(self.data(resale_low=1000), 2000), 60.0)
+        self.assertEqual(fixers.compute_score(self.data(resale_low=99999, resale_high=99999), 2000), 100.0)
+
+    def test_missing_figures_fall_back_and_never_raise(self):
+        d = {"verdict": "consider", "margin_low": 2000}
+        self.assertEqual(fixers.compute_score(d), 20 + 20.0)
+        self.assertEqual(fixers.compute_score({}), 0.0)
+        self.assertEqual(fixers.compute_score(None), 0.0)
+
+    def test_is_match(self):
+        self.assertTrue(fixers.compute_is_match({"verdict": "consider"}))
+        self.assertTrue(fixers.compute_is_match({"verdict": "strong_buy"}))
+        self.assertFalse(fixers.compute_is_match({"verdict": "pass"}))
+        self.assertFalse(fixers.compute_is_match({}))
+
+
+class Comps(Base):
+    EST = {"n": 7, "median": 7500.0, "p25": 6800.0, "p75": 8200.0, "est_sold_median": 7000.0,
+           "confidence": "medium", "year_window": 2, "method": "m", "comparable_ids": ["1"],
+           "make": "Toyota", "model": "Camry", "year": 2005}
+
+    def pricing(self, est):
+        return SimpleNamespace(ensure_comps=mock.Mock(), estimate_resale=mock.Mock(return_value=est))
+
+    def test_comps_reach_the_prompt(self):
+        row = self.add("1")
+        pricing = self.pricing(dict(self.EST))
+        with mock.patch.object(fixers, "_load_pricing", return_value=pricing):
+            est = fixers.get_comps(row)
+        pricing.ensure_comps.assert_called_once_with("Toyota", "Camry")
+        self.assertEqual(pricing.estimate_resale.call_args.kwargs,
+                         {"state": "QLD", "exclude_fb_id": "1"})
+        prompt = fixers.build_prompt(row, est)
+        self.assertIn("7 comparable clean listings in QLD", prompt)
+        self.assertIn("median $7,500 (IQR $6,800-$8,200)", prompt)
+        self.assertIn("about $7,000", prompt)
+
+    def test_no_comps_demands_a_wide_range(self):
+        row = self.add("1")
+        for pricing in (None, self.pricing({"n": 0, "confidence": "none"}),
+                        self.pricing(dict(self.EST, n=0)),
+                        SimpleNamespace(ensure_comps=mock.Mock(side_effect=RuntimeError("boom")),
+                                        estimate_resale=mock.Mock())):
+            with mock.patch.object(fixers, "_load_pricing", return_value=pricing):
+                self.assertIsNone(fixers.get_comps(row))
+        prompt = fixers.build_prompt(row, None)
+        self.assertIn("WIDE resale range", prompt)
+        self.assertIn("NO market data", prompt)
+
+    def test_prompt_context(self):
+        row = self.add("1", seller_ratings_private=True, odometer_km=210000,
+                       seller_join_time=utcnow() - timedelta(days=400),
+                       posted_at=utcnow() - timedelta(days=3))
+        prompt = fixers.build_prompt(row, None)
+        for needle in ("handy home mechanic", "private is NOT a bad sign", "210,000 km",
+                       "WOVI", "1,234", "difficulty", "Runs rough, needs a service."):
+            self.assertIn(needle, prompt)
+        self.assertIn("3 days ago", prompt)
+
+
+# ── The job ───────────────────────────────────────────────────────────────────
+def analysis(**kw):
+    d = {"fault_summary": "rough idle", "repairs": [{"item": "coil", "parts_cost_low": 50,
+         "parts_cost_high": 120, "difficulty": "diy"}], "repair_cost_low": 50,
+         "repair_cost_high": 150, "resale_low": 5000, "resale_high": 6000,
+         "resale_basis": "comparables", "margin_low": 1, "margin_high": 2,
+         "hidden_damage_risk": "low", "trust_flags": [], "red_flags": [],
+         "verdict": "strong_buy", "summary": "good", "confidence": "medium"}
+    d.update(kw)
+    return {"ok": True, "data": d, "error": None, "cost_usd": 0.1, "duration_ms": 1,
+            "raw_session_id": "s"}
+
+
+class Job(Base):
+    def run_job(self, outcomes, est=None, fetch=None):
+        calls = []
+
+        def fake(prompt, photos, schema, **kw):
+            calls.append(prompt)
+            return outcomes.pop(0)
+
+        fetch = fetch or mock.Mock(return_value=({"is_sold": False}, False))
+        with mock.patch.object(galleries_mod, "enrich", return_value=True), \
+                mock.patch.object(galleries_mod, "prepare_photos", return_value=[]), \
+                mock.patch.object(fixers, "get_comps", return_value=est), \
+                mock.patch.object(claude_cli, "analyse", fake), \
+                mock.patch.object(fixers.detail, "fetch_detail", fetch), \
+                mock.patch.dict(os.environ, {"FIXER_MAX_PER_RUN": "2"}):
+            return fixers.main(), calls
+
+    def test_cap_ranking_email_and_second_run(self):
+        self.add("cheap", "2005 Toyota Camry cheap", price_amount=500.0)
+        self.add("mid", "2005 Toyota Camry mid", price_amount=3000.0)
+        self.add("dear", "2005 Toyota Camry dear", price_amount=5500.0)
+        stats, calls = self.run_job([analysis(), analysis(verdict="pass")],
+                                    est={"n": 5, "median": 6000, "confidence": "medium",
+                                         "p25": 5000, "p75": 7000})
+        self.assertEqual(len(calls), 2)                      # cap respected, one call each
+        self.assertIn("cheap", calls[0])                      # best pre-score first
+        self.assertEqual((stats["analysed"], stats["new_matches"], stats["emailed_new"]), (2, 1, 1))
+        rows = {r.listing_id: r for r in ListingAnalysis.query.all()}
+        self.assertTrue(rows["cheap"].is_match)
+        self.assertFalse(rows["mid"].is_match)
+        self.assertIsNotNone(rows["cheap"].notified_at)
+        self.assertIsNone(rows["mid"].notified_at)
+        self.assertEqual(json.loads(rows["cheap"].result_json)["_computed"]["comps_n"], 5)
+        files = sorted(os.listdir(self.outbox))
+        self.assertEqual(len(files), 2)
+        body = open(os.path.join(self.outbox, files[0]), encoding="utf-8").read()
+        self.assertIn("2005 Toyota Camry cheap", body)
+        self.assertIn("comparables, n=5", body)
+        self.assertNotIn("Still available", body)
+
+        # Second run: only "dear" is left; the shortlisted car was rechecked
+        # and is listed as still available. A new match makes a new email.
+        stats, calls = self.run_job([analysis()])
+        self.assertEqual(stats["recheck"]["checked"], 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(os.listdir(self.outbox)), 4)
+        texts = [open(os.path.join(self.outbox, f), encoding="utf-8").read()
+                 for f in os.listdir(self.outbox) if f.endswith(".txt")]
+        self.assertEqual(sum("Still available from earlier" in t for t in texts), 1)
+
+    def test_no_new_prospects_no_email(self):
+        stats, _ = self.run_job([])
+        self.assertEqual(stats["emailed_new"], 0)
+        self.assertFalse(os.path.exists(self.outbox))
+
+    def test_errors_are_recorded_and_retried(self):
+        self.add("a")
+        bad = {"ok": False, "data": None, "error": "boom", "cost_usd": None,
+               "duration_ms": None, "raw_session_id": None}
+        stats, _ = self.run_job([bad])
+        self.assertEqual(stats["errors"], 1)
+        row = ListingAnalysis.query.one()
+        self.assertEqual((row.status, row.attempts, row.is_match), ("error", 1, False))
+        self.run_job([analysis()])
+        self.assertEqual(ListingAnalysis.query.one().attempts, 2)
+        self.assertEqual(ListingAnalysis.query.one().status, "ok")
+
+    def test_recheck_drops_gone_and_sold(self):
+        for fb in ("gone", "sold", "live"):
+            self.add(fb)
+            db.session.add(ListingAnalysis(listing_id=fb, kind=fixers.KIND, status="ok",
+                                           is_match=True, score=50.0, notified_at=utcnow()))
+        db.session.commit()
+
+        def fetch(fb_id):
+            return {"gone": (None, True), "sold": ({"is_sold": True}, False),
+                    "live": ({"is_sold": False, "price_amount": 1800.0}, False)}[fb_id]
+
+        with mock.patch.object(fixers.detail, "fetch_detail", fetch):
+            stats = fixers.recheck_shortlist()
+        self.assertEqual((stats["checked"], stats["gone"], stats["sold"], stats["price_changes"]),
+                         (3, 1, 1, 1))
+        self.assertFalse(db.session.get(Listing, "gone").is_active)
+        self.assertTrue(db.session.get(Listing, "sold").is_sold)
+        self.assertEqual(db.session.get(Listing, "live").price_amount, 1800.0)
+        # A failed fetch changes nothing.
+        with mock.patch.object(fixers.detail, "fetch_detail", lambda fb: (None, False)):
+            self.assertEqual(fixers.recheck_shortlist()["gone"], 0)
+        self.assertTrue(db.session.get(Listing, "live").is_active)
+
+    def test_recheck_cap(self):
+        for i in range(5):
+            self.add(f"l{i}")
+            db.session.add(ListingAnalysis(listing_id=f"l{i}", kind=fixers.KIND, status="ok",
+                                           is_match=True, notified_at=utcnow()))
+        db.session.commit()
+        with mock.patch.dict(os.environ, {"FIXER_RECHECK_MAX": "2"}), \
+                mock.patch.object(fixers.detail, "fetch_detail", lambda fb: ({}, False)):
+            self.assertEqual(fixers.recheck_shortlist()["checked"], 2)
+
+
+from facebook_scraper.analysis import galleries as galleries_mod   # noqa: E402
+
+if __name__ == "__main__":
+    unittest.main()

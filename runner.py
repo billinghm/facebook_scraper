@@ -21,6 +21,7 @@ import os
 import time
 from datetime import datetime, timezone
 
+from .analysis.fixers import main as run_fixers_report
 from .analysis.mx5_parts import main as run_mx5_report
 from .logging_setup import logger
 from .matcher import run_matching
@@ -62,6 +63,7 @@ STEPS = {
     # the DB. It lives here anyway because it writes the DB, and everything that
     # writes the DB goes through the one lock.
     "mx5_report": ("MX-5 parts report", run_mx5_report),
+    "fixers_report": ("Fixer prospect report", run_fixers_report),
 }
 
 # Named jobs = ordered lists of steps.
@@ -82,6 +84,9 @@ JOBS = {
     # email the matches. Deliberately NOT part of "all" — it costs usage, so it
     # runs on its own timer, capped by MX5_MAX_PER_RUN.
     "report-mx5": ["mx5_report"],
+    # report-fixers: recheck the shortlist, analyse new Brisbane fixer prospects
+    # with the Claude CLI, email them. Not in "all" for the same reason.
+    "report-fixers": ["fixers_report"],
 }
 
 

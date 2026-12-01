@@ -22,6 +22,8 @@ Usage:
     python tasks.py setup-mx5        # create the "MX-5 Parts" category (idempotent)
     python tasks.py report-mx5       # analyse new MX-5 candidates with the Claude CLI,
                                      # email the matches (MX5_MAX_PER_RUN caps usage)
+    python tasks.py report-fixers    # recheck shortlist, analyse new Brisbane fixer prospects,
+                                     # email them (FIXER_MAX_PER_RUN caps usage)
 """
 import os
 import sys

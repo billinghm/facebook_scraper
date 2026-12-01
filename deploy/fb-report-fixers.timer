@@ -1,0 +1,18 @@
+[Unit]
+Description=Run the fixer prospect report every 6 hours
+
+[Timer]
+Unit=fb-report-fixers.service
+
+# Four times a day. The server is often OFF, so this is wall-clock with
+# Persistent=true: runs missed while it was down fire once at the next boot. The
+# report is driven by what has not been analysed yet, so one catch-up run after
+# a long outage covers everything; it does not need to fire once per missed slot.
+OnCalendar=*-*-* 00,06,12,18:30:00
+Persistent=true
+
+RandomizedDelaySec=15min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
