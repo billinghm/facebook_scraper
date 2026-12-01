@@ -50,8 +50,11 @@ GRAPHQL_PATH = "/api/graphql/"
 # keeps bootstrap working — a broad scope is worse than a narrow one, but both
 # beat no credentials at all.
 SEED_SEARCH_URLS = [
+    # /category/cars is the one that actually fires a search request and comes
+    # back scoped — 23 of 24 results were vehicles against a captured template.
+    # /category/vehicles browses instead of searching and captures nothing.
+    "https://www.facebook.com/marketplace/category/cars?query=toyota",
     "https://www.facebook.com/marketplace/category/vehicles?query=toyota",
-    "https://www.facebook.com/marketplace/search/?query=toyota&category_id=807311116002614",
     "https://www.facebook.com/marketplace/search/?query=toyota",
 ]
 if os.environ.get("FB_SEED_SEARCH_URL"):

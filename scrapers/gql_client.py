@@ -26,6 +26,7 @@ import time
 from typing import Any
 
 from ..logging_setup import logger
+from ..models import VEHICLE_CATEGORY_ID
 from . import bootstrap
 from .session import clear_gql_session, load_gql_session
 
@@ -50,6 +51,17 @@ _KEY_CURSOR = "cursor"
 _KEY_COUNT = "count"
 _KEY_PRICE_MIN = "filter_price_lower_bound"
 _KEY_PRICE_MAX = "filter_price_upper_bound"
+
+# The category filter, and the one that actually does anything. Seeding the
+# bootstrap from a vehicles URL puts the vehicles id into
+# custom_request_params.serp_landing_settings.virtual_category_id, which is
+# cosmetic: a sweep captured that way still returned a houseplant, a solar
+# inverter and six bonnets for a "hail damage" search. This is the field the
+# search is really filtered on, and the template leaves it empty.
+_KEY_CATEGORY = "commerce_search_and_rp_category_id"
+# Cars are not posted. Anything offering shipping is a part, an accessory or
+# merchandise, and shipping is enabled in every template Facebook hands out.
+_KEY_SHIPPING = "commerce_enable_shipping"
 
 # Facebook's "no upper bound" sentinel, taken from a real request.
 _PRICE_UNBOUNDED = 214748364700
@@ -110,9 +122,20 @@ def build_variables(template_json: str, *, query: str, latitude: float,
         _KEY_LNG: float(longitude),
         _KEY_RADIUS: int(radius_km),
         _KEY_COUNT: int(count),
-        # Filtering price at the source means less junk to score and store.
-        _KEY_PRICE_MIN: int(price_min or 0),
-        _KEY_PRICE_MAX: int(price_max) if price_max else _PRICE_UNBOUNDED,
+        # Filtering price at the source means less junk to score and store —
+        # but the bounds are in CENTS, and passing dollars does not merely
+        # narrow the search, it poisons it. Asking for 1500-6000 meaning
+        # dollars is read as $15-$60, and Facebook then abandons the category
+        # scope as well: a "needs work" search returned 0 cars out of 24, among
+        # them a printer, a climbing shoe and some antique chairs. In cents the
+        # same search returns 24 cars out of 24.
+        _KEY_PRICE_MIN: int((price_min or 0) * 100),
+        _KEY_PRICE_MAX: int(price_max * 100) if price_max else _PRICE_UNBOUNDED,
+        # Scope every search to vehicles. This is a car scraper, and the
+        # alternative is measured: on an unscoped corpus only 52% of results
+        # were vehicles at all.
+        _KEY_CATEGORY: [VEHICLE_CATEGORY_ID],
+        _KEY_SHIPPING: False,
     }
     for key, value in updates.items():
         if _set_deep(variables, key, value) == 0:
