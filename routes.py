@@ -7,7 +7,7 @@ from .db_instance import db
 from .logging_setup import logger
 from .matcher import normalize, score_title
 from .models import (DEFAULT_CATEGORIES, DEFAULT_PART_TERMS, CarBrand, CarModel,
-                     CategoryExclusion, CategoryPlace, CategoryTerm, Listing,
+                     CategoryExclusion, CategoryPlace, CategoryTerm, FB_SCOPES, Listing,
                      ModelKeyword, PartTerm, SearchCategory, SearchLocation,
                      listing_categories, place_key)
 from .refresh import get_status, start_refresh
@@ -618,6 +618,13 @@ def categories_load_defaults():
     return redirect(url_for("facebook.categories"))
 
 
+def _fb_scope() -> str:
+    """The submitted Facebook scope, constrained to the known values so a
+    tampered form can't store something the search code would not understand."""
+    scope = request.form.get("fb_scope")
+    return scope if scope in FB_SCOPES else "vehicles"
+
+
 @facebook_bp.route("/categories/add", methods=["POST"])
 def category_add():
     name = (request.form.get("name") or "").strip()
@@ -637,6 +644,7 @@ def category_add():
             # A radius only means anything for a pinned category.
             radius_km=_int_or_none("radius_km") if location_id else None,
             exclude_parts=_checkbox("exclude_parts"),
+            fb_scope=_fb_scope(),
             enabled=True,
         ))
         db.session.commit()
@@ -657,6 +665,7 @@ def category_update(category_id):
         cat.priority = _int_or_none("priority") or 1
         cat.enabled = _checkbox("enabled")
         cat.exclude_parts = _checkbox("exclude_parts")
+        cat.fb_scope = _fb_scope()
         cat.location_id = _int_or_none("location_id")
         cat.radius_km = _int_or_none("radius_km") if cat.location_id else None
         db.session.commit()

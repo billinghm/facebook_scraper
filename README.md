@@ -115,6 +115,22 @@ assignment behind. Two states deliberately survive a rebuild:
 - **Dismissals** — a cleared item stays cleared while the matcher keeps
   suggesting the same model.
 
+## Scope, and the MX-5 parts report
+
+A category's searches can be scoped on Facebook's side with `fb_scope`:
+`vehicles` (the default, and what the model sweep always uses), `vehicles_parts`
+(adds Vehicle Parts & Accessories; shipping stays enabled, since parts sellers
+often post) or `all`. Set it in the category's *Settings*.
+
+`python tasks.py setup-mx5` seeds an "MX-5 Parts" category (Brisbane, 100 km,
+vehicles + parts). `python tasks.py report-mx5` then looks at its listings (and
+QLD MX-5s) that have not been analysed yet, sends each one's photos and text to
+the **Claude Code CLI** (`analysis/claude_cli.py`, headless `claude -p`, never the
+API), computes the match in code, and emails new matches through
+`notify/mailer.py`. With no `SMTP_*` / `MAIL_*` environment the email is written
+to `instance/outbox/` instead. `MX5_MAX_PER_RUN` (default 20) caps CLI calls per
+run, because each one spends the owner's usage allowance.
+
 ## Getting started
 
 ```bash

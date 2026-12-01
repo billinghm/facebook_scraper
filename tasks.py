@@ -19,6 +19,9 @@ Usage:
     python tasks.py purge-unmatched         # dry run: count listings matching no model
     python tasks.py purge-unmatched --yes   # delete them (disk reclamation only)
     python tasks.py wait-idle        # block until no scrape is running, then exit
+    python tasks.py setup-mx5        # create the "MX-5 Parts" category (idempotent)
+    python tasks.py report-mx5       # analyse new MX-5 candidates with the Claude CLI,
+                                     # email the matches (MX5_MAX_PER_RUN caps usage)
 """
 import os
 import sys
@@ -73,6 +76,19 @@ def main(argv=None) -> int:
         with app.app_context():
             applied = ensure_schema()
         print(f"Added: {', '.join(applied)}" if applied else "Schema already up to date.")
+        return 0
+
+    # Seed the "MX-5 Parts" hunt. Idempotent: an existing category is left alone.
+    if cmd == "setup-mx5":
+        from facebook_scraper.analysis.mx5_parts import setup_category
+        from facebook_scraper.app import app
+        with app.app_context():
+            outcome = setup_category()
+        if outcome["created"]:
+            print(f"Created category 'MX-5 Parts' (id {outcome['id']}, {outcome['terms']} terms).")
+        else:
+            print(f"Category 'MX-5 Parts' already exists (id {outcome['id']}, "
+                  f"{outcome['terms']} terms); left alone.")
         return 0
 
     # Re-derive columns from payloads already on disk. No network, no

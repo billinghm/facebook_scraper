@@ -26,9 +26,26 @@ from .db_instance import db, BIND_KEY
 # unscoped searches, only 52% carried it: the rest were parts, Hot Wheels
 # models, hire ads and club caps.
 VEHICLE_CATEGORY_ID = "807311116002614"
+# Facebook's "Vehicle Parts & Accessories" category. Verified by search: a
+# `commerce_search_and_rp_category_id` of [vehicles, parts] returned 20 vehicles
+# and 4 parts listings for "mx5" around Brisbane, so the field takes several ids.
+PARTS_CATEGORY_ID = "757715671026531"
+
+# What a SearchCategory's searches are scoped to on Facebook's side. "vehicles"
+# is the original, car-only behaviour and the default for everything.
+FB_SCOPES = ("vehicles", "vehicles_parts", "all")
 
 DEFAULT_MATCH_THRESHOLD = int(os.environ.get("FB_MATCH_THRESHOLD", 90))
 DEFAULT_REVIEW_THRESHOLD = int(os.environ.get("FB_REVIEW_THRESHOLD", 80))
+
+
+def fb_category_ids_for(scope: str | None) -> list[str]:
+    """Map a ``SearchCategory.fb_scope`` to the ids sent to Facebook."""
+    if scope == "vehicles_parts":
+        return [VEHICLE_CATEGORY_ID, PARTS_CATEGORY_ID]
+    if scope == "all":
+        return []
+    return [VEHICLE_CATEGORY_ID]
 
 
 def utcnow() -> datetime:
@@ -61,6 +78,7 @@ _ADDED_COLUMNS = [
     ("search_category", "location_id", "INTEGER"),
     ("search_category", "radius_km", "INTEGER"),
     ("search_category", "exclude_parts", "BOOLEAN DEFAULT 1"),
+    ("search_category", "fb_scope", "VARCHAR NOT NULL DEFAULT 'vehicles'"),
 ]
 
 # Seed dictionary for the parts/car split, loadable from the Cars page.
@@ -524,6 +542,13 @@ class SearchCategory(db.Model):
     # Skip listings the parts dictionary tagged. A bumper that "needs work" is
     # still a bumper, and a fixer hunt is thick with them otherwise.
     exclude_parts = db.Column(db.Boolean, nullable=False, default=True)
+    # Which of Facebook's own categories this hunt's searches are filtered to,
+    # one of FB_SCOPES. "vehicles" is the car-only default; "vehicles_parts"
+    # adds Vehicle Parts & Accessories (a wrecker's bonnet is a part, not a
+    # car); "all" removes the filter. Applied at the source, in the search
+    # request itself — see scrapers/gql_client.build_variables.
+    fb_scope = db.Column(db.String, nullable=False, default="vehicles",
+                         server_default="vehicles")
 
     location = db.relationship("SearchLocation")
     terms = db.relationship(
@@ -541,6 +566,13 @@ class SearchCategory(db.Model):
     @property
     def is_local(self) -> bool:
         return self.location_id is not None
+
+    @property
+    def fb_category_ids(self) -> list[str]:
+        """Facebook category ids for this hunt's searches. An empty list means
+        no category filter at all (scope "all"). An unrecognised value falls
+        back to vehicles, the safe default, rather than searching everything."""
+        return fb_category_ids_for(self.fb_scope)
 
     def effective_radius(self, location: "SearchLocation") -> int:
         """Radius for a search from ``location``: the category's own if set."""
@@ -1025,3 +1057,62 @@ class PriceHistory(db.Model):
     price_amount = db.Column(db.Float)
 
     listing = db.relationship("Listing", back_populates="price_history")
+
+
+class ListingAnalysis(db.Model):
+    """One LLM judgement of one listing, for one kind of report.
+
+    Reports differ in what they ask ("is there a blue MX-5 bonnet?") but share
+    the bookkeeping, so they share this table: ``kind`` names the report and
+    UNIQUE(listing_id, kind) means a listing is analysed at most once per
+    report. That uniqueness is the real cost control — every analysis spends the
+    owner's usage allowance, so a listing already judged must never be judged
+    again just because a job ran twice.
+
+    "Not analysed yet" is therefore a property of the ROW, not of the clock: no
+    row for that kind, or an ``error`` row with fewer than MAX_ATTEMPTS tries.
+    The jobs run on a server that is not always on, so they are driven by what
+    hasn't been processed, never by "since the last run".
+
+    ``is_match`` is computed in CODE from ``result_json`` by the report that
+    owns the kind, never taken from a model-supplied boolean. ``score`` is
+    spare, for future reports that rank rather than filter.
+    """
+    __bind_key__ = BIND_KEY
+
+    MAX_ATTEMPTS = 3
+
+    id = db.Column(db.Integer, primary_key=True)
+    listing_id = db.Column(
+        db.String, db.ForeignKey("listing.fb_id", ondelete="CASCADE"),
+        nullable=False, index=True,
+    )
+    kind = db.Column(db.String, nullable=False)          # e.g. "mx5_parts"
+    analysed_at = db.Column(db.DateTime, default=utcnow)
+    model = db.Column(db.String)
+    status = db.Column(db.String, nullable=False, default="ok")   # 'ok' | 'error'
+    attempts = db.Column(db.Integer, nullable=False, default=1)
+    is_match = db.Column(db.Boolean, nullable=False, default=False, index=True)
+    score = db.Column(db.Float)
+    result_json = db.Column(db.Text)
+    error = db.Column(db.Text)
+    photos_used = db.Column(db.Integer, nullable=False, default=0)
+    # Set once the match has been put in an email (or, with no SMTP configured,
+    # written to the outbox). NULL on a match means "owner not told yet".
+    notified_at = db.Column(db.DateTime)
+
+    listing = db.relationship("Listing")
+
+    __table_args__ = (
+        db.UniqueConstraint("listing_id", "kind", name="uix_analysis_listing_kind"),
+    )
+
+    @property
+    def result(self) -> dict:
+        try:
+            return json.loads(self.result_json) if self.result_json else {}
+        except ValueError:
+            return {}
+
+    def __repr__(self):
+        return f"<ListingAnalysis {self.listing_id} {self.kind} {self.status}>"

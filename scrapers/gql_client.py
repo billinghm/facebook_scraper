@@ -109,8 +109,20 @@ _FIRST_PAGE_CURSOR = None
 def build_variables(template_json: str, *, query: str, latitude: float,
                     longitude: float, radius_km: int, cursor: str | None = None,
                     count: int = 24, price_min: int | None = None,
-                    price_max: int | None = None) -> str:
-    """Clone the captured variables and patch in this search's parameters."""
+                    price_max: int | None = None,
+                    category_ids: list[str] | None = None) -> str:
+    """Clone the captured variables and patch in this search's parameters.
+
+    ``category_ids`` are the Facebook categories to filter to. ``None`` (the
+    model sweep, and any category scoped to vehicles) means vehicles only, as it
+    always has. An empty list means no category filter, and anything else is
+    sent as given. Shipping is only switched off for the vehicles-only filter:
+    once parts are in scope, sellers of parts often ship, and excluding
+    shipping-enabled listings would throw away exactly the ones wanted.
+    """
+    if category_ids is None:
+        category_ids = [VEHICLE_CATEGORY_ID]
+    vehicles_only = list(category_ids) == [VEHICLE_CATEGORY_ID]
     try:
         variables = json.loads(template_json)
     except ValueError as exc:
@@ -134,8 +146,8 @@ def build_variables(template_json: str, *, query: str, latitude: float,
         # Scope every search to vehicles. This is a car scraper, and the
         # alternative is measured: on an unscoped corpus only 52% of results
         # were vehicles at all.
-        _KEY_CATEGORY: [VEHICLE_CATEGORY_ID],
-        _KEY_SHIPPING: False,
+        _KEY_CATEGORY: list(category_ids),
+        _KEY_SHIPPING: not vehicles_only,
     }
     for key, value in updates.items():
         if _set_deep(variables, key, value) == 0:
@@ -262,6 +274,7 @@ def _may_recapture() -> bool:
 def search(*, query: str, latitude: float, longitude: float, radius_km: int,
            cursor: str | None = None, count: int = 24,
            price_min: int | None = None, price_max: int | None = None,
+           category_ids: list[str] | None = None,
            allow_bootstrap: bool = True) -> dict:
     """Run one Marketplace search and return the raw GraphQL payload.
 
@@ -280,7 +293,7 @@ def search(*, query: str, latitude: float, longitude: float, radius_km: int,
         session["body"].get("variables", "{}"),
         query=query, latitude=latitude, longitude=longitude,
         radius_km=radius_km, cursor=cursor, count=count,
-        price_min=price_min, price_max=price_max,
+        price_min=price_min, price_max=price_max, category_ids=category_ids,
     )
 
     try:
@@ -313,7 +326,7 @@ def search(*, query: str, latitude: float, longitude: float, radius_km: int,
         session["body"].get("variables", "{}"),
         query=query, latitude=latitude, longitude=longitude,
         radius_km=radius_km, cursor=cursor, count=count,
-        price_min=price_min, price_max=price_max,
+        price_min=price_min, price_max=price_max, category_ids=category_ids,
     )
     payload = _post(session, variables)
     if _is_stale(payload):

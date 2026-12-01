@@ -224,7 +224,8 @@ def scan_pair(model: CarModel, location: SearchLocation) -> tuple[int, int]:
 def _scan_term(term: str, location: SearchLocation, *, price_min: int | None = None,
                price_max: int | None = None, label: str = "",
                category: SearchCategory | None = None,
-               radius_km: int | None = None) -> tuple[int, int]:
+               radius_km: int | None = None,
+               category_ids: list[str] | None = None) -> tuple[int, int]:
     """Page through one search term at one location.
 
     Takes the price bounds directly rather than a CarModel, because both axes
@@ -233,6 +234,8 @@ def _scan_term(term: str, location: SearchLocation, *, price_min: int | None = N
     ``radius_km`` overrides the anchor's own radius (a local category searches
     a tighter circle than the national grid). For a local ``category``, every
     town the search returns is recorded as one the category covers.
+    ``category_ids`` are Facebook's own category ids to filter to; ``None`` is
+    vehicles only, which is what the model sweep always wants.
     """
     seen = new = 0
     cursor = None
@@ -252,6 +255,7 @@ def _scan_term(term: str, location: SearchLocation, *, price_min: int | None = N
                 # Filter at the source so junk never reaches the matcher. Year
                 # bounds have no equivalent filter, so those stay UI-side.
                 price_min=price_min, price_max=price_max,
+                category_ids=category_ids,
             )
         except GraphQLError as exc:
             logger.warning("Search failed for %r (%s) @ %s (page %d): %s",
@@ -400,6 +404,7 @@ def sweep_categories() -> dict:
                 term.term, location, price_min=cat.min_price,
                 price_max=cat.max_price, label=f"{cat.name}/{term.term}",
                 category=cat, radius_km=cat.effective_radius(location),
+                category_ids=cat.fb_category_ids,
             )
         except Exception:
             # One bad pair must not abort the sweep — stamp it so the rotation

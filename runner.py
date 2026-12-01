@@ -21,6 +21,7 @@ import os
 import time
 from datetime import datetime, timezone
 
+from .analysis.mx5_parts import main as run_mx5_report
 from .logging_setup import logger
 from .matcher import run_matching
 from .scrapers.detail import main as run_detail, recheck as run_recheck
@@ -57,6 +58,10 @@ STEPS = {
     "detail":  ("Listing enrichment", run_detail),
     "recheck": ("Availability recheck", run_recheck),
     "match":   ("Taxonomy matching", run_matching),
+    # Not a scrape: it spends the owner's Claude usage on listings already in
+    # the DB. It lives here anyway because it writes the DB, and everything that
+    # writes the DB goes through the one lock.
+    "mx5_report": ("MX-5 parts report", run_mx5_report),
 }
 
 # Named jobs = ordered lists of steps.
@@ -73,6 +78,10 @@ JOBS = {
     "recheck": ["recheck", "match"],
     "rematch": ["match"],
     "all":     ["search", "detail", "recheck", "match"],
+    # report-mx5: analyse unanalysed MX-5 candidates with the Claude CLI, then
+    # email the matches. Deliberately NOT part of "all" — it costs usage, so it
+    # runs on its own timer, capped by MX5_MAX_PER_RUN.
+    "report-mx5": ["mx5_report"],
 }
 
 
