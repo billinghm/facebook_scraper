@@ -60,6 +60,12 @@ def _slug(subject: str) -> str:
 def _write_outbox(subject: str, html: str, text: str) -> dict:
     os.makedirs(OUTBOX_DIR, exist_ok=True)
     stem = f"{utcnow().strftime('%Y%m%d-%H%M%S')}_{_slug(subject)}"
+    # Two digests with the same subject in the same second must not overwrite
+    # each other, so take the first free suffix.
+    base, n = stem, 1
+    while os.path.exists(os.path.join(OUTBOX_DIR, f"{stem}.html")):
+        n += 1
+        stem = f"{base}-{n}"
     paths = {}
     for ext, body in (("html", html), ("txt", f"Subject: {subject}\n\n{text}")):
         path = os.path.join(OUTBOX_DIR, f"{stem}.{ext}")

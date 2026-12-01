@@ -282,6 +282,33 @@ _ATTRIBUTE_KEYS = {
 }
 
 
+def _own_photo_urls(payload: Any, fb_id: str) -> list[str]:
+    """Photo URLs from the ``listing_photos`` of the node that IS this listing.
+
+    Returns [] when no such node (or no photos on it) exists, so the caller can
+    fall back rather than ending up with an empty gallery.
+    """
+    found: list[str] = []
+
+    def walk(node: Any) -> bool:
+        if isinstance(node, dict):
+            photos = node.get("listing_photos")
+            if str(node.get("id") or "") == fb_id and isinstance(photos, list):
+                for photo in photos:
+                    uri = _deep_get(photo, "image", "uri") if isinstance(photo, dict) else None
+                    if isinstance(uri, str) and uri not in found:
+                        found.append(uri)
+                if found:
+                    return True
+            return any(walk(v) for v in node.values())
+        if isinstance(node, list):
+            return any(walk(v) for v in node)
+        return False
+
+    walk(payload)
+    return found
+
+
 def parse_detail_payload(payload: dict, fb_id: str | None = None) -> dict:
     """Extract description, vehicle attributes and the photo gallery.
 
@@ -373,6 +400,19 @@ def parse_detail_payload(payload: dict, fb_id: str | None = None) -> dict:
                 visit(item)
 
     visit(payload)
+
+    # The visit above gathers every image on the page, which is wrong for the
+    # gallery: an item page also embeds the seller's other items and a
+    # "more like this" rail, each with its own photo, so a 6-photo listing came
+    # back as 26 (a MacBook, a games console, a toy among a Hilux's photos).
+    # The listing's own photos sit in ONE place, the `listing_photos` list of the
+    # node whose id is the listing's; when that is present it IS the gallery.
+    # If the structure isn't there (Facebook reshapes things) the page-wide
+    # collection stands, which is polluted but not empty.
+    if fb_id:
+        own = _own_photo_urls(payload, fb_id)
+        if own:
+            out["photo_urls"] = own
 
     # Normalize the numeric/typed fields that arrive as strings.
     if "odometer_km" in out:

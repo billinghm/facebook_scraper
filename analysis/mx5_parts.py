@@ -34,8 +34,7 @@ from ..logging_setup import logger
 from ..models import (CarModel, CategoryTerm, Listing, ListingAnalysis, SearchCategory,
                       SearchLocation, utcnow)
 from ..notify import mailer
-from ..scrapers import detail, images
-from . import claude_cli
+from . import claude_cli, galleries
 
 KIND = "mx5_parts"
 CATEGORY_NAME = "MX-5 Parts"
@@ -54,6 +53,10 @@ MATCH_ONLY_TERMS = ["mx-5", "mx5", "miata", "eunos"]
 
 # \b(mx-?5|miata|eunos)\b. The matcher tokenises "MX-5" into "mx" and "5", so a
 # fuzzy score treats "MX5" and "MX-5" as different words; a regex does not.
+# Newest model year an NB can be. NC (2005-15) and ND (2015+) panels and soft
+# tops don't fit one, so a listing KNOWN to be newer isn't worth a CLI call.
+MAX_NB_YEAR = 2005
+
 MX5_RE = re.compile(r"\b(mx-?5|miata|eunos)\b", re.I)
 
 LISTING_TYPES = ["wrecking", "parts_listing", "whole_car", "not_mx5", "unclear"]
@@ -183,6 +186,16 @@ def mentions_mx5(listing: Listing) -> bool:
     return bool(MX5_RE.search(f"{listing.title or ''}\n{listing.description or ''}"))
 
 
+def year_could_fit_nb(listing: Listing) -> bool:
+    """False only when the listing's year is known and later than an NB's.
+
+    Unknown year stays in: parts listings rarely carry one, and an unknown is
+    not evidence against. Older years stay in too, since NA parts are
+    sometimes NB-compatible and the model is asked to say which.
+    """
+    return listing.year is None or listing.year <= MAX_NB_YEAR
+
+
 def needs_analysis(row: ListingAnalysis | None) -> bool:
     """True when this listing still wants a (re)try: never analysed, or its last
     attempt errored and it is under the retry limit."""
@@ -214,7 +227,7 @@ def find_candidates(limit: int | None = None) -> list[Listing]:
             .order_by(Listing.first_seen_at.desc()).all())
 
     analyses = {a.listing_id: a for a in ListingAnalysis.query.filter_by(kind=KIND).all()}
-    out = [l for l in rows if mentions_mx5(l) and needs_analysis(analyses.get(l.fb_id))]
+    out = [l for l in rows if mentions_mx5(l) and year_could_fit_nb(l) and needs_analysis(analyses.get(l.fb_id))]
     return out if limit is None else out[:limit]
 
 
@@ -294,41 +307,9 @@ def wanted_parts_found(data: dict) -> list[str]:
 
 # ── Part D.2: photos ──────────────────────────────────────────────────────────
 def prepare_photos(listing: Listing) -> list[str]:
-    """Absolute paths of up to MX5_MAX_PHOTOS local images for this listing.
-
-    Enriches first if the page has never been fetched (the gallery URLs come
-    from it), then downloads the gallery via the same ensure_gallery the web UI
-    uses, which re-fetches fresh URLs itself if the stored ones have expired.
-    Falls back to the search thumbnail only when there is no gallery at all.
-    Returns [] on a listing that has vanished, which the caller skips.
-    """
-    if listing.detail_fetched_at is None:
-        parsed, gone = detail.fetch_detail(listing.fb_id)
-        if gone:
-            listing.is_active = False
-            listing.detail_fetched_at = utcnow()
-            db.session.commit()
-            return []
-        if parsed:
-            detail.apply_detail(listing, parsed)
-            db.session.commit()
-
-    detail.ensure_gallery(listing)
-
-    static_dir = images._STATIC_DIR
-    paths = []
-    for photo in listing.photos:
-        if photo.local_path:
-            abs_path = os.path.join(static_dir, photo.local_path)
-            if os.path.isfile(abs_path) and os.path.getsize(abs_path) > 0:
-                paths.append(os.path.abspath(abs_path))
-        if len(paths) >= max_photos():
-            break
-    if not paths and listing.thumbnail_path:
-        abs_path = os.path.join(static_dir, listing.thumbnail_path)
-        if os.path.isfile(abs_path):
-            paths.append(os.path.abspath(abs_path))
-    return paths
+    """Up to MX5_MAX_PHOTOS local images for this listing; see
+    galleries.prepare_photos for how enrichment and the gallery are handled."""
+    return galleries.prepare_photos(listing, max_photos())
 
 
 # ── Storing a result ──────────────────────────────────────────────────────────
