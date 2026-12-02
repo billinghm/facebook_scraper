@@ -14,10 +14,12 @@ max_price are applied client-side from each card. ``max_pages`` therefore bounds
 how much of each event is *seen*; callers wanting full coverage should leave it
 at 3+ (events are 10-300 lots, 120 per page).
 
-The non-damaged catalogue (``/passenger-vehicles/...``: dealer simulcast and
-BidNow sales) uses the identical card markup, so ``SECTIONS`` can include it,
-but it is off by default: those lots carry no price and are dealer stock, not
-bargains. Lots show no coordinates; ingest has a yard lookup fallback.
+The non-damaged catalogue (``/passenger-vehicles/...``: dealer simulcast,
+fleet, government and BidNow sales) uses the identical card markup and is
+fetched too (see ``DEFAULT_SECTIONS``): the owner wants clean auction cars in
+the fixer report and every Skyline/MX-5 at auction, not only salvage. Those
+lots usually carry no price. Lots show no coordinates; ingest has a yard
+lookup fallback.
 
 Quirks: every lot in an event ends together (the event "End Date"); prices are
 "Starting Bid $0" until someone bids, which is treated as "no price".
@@ -25,18 +27,35 @@ Quirks: every lot in an event ends together (the event "End Date"); prices are
 from __future__ import annotations
 
 import html
+import logging
 import random
 import re
+import os
 import time
 from datetime import datetime, timedelta
 from urllib.parse import urljoin
 
 from .base import AuctionLot, AuctionQuery, AuctionSourceError
 
+# The app's logger by name: adapters import nothing from the app itself.
+logger = logging.getLogger("facebook_scraper")
+
 SOURCE = "manheim"
 
 BASE = "https://www.manheim.com.au"
-SECTIONS = ("damaged-vehicles",)          # add "passenger-vehicles" for the dealer catalogue
+# Catalogues fetched: damaged (salvage) and passenger (clean dealer, fleet and
+# government stock). Both, so non-salvage cars reach the fixer report's auction
+# section and the Skyline/MX-5 watch. FB_MANHEIM_SECTIONS overrides (comma list).
+DEFAULT_SECTIONS = ("damaged-vehicles", "passenger-vehicles")
+
+
+def sections_from_env() -> tuple[str, ...]:
+    raw = os.environ.get("FB_MANHEIM_SECTIONS", "")
+    picked = tuple(s.strip() for s in raw.split(",") if s.strip())
+    return picked or DEFAULT_SECTIONS
+
+
+SECTIONS = DEFAULT_SECTIONS               # kept for callers/tests that read it
 ROWS_PER_PAGE = 120
 TIMEOUT = 60
 DELAY_RANGE = (2.0, 4.0)
@@ -347,32 +366,50 @@ def fetch(query: AuctionQuery, session=None, sections: tuple[str, ...] | None = 
             time.sleep(random.uniform(*DELAY_RANGE))
         first_request = False
 
-    for section in (sections or SECTIONS):
-        pause()
-        index_html = _get(session, f"{BASE}/{section}/auction-catalogue")
-        events = parse_events(index_html, section)
-        if not events:
-            raise AuctionSourceError(f"manheim: no events found in {section} catalogue (layout changed?)")
-        for event in events:
-            if _SKIP_EVENT.search(event["name"]) or re.match(r"BIKE", event["code"], re.I):
-                continue
-            if event["count"] == 0:
-                continue
-            if query.state and event["state"] and event["state"] != query.state.upper():
-                continue
-            for page in range(1, max(1, query.max_pages) + 1):
-                pause()
-                url = (f"{BASE}/{section}/auctions/{event['code']}/page{page}/P"
-                       f"?franchiseID={event['franchise']}&rowsPerPage={ROWS_PER_PAGE}")
-                page_html = _get(session, url)
-                page_lots = parse_lots_page(page_html, section, event)
-                if not page_lots and 'class="vehicle-item' in page_html:
-                    raise AuctionSourceError("manheim: lot cards present but none parsed (layout changed?)")
-                for lot in page_lots:
-                    if lot.source_id in seen or not matches_query(lot, query):
-                        continue
-                    seen.add(lot.source_id)
-                    lots.append(lot)
-                if not has_next_page(page_html):
-                    break
+    # Each catalogue on its own: a broken or moved passenger catalogue must not
+    # cost the damaged lots (or vice versa). The fetch fails only when EVERY
+    # section failed, so ingest still never expires lots on a dead site.
+    errors: list[AuctionSourceError] = []
+    picked = sections or sections_from_env()
+    for section in picked:
+        try:
+            _fetch_section(session, section, query, pause, lots, seen)
+        except AuctionSourceError as exc:
+            errors.append(exc)
+            logger.warning("manheim: %s section failed: %s", section, exc)
+    if errors and len(errors) == len(picked):
+        raise errors[0]
     return lots
+
+
+def _fetch_section(session, section: str, query: AuctionQuery, pause, lots: list[AuctionLot],
+                   seen: set[str]) -> None:
+    """Every matching lot of one catalogue, appended to ``lots``. Raises
+    AuctionSourceError when the catalogue can't be read."""
+    pause()
+    index_html = _get(session, f"{BASE}/{section}/auction-catalogue")
+    events = parse_events(index_html, section)
+    if not events:
+        raise AuctionSourceError(f"manheim: no events found in {section} catalogue (layout changed?)")
+    for event in events:
+        if _SKIP_EVENT.search(event["name"]) or re.match(r"BIKE", event["code"], re.I):
+            continue
+        if event["count"] == 0:
+            continue
+        if query.state and event["state"] and event["state"] != query.state.upper():
+            continue
+        for page in range(1, max(1, query.max_pages) + 1):
+            pause()
+            url = (f"{BASE}/{section}/auctions/{event['code']}/page{page}/P"
+                   f"?franchiseID={event['franchise']}&rowsPerPage={ROWS_PER_PAGE}")
+            page_html = _get(session, url)
+            page_lots = parse_lots_page(page_html, section, event)
+            if not page_lots and 'class="vehicle-item' in page_html:
+                raise AuctionSourceError("manheim: lot cards present but none parsed (layout changed?)")
+            for lot in page_lots:
+                if lot.source_id in seen or not matches_query(lot, query):
+                    continue
+                seen.add(lot.source_id)
+                lots.append(lot)
+            if not has_next_page(page_html):
+                break

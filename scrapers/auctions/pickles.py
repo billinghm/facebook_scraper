@@ -46,6 +46,9 @@ _MODEL_ALIASES = {
     "cx30": "CX-30", "bt50": "BT-50",
     "gtr": "GT-R", "370z": "370Z", "350z": "350Z", "200sx": "200SX",
     "gt86": "86", "toyota86": "86", "gr86": "GR86",
+    # Pickles files every generation under plain "Skyline"; "R33 Skyline" finds nothing.
+    "skyline": "Skyline", "r31skyline": "Skyline", "r32skyline": "Skyline",
+    "r33skyline": "Skyline", "r34skyline": "Skyline",
 }
 
 

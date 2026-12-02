@@ -457,6 +457,40 @@ attempts), so one catch-up run after a long outage covers everything.
    digest is written to `instance/outbox/` as `.html` and `.txt`, and counted as
    delivered so it is not re-sent later.
 
+### The fixer report at auction, the overflow model, and the Skyline/MX-5 watch
+
+`fb-report-fixers` also judges **QLD auction lots** from all four houses, salvage
+and clean (Manheim's passenger catalogue is fetched too), ending soonest first,
+statutory write-offs excluded. An auction has no asking price, so the model gives
+resale and repair figures and the code works out a **max bid** (leaves
+`FIXER_AUCTION_TARGET_PROFIT` at the expected figures) and a **break-even bid**
+(worst case), both net of `AUCTION_BUYER_PREMIUM_PCT` fees. They go in the email's
+"At auction" section, ranked by headroom over the public price.
+
+What each house shows publicly, and so what the price evidence can be:
+
+| House | Live price | After it closes |
+|---|---|---|
+| Pickles | none (bids are never public; sometimes a starting bid) | nothing: the lot leaves the index |
+| Manheim | starting bid only | nothing |
+| Grays | current bid, reserve met or not | just "Closed": the **last bid seen** is recorded (`AuctionSale.outcome = last_bid`) as a lower bound |
+| Slattery | current bid | the real sale price (`slattery_sold`) |
+
+Every prospect, Facebook or auction, is shown Marketplace asking prices, Marketplace
+**confirmed-sold** listings (last asking price), Slattery sold prices and Grays
+last bids. Only Marketplace asking prices set the resale estimate; the rest are context.
+
+**Overflow:** the first `FIXER_MAX_PER_RUN` Facebook prospects and
+`FIXER_AUCTION_MAX_PER_RUN` auction lots use the primary model. If more are
+waiting, up to `FIXER_OVERFLOW_MAX_PER_RUN` / `FIXER_AUCTION_OVERFLOW_MAX_PER_RUN`
+more run on `FIXER_OVERFLOW_MODEL` (Sonnet), so a backlog is cleared instead of
+left behind. The email marks those "backlog overflow". A usage limit still pauses everything.
+
+**Watch:** every live Skyline or MX-5 at any house, anywhere in Australia, is
+listed once under "Interesting at auction" (no CLI call). `fb-auctions` searches
+plain "Nissan Skyline" and "Mazda MX-5" nationwide (`WATCH_MODELS` in
+`scrapers/auctions/ingest.py`) unless an enabled car model already covers them.
+
 ### When Claude runs out of usage (or is logged out)
 
 The reports classify each failed CLI call (`analysis/claude_cli.py`). A **usage

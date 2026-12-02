@@ -41,6 +41,7 @@ Everything needs an active Flask application context (it uses ``db.session``).
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import re
 import statistics
@@ -1255,6 +1256,56 @@ def auction_sold_line(summary: dict | None) -> str | None:
     if summary.get("passed_in"):
         parts.append(f"{summary['passed_in']} passed in")
     return "; ".join(parts)
+
+
+def auction_last_bid_summary(make, model, year=None, window: int = 2) -> dict:
+    """The last bid seen before close on lots of this car at auction houses that
+    show bids but not sale prices (today Grays; see scrapers/auctions/last_bids).
+    LOWER BOUNDS, not sales: split into reserve met (it probably sold at or
+    above this) and reserve not met / unknown (it may have been passed in).
+    Report-only, like :func:`auction_sold_summary`. Never raises."""
+    out = {"n": 0, "sources": [], "reserve_met": _sale_block([]),
+           "reserve_not_met": _sale_block([])}
+    try:
+        make_key, model_key = normalise_query(make, model)
+        if not make_key or not model_key:
+            return out
+        query = AuctionSale.query.filter(AuctionSale.make_key == make_key,
+                                         AuctionSale.outcome == "last_bid",
+                                         AuctionSale.sold_price.isnot(None))
+        if year is not None:
+            year_i = int(year)
+            query = query.filter(AuctionSale.year.isnot(None),
+                                 AuctionSale.year.between(year_i - window, year_i + window))
+        rows = [r for r in query.all()
+                if r.model_tokens and model_matches(r.model_tokens.split(), model_key)]
+        met, other = [], []
+        for r in rows:
+            try:
+                reserve = (json.loads(r.raw_json or "{}") or {}).get("reserve")
+            except (TypeError, ValueError, AttributeError):
+                reserve = None
+            (met if reserve == "met" else other).append(float(r.sold_price))
+        out.update(n=len(rows), sources=sorted({r.source for r in rows}),
+                   reserve_met=_sale_block(met), reserve_not_met=_sale_block(other))
+    except Exception:
+        logger.exception("auction_last_bid_summary failed for %r %r %r", make, model, year)
+    return out
+
+
+def auction_last_bid_line(summary: dict | None) -> str | None:
+    """One line for a prompt or digest, or None when there is nothing."""
+    if not summary or not summary.get("n"):
+        return None
+    parts = []
+    for label, key in (("reserve met, so it probably sold at or above", "reserve_met"),
+                       ("reserve NOT met, may have been passed in", "reserve_not_met")):
+        b = summary[key]
+        if b["n"]:
+            parts.append(f"{b['n']} {label}: median last bid ${b['median']:,} "
+                         f"(range ${b['min']:,}-${b['max']:,})")
+    src = "/".join(s.capitalize() for s in summary.get("sources") or []) or "auction"
+    return f"{src} last bids seen before close (lower bounds, not sale prices): " + "; ".join(parts)
 
 
 # ── Comparables on demand ─────────────────────────────────────────────────────

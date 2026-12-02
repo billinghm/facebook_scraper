@@ -329,7 +329,9 @@ class Job(Base):
                 mock.patch.object(fixers, "get_comps", return_value=est), \
                 mock.patch.object(claude_cli, "analyse", fake), \
                 mock.patch.object(fixers.detail, "fetch_detail", fetch), \
-                mock.patch.dict(os.environ, {"FIXER_MAX_PER_RUN": "2"}):
+                mock.patch.dict(os.environ, {"FIXER_MAX_PER_RUN": "2",
+                                             "FIXER_OVERFLOW_MAX_PER_RUN": "0",
+                                             "FIXER_AUCTION_OVERFLOW_MAX_PER_RUN": "0"}):
             return fixers.main(), calls
 
     def test_cap_ranking_email_and_second_run(self):

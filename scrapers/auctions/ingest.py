@@ -173,18 +173,38 @@ class PlannedQuery:
     priority: int = 1
 
 
+# Cars the owner wants to see at ANY auction, nationwide, whatever the taxonomy
+# says: the fixer report's "interesting at auction" section lists every one.
+# Searched by the plain model name so every generation is caught: the taxonomy's
+# "R33 Skyline" finds nothing at Pickles, whose model is just "Skyline".
+WATCH_MODELS = (("Nissan", "Skyline"), ("Mazda", "MX-5"))
+
+
+def _compact(text: str | None) -> str:
+    return re.sub(r"[^a-z0-9]", "", (text or "").lower())
+
+
 def build_plan(sources: list[str] | None = None, pages: int | None = None) -> list[PlannedQuery]:
-    """Every (source, query) the taxonomy asks for. Requires an app context."""
+    """Every (source, query) the taxonomy asks for, plus the WATCH_MODELS.
+    Requires an app context."""
     sources = enabled_sources() if sources is None else sources
     pages = auction_max_pages() if pages is None else pages
 
     base: list[tuple[str, str, AuctionQuery, int]] = []
+    covered = set()
     for model in CarModel.query.filter_by(enabled=True).all():
         if model.brand is None:
             continue
+        covered.add((_compact(model.brand.name), _compact(model.name)))
         base.append((f"model:{model.id}", model.display_name,
                      AuctionQuery(make=model.brand.name, model=model.name,
                                   max_pages=pages), model.priority or 1))
+    for make, model_name in WATCH_MODELS:
+        if (_compact(make), _compact(model_name)) in covered:
+            continue                      # an enabled model already searches exactly this
+        base.append((f"watch:{_compact(make)}-{_compact(model_name)}",
+                     f"{make} {model_name} (watch)",
+                     AuctionQuery(make=make, model=model_name, max_pages=pages), 1))
     for cat in SearchCategory.query.filter_by(enabled=True).all():
         # National categories have no state to narrow by, and "everything for
         # sale at auction" is not a query: only local hunts are planned.

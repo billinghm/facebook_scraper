@@ -209,6 +209,16 @@ class FetchTests(unittest.TestCase):
         ids = [l.source_id for l in lots]
         self.assertEqual(len(ids), len(set(ids)))
 
+    def test_both_catalogues_fetched_and_a_broken_one_costs_only_itself(self):
+        # The default routes serve no passenger catalogue (404): the damaged
+        # lots still come back, and the passenger catalogue was asked for.
+        with self.assertLogs("facebook_scraper", level="WARNING") as logs:
+            lots, session, _ = self.run_fetch(AuctionQuery(max_pages=1))
+        self.assertTrue(lots)
+        self.assertTrue(any("/passenger-vehicles/auction-catalogue" in u for u in session.urls))
+        self.assertIn("passenger-vehicles section failed", logs.output[0])
+        # (Every catalogue down still raises: test_http_failure_raises.)
+
     def test_http_failure_raises(self):
         for routes in ({"/auction-catalogue": FakeResponse(status=503)},
                        {"/auction-catalogue": ConnectionError("down")},
