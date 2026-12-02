@@ -314,9 +314,16 @@ def is_placeholder_price(amount: float | None) -> bool:
     if amount != int(amount):
         return False
     digits = str(int(amount))
+    if digits == "999":          # also a genuine price; the fixer report's model decides
+        return False
     if len(digits) >= 3 and len(set(digits)) == 1:            # 111, 5555, 99999
         return True
-    if len(digits) >= 3 and "123456789".startswith(digits):    # 123, 1234, 12345
+    # 1..n in any order: 123, 1234, 12345, and the dodges 1243, 4321.
+    if len(digits) >= 3 and "".join(sorted(digits)) == "123456789"[:len(digits)]:
+        return True
+    # A run from anywhere, up or down: 3456, 5678, 8765. Four digits or more,
+    # since $567 or $789 could be meant.
+    if len(digits) >= 4 and (digits in "123456789" or digits in "987654321"):
         return True
     return False
 

@@ -143,6 +143,7 @@ class Shape(Base):
         self.add("dear", price_amount=9000.0)
         self.add("cheap", price_amount=100.0)
         self.add("placeholder", price_amount=1234.0, price_is_placeholder=True)
+        self.add("unflagged_fake", price_amount=1243.0)    # the matcher hasn't run yet
         self.add("part", is_part=True)
         self.add("bike", fb_category_id="999")
         self.add("nsw", location_state="NSW")
@@ -407,11 +408,73 @@ class Job(Base):
             self.assertEqual(fixers.recheck_shortlist()["gone"], 0)
         self.assertTrue(db.session.get(Listing, "live").is_active)
 
+    def test_a_price_changed_to_a_fake_one_leaves_the_email(self):
+        for fb, notified in (("old", utcnow()), ("unsent", None), ("real", utcnow())):
+            self.add(fb, f"2005 Toyota Camry {fb}", price_amount=1500.0)
+            db.session.add(ListingAnalysis(listing_id=fb, kind=fixers.KIND, status="ok",
+                                           is_match=True, score=50.0, notified_at=notified,
+                                           result_json=json.dumps(analysis()["data"])))
+        db.session.commit()
+        fake = {"old": 1234.0, "unsent": 1243.0, "real": 1500.0}
+        with mock.patch.object(fixers.detail, "fetch_detail",
+                               lambda fb: ({"is_sold": False, "price_amount": fake[fb]}, False)):
+            fixers.recheck_shortlist()
+        self.assertTrue(db.session.get(Listing, "old").price_is_placeholder)
+        self.assertEqual(fixers.notify_pending()["new"], 0)
+        self.assertIsNone(ListingAnalysis.query.filter_by(listing_id="unsent").one().notified_at)
+
+        # The seller puts the real price back: it is emailed then, and the one
+        # still on a fake price is not listed as available.
+        fake["unsent"] = 1800.0
+        with mock.patch.object(fixers.detail, "fetch_detail",
+                               lambda fb: ({"is_sold": False, "price_amount": fake[fb]}, False)):
+            fixers.recheck_shortlist()
+        mail = fixers.notify_pending()
+        self.assertEqual((mail["new"], mail["still"]), (1, 1))
+
+    def test_low_scores_are_never_emailed(self):
+        for fb, score, notified in (("at", 30.0, None), ("under", 29.9, None),
+                                    ("old_low", 20.0, utcnow()), ("old_ok", 45.0, utcnow())):
+            self.add(fb)
+            db.session.add(ListingAnalysis(listing_id=fb, kind=fixers.KIND, status="ok",
+                                           is_match=True, score=score, notified_at=notified,
+                                           result_json=json.dumps(analysis()["data"])))
+        db.session.commit()
+        with mock.patch.object(fixers.detail, "fetch_detail", lambda fb: ({}, False)):
+            self.assertEqual(fixers.recheck_shortlist()["checked"], 2)
+        mail = fixers.notify_pending()
+        self.assertEqual((mail["new"], mail["still"]), (1, 1))
+        self.assertIsNone(ListingAnalysis.query.filter_by(listing_id="under").one().notified_at)
+        with mock.patch.dict(os.environ, {"FIXER_MIN_SCORE": "10"}):
+            self.assertEqual(fixers.notify_pending()["new"], 1)
+
+    def test_the_model_judges_dummy_prices_and_unsure_is_included(self):
+        for fb, price in (("dummy", 999.0), ("unsure", 1000.0)):
+            self.add(fb, f"2005 Toyota Camry {fb}", price_amount=price)
+        stats, calls = self.run_job([analysis(dummy_price="dummy", dummy_price_reason="swap ad"),
+                                     analysis(dummy_price="unsure", dummy_price_reason="odd and low")])
+        self.assertIn("dummy_price", calls[0])
+        self.assertEqual((stats["analysed"], stats["emailed_new"]), (2, 1))
+        text = next(open(os.path.join(self.outbox, f), encoding="utf-8").read()
+                    for f in os.listdir(self.outbox) if f.endswith(".txt"))
+        self.assertIn("Camry unsure", text)
+        self.assertIn("may not be the real price: odd and low", text)
+        self.assertNotIn("Camry dummy", text)
+        # Not judged again at the same price; judged again once it changes.
+        self.assertEqual(fixers.find_candidates(), [])
+        db.session.get(Listing, "dummy").price_amount = 3500.0
+        db.session.commit()
+        self.assertEqual([l.fb_id for l in fixers.find_candidates()], ["dummy"])
+
+    def test_auction_lots_are_not_asked_about_a_price(self):
+        self.assertNotIn("dummy_price", fixers.SCHEMA["properties"])
+        self.assertIn("dummy_price", fixers.FB_SCHEMA["required"])
+
     def test_recheck_cap(self):
         for i in range(5):
             self.add(f"l{i}")
             db.session.add(ListingAnalysis(listing_id=f"l{i}", kind=fixers.KIND, status="ok",
-                                           is_match=True, notified_at=utcnow()))
+                                           is_match=True, score=50.0, notified_at=utcnow()))
         db.session.commit()
         with mock.patch.dict(os.environ, {"FIXER_RECHECK_MAX": "2"}), \
                 mock.patch.object(fixers.detail, "fetch_detail", lambda fb: ({}, False)):

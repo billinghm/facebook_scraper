@@ -30,6 +30,7 @@ from datetime import timedelta
 
 from ..db_instance import db
 from ..logging_setup import logger
+from ..matcher import is_placeholder_price
 from ..models import (SOURCE_FACEBOOK, VEHICLE_CATEGORY_ID, Listing, ListingAnalysis,
                       PriceHistory, SearchCategory, is_token_auction_price, utcnow)
 from ..notify import mailer
@@ -83,6 +84,7 @@ VERDICTS = ["strong_buy", "consider", "pass"]
 DIFFICULTY = ["diy", "needs_tools", "workshop"]
 RISK = ["low", "medium", "high"]
 CONFIDENCE = ["high", "medium", "low"]
+DUMMY_PRICE = ["genuine", "unsure", "dummy"]
 
 _NUM = {"type": "number"}
 _STR = {"type": "string"}
@@ -113,6 +115,14 @@ SCHEMA = {
                  "confidence"],
     "additionalProperties": False,
 }
+# A Facebook car has an asking price that may not be real; an auction lot has none.
+FB_SCHEMA = {
+    **SCHEMA,
+    "properties": {**SCHEMA["properties"],
+                   "dummy_price": {"type": "string", "enum": DUMMY_PRICE},
+                   "dummy_price_reason": _STR},
+    "required": [*SCHEMA["required"], "dummy_price", "dummy_price_reason"],
+}
 
 
 # ── Knobs (read at call time) ─────────────────────────────────────────────────
@@ -125,6 +135,15 @@ def _env_int(name: str, default: int) -> int:
 
 def max_price() -> int:
     return _env_int("FIXER_MAX_PRICE", 6000)
+
+
+def min_score() -> float:
+    """Marketplace prospects scoring below this are never emailed. Auction lots
+    are not affected."""
+    try:
+        return float(os.environ.get("FIXER_MIN_SCORE", 30))
+    except (TypeError, ValueError):
+        return 30.0
 
 
 def max_per_run() -> int:
@@ -183,13 +202,15 @@ def target_profit() -> int:
 
 def auction_max_known_price() -> int:
     """A lot whose public bid is already above this is not a fixer."""
-    return _env_int("FIXER_AUCTION_MAX_PRICE", 20000)
+    return _env_int("FIXER_AUCTION_MAX_PRICE", 10000)
 
 
 def auction_max_resale() -> int:
-    """A lot whose Marketplace comparables put it above this once fixed is not
-    a fixer buy (it hammers out of reach). Lots with no comparables still count."""
-    return _env_int("FIXER_AUCTION_MAX_RESALE", 25000)
+    """A lot worth more than this once fixed is not a fixer buy (it hammers out
+    of reach): by Marketplace comparables before analysis (lots with none still
+    count), and by the model's own resale figure after it. Skylines and salvage
+    lots are exempt (see :func:`resale_cap_exempt`)."""
+    return _env_int("FIXER_AUCTION_MAX_RESALE", 10000)
 
 
 def run_interval() -> timedelta:
@@ -232,6 +253,13 @@ def is_prospect_shape(listing: Listing) -> bool:
     return not (NOT_A_CAR_RE.search(text) or WRECKING_RE.search(text))
 
 
+def has_fake_price(listing: Listing) -> bool:
+    """A Facebook price typed to mean "make an offer" ($1,234, $1,111, $1,243):
+    not what the car costs, so no margin or score built on it means anything.
+    The number is checked as well as the flag, which only the matcher rebuilds."""
+    return bool(listing.price_is_placeholder) or is_placeholder_price(listing.price_amount)
+
+
 def pre_score(listing: Listing, now=None) -> float:
     """Cheap ranking to choose which candidates earn a CLI call (0-100).
 
@@ -258,6 +286,21 @@ def pre_score(listing: Listing, now=None) -> float:
     if listing.price_amount is not None and cap > MIN_PRICE:
         score += 40 * max(0.0, min(1.0, (cap - listing.price_amount) / (cap - MIN_PRICE)))
     return score
+
+
+def is_dummy_price(data: dict) -> bool:
+    """The model is confident the asking price is not real. "unsure" is not
+    enough: a car is better shown than lost."""
+    return isinstance(data, dict) and data.get("dummy_price") == "dummy"
+
+
+def price_since_changed(row: ListingAnalysis | None, listing: Listing) -> bool:
+    """A car dropped for a dummy price that now shows a different one: the
+    judgement was about the old number, so look again."""
+    if row is None or row.status != "ok" or not is_dummy_price(row.result):
+        return False
+    judged = (row.result.get("_computed") or {}).get("price")
+    return judged is not None and judged != listing.price_amount
 
 
 def needs_analysis(row: ListingAnalysis | None) -> bool:
@@ -293,7 +336,9 @@ def find_candidates() -> list[Listing]:
             .all())
     analyses = {a.listing_id: a for a in ListingAnalysis.query.filter_by(kind=KIND).all()}
     now = utcnow()
-    keep = [l for l in rows if is_prospect_shape(l) and needs_analysis(analyses.get(l.fb_id))]
+    keep = [l for l in rows if not has_fake_price(l) and is_prospect_shape(l)
+            and (needs_analysis(analyses.get(l.fb_id))
+                 or price_since_changed(analyses.get(l.fb_id), l))]
     keep.sort(key=lambda l: (-pre_score(l, now), l.price_amount or 0))
     return keep
 
@@ -340,6 +385,22 @@ def is_statutory(listing: Listing) -> bool:
         str(x or "") for x in (listing.wovr, listing.damage, listing.title))))
 
 
+def is_salvage(listing: Listing) -> bool:
+    """A damaged, written-off or non-driving lot (or one in Manheim's damaged
+    catalogue). Its value once fixed depends on repairs nobody can see, so the
+    resale cap does not apply; the bid cap still does."""
+    if (listing.damage or "").strip() or (listing.wovr or "").strip():
+        return True
+    if listing.driveable is False:
+        return True
+    return "/damaged-vehicles/" in (listing.url or "")
+
+
+def resale_cap_exempt(listing: Listing) -> bool:
+    """Skylines and salvage lots are emailed whatever they would resell for."""
+    return watch_label(listing) == "Skyline" or is_salvage(listing)
+
+
 def is_auction_prospect(listing: Listing, now=None) -> bool:
     """A whole car, salvage or not, worth a CLI call: a car make, a year, no
     bike/boat or parts-only wording, not a statutory write-off, ending late
@@ -353,7 +414,8 @@ def is_auction_prospect(listing: Listing, now=None) -> bool:
     if listing.auction_end is not None and listing.auction_end <= now + AUCTION_MIN_LEAD:
         return False
     price, _ = reference_price(listing)
-    return price is None or price <= auction_max_known_price()
+    return (price is None or price <= auction_max_known_price()
+            or watch_label(listing) == "Skyline")
 
 
 def find_auction_candidates() -> list[Listing]:
@@ -411,8 +473,16 @@ def _resale_lookup():
     return lookup
 
 
+def resale_over_cap(row: ListingAnalysis) -> bool:
+    """The model's resale estimate (midpoint) for this lot is past the cap."""
+    if resale_cap_exempt(row.listing):
+        return False
+    lo, hi = _num(row.result.get("resale_low")), _num(row.result.get("resale_high"))
+    return None not in (lo, hi) and (lo + hi) / 2 > auction_max_resale()
+
+
 def _too_valuable(listing: Listing, lookup) -> bool:
-    if lookup is None:
+    if lookup is None or resale_cap_exempt(listing):
         return False
     median = lookup(listing)
     return median is not None and median > auction_max_resale()
@@ -637,6 +707,7 @@ WHAT TO DO:
 5. Look for too-good-to-be-true signals and put them in trust_flags: a new seller account with no ratings and a price well below comparables; placeholder odometer readings (1,234 / 99,999 / 123,456 and the like); "more description in the last photo" or other attempts to move details off the text; a car that looks parked long-term outside (weathering, moss, flat tyres); stock or mismatched photos; a seller asking you to move off Facebook or pay first.
 6. Note any write-off or WOVI (written-off vehicle register) implications if mentioned; a statutory write-off can never be re-registered. Put other concerns in red_flags.
 7. Give a verdict: strong_buy (clear profit with manageable risk), consider (possible, with caveats) or pass. Keep "summary" to two sentences for the buyer.
+8. Judge whether the asking price is a DUMMY: a token typed to mean "make an offer", a swap ad's filler, a deposit or weekly figure, or a number the ad contradicts. Weigh it against what this car is worth in its ACTUAL condition and what the ad says. Cheap is NOT dummy: a faulty, unregistered or urgent car really can be cheap, and $999 can be a genuine price. Set dummy_price to "dummy" only when you are confident, "genuine" when the price fits, and "unsure" for anything between (an unsure car is still shown to the buyer, so do not guess "dummy"). Give the reason in one sentence in dummy_price_reason.
 
 {comps_block(est, listing)}
 {auction_block(auction, last_bids)}
@@ -717,8 +788,10 @@ def computed_margin(data: dict, price: float | None) -> tuple[float | None, floa
 
 
 def compute_is_match(data: dict) -> bool:
-    """On the shortlist unless the model says to pass."""
-    return isinstance(data, dict) and data.get("verdict") in ("strong_buy", "consider")
+    """On the shortlist unless the model says to pass, or is confident the
+    asking price is a dummy."""
+    return (isinstance(data, dict) and data.get("verdict") in ("strong_buy", "consider")
+            and not is_dummy_price(data))
 
 
 def compute_score(data: dict, price: float | None = None) -> float:
@@ -857,6 +930,7 @@ def record_analysis(listing: Listing, outcome: dict, photos_used: int,
             data["_computed"]["ref_price"], data["_computed"]["ref_kind"] = ref_price, ref_kind
             row.score = compute_auction_score(data, ceiling, ref_price)
         else:
+            data["_computed"]["price"] = listing.price_amount
             row.score = compute_score(data, listing.price_amount)
         row.status = "ok"
         row.result_json = json.dumps(data, separators=(",", ":"))
@@ -884,6 +958,7 @@ def recheck_shortlist() -> dict:
     rows = (Listing.query.join(ListingAnalysis, ListingAnalysis.listing_id == Listing.fb_id)
             .filter(ListingAnalysis.kind == KIND, ListingAnalysis.status == "ok",
                     ListingAnalysis.is_match.is_(True),
+                    ListingAnalysis.score >= min_score(),     # the rest are never emailed
                     Listing.source == SOURCE_FACEBOOK,
                     Listing.is_active.is_(True), Listing.is_sold.is_(False))
             .order_by(db.func.coalesce(Listing.last_checked_at, Listing.detail_fetched_at).asc())
@@ -904,6 +979,7 @@ def recheck_shortlist() -> dict:
             price = parsed.get("price_amount")
             if price is not None and price != listing.price_amount:
                 listing.price_amount = price
+                listing.price_is_placeholder = is_placeholder_price(price)
                 if parsed.get("formatted_price"):
                     listing.formatted_price = parsed["formatted_price"]
                 db.session.add(PriceHistory(listing_id=listing.fb_id, seen_at=now,
@@ -982,6 +1058,9 @@ def _prospect_item(row: ListingAnalysis) -> tuple[str, str]:
               ("Repair cost", _range(d.get("repair_cost_low"), d.get("repair_cost_high"))),
               ("Resale", f"{_range(d.get('resale_low'), d.get('resale_high'))} ({basis_txt})"),
               *_evidence_facts(comp)]
+    if not is_auction and d.get("dummy_price") == "unsure":
+        facts.append(("Price check", "may not be the real price: "
+                      + (d.get("dummy_price_reason") or "the model was unsure")))
     if not is_auction:
         facts.append(("Margin", _range(comp.get("margin_low"), comp.get("margin_high"))))
     facts += [("Hidden damage risk", d.get("hidden_damage_risk") or "unknown"),
@@ -1103,24 +1182,29 @@ def notify_pending() -> dict:
     Sent only when there is something NEW: re-mailing an unchanged shortlist
     every six hours would train the owner to ignore it. ``notified_at`` is set
     only when the mailer reports a real send or a dry-run write. An auction lot
-    that closed before it could be emailed is simply never sent.
+    that closed before it could be emailed is simply never sent. A Facebook car
+    whose price is now a fake one is left out of both lists, unsent, until the
+    seller shows a real price. Nor is one scoring under FIXER_MIN_SCORE.
     """
     def pending(kind):
         return (ListingAnalysis.query.join(Listing, Listing.fb_id == ListingAnalysis.listing_id)
                 .filter(ListingAnalysis.kind == kind, ListingAnalysis.status == "ok",
                         ListingAnalysis.is_match.is_(True)))
 
-    live = pending(KIND).filter(Listing.is_active.is_(True), Listing.is_sold.is_(False))
-    new = live.filter(ListingAnalysis.notified_at.is_(None)).order_by(
-        ListingAnalysis.score.desc()).all()
-    auction_new = (pending(AUCTION_KIND).filter(_live_lot(), ListingAnalysis.notified_at.is_(None))
-                   .order_by(ListingAnalysis.score.desc()).all())
+    live = pending(KIND).filter(Listing.is_active.is_(True), Listing.is_sold.is_(False),
+                                ListingAnalysis.score >= min_score())
+    new = [r for r in live.filter(ListingAnalysis.notified_at.is_(None)).order_by(
+        ListingAnalysis.score.desc()).all() if not has_fake_price(r.listing)]
+    auction_new = [r for r in pending(AUCTION_KIND)
+                   .filter(_live_lot(), ListingAnalysis.notified_at.is_(None))
+                   .order_by(ListingAnalysis.score.desc()).all() if not resale_over_cap(r)]
     watch_new = (pending(WATCH_KIND).filter(_live_lot(), ListingAnalysis.notified_at.is_(None))
                  .order_by(Listing.auction_end.asc()).all())
     if not (new or auction_new or watch_new):
         return {"new": 0, "auction": 0, "watch": 0, "emailed": False, "paths": {}, "error": None}
-    still = (live.filter(ListingAnalysis.notified_at.isnot(None))
-             .order_by(ListingAnalysis.score.desc()).limit(STILL_AVAILABLE_SHOWN).all())
+    still = [r for r in live.filter(ListingAnalysis.notified_at.isnot(None))
+             .order_by(ListingAnalysis.score.desc()).all()
+             if not has_fake_price(r.listing)][:STILL_AVAILABLE_SHOWN]
 
     subject, body_html, body_text = build_digest(new, still, auction_new, watch_new)
     outcome = mailer.send(subject, body_html, body_text)
@@ -1172,7 +1256,7 @@ def _analyse_facebook(candidates: list[Listing], stats: dict) -> bool:
         last_bids = get_last_bids(listing)
         model = model_for(done, primary)
         outcome = claude_cli.analyse(build_prompt(listing, est, auction, last_bids), photos,
-                                     SCHEMA, model=model)
+                                     FB_SCHEMA, model=model)
         stats["cost_usd"] += outcome.get("cost_usd") or 0.0
         # A usage limit / logged-out CLI / overload is not this listing's fault:
         # leave its row untouched (no attempt, no error) and stop the run.
@@ -1202,11 +1286,16 @@ def _analyse_auctions(candidates: list[Listing], stats: dict) -> bool:
         done = a["analysed"] + a["errors"]
         if done >= cap:
             break
+        # Comparables searched for just now can show a lot is out of reach that
+        # the candidate filter had no data on: find out before paying for a call.
+        est = get_comps(listing)
+        if _too_valuable(listing, lambda _: (est or {}).get("median")):
+            a["skipped"] += 1
+            continue
         photos = galleries.prepare_photos(listing, max_photos())
         if not listing.is_active:
             a["skipped"] += 1
             continue
-        est = get_comps(listing)
         auction = get_auction_sold(listing)
         last_bids = get_last_bids(listing)
         model = model_for(done, primary)

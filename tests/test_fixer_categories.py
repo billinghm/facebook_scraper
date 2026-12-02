@@ -65,9 +65,11 @@ def listing(fb_id, title, price, city, **extra):
 
 class PureFunctions(unittest.TestCase):
     def test_placeholder_prices(self):
-        for amount in (0, 1, 5, 19, 111, 1111, 1234, 12345, 123456, 999999, 10_000_000):
+        for amount in (0, 1, 5, 19, 111, 1111, 1234, 12345, 123456, 999999, 10_000_000,
+                       321, 1243, 4321, 12453, 3456, 5678, 8765):
             self.assertTrue(is_placeholder_price(amount), amount)
-        for amount in (20, 300, 1000, 1230, 1250, 2500, 4990, 12500, 55000, 1500.5):
+        for amount in (20, 300, 1000, 1230, 1250, 2500, 4990, 12500, 55000, 1500.5,
+                       999, 567, 789, 1222, 1433, 2340, 3210):
             self.assertFalse(is_placeholder_price(amount), amount)
         self.assertFalse(is_placeholder_price(None))
 

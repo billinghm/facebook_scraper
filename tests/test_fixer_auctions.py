@@ -104,6 +104,28 @@ class Backlog(Base):
         self.assertEqual(make_lookup.call_count, 1)          # one pool load, not one per lot
 
 
+    def test_a_skyline_is_exempt_from_the_caps(self):
+        lot(self, "grays-r34", title="1999 Nissan Skyline", make="Nissan", model="Skyline",
+            year=1999, price_kind="current_bid", price_amount=35000.0)
+        lot(self, "grays-camry", price_kind="current_bid", price_amount=12000.0)
+        with mock.patch.object(fixers, "_resale_lookup", return_value=lambda l: 60000.0):
+            self.assertEqual([l.fb_id for l in fixers.find_auction_candidates()], ["grays-r34"])
+
+    def test_salvage_is_exempt_from_the_resale_cap_but_not_the_bid_cap(self):
+        lot(self, "pickles-wovr", source="pickles", wovr="Repairable Write-Off")
+        lot(self, "pickles-dmg", source="pickles", damage="Impact")
+        lot(self, "pickles-dead", source="pickles", driveable=False)
+        lot(self, "manheim-dmg", source="manheim",
+            url="https://www.manheim.com.au/damaged-vehicles/1/2012-toyota-camry")
+        lot(self, "manheim-clean", source="manheim",
+            url="https://www.manheim.com.au/passenger-vehicles/2/2012-toyota-camry")
+        lot(self, "pickles-dear", source="pickles", damage="Impact",
+            price_kind="current_bid", price_amount=12000.0)
+        with mock.patch.object(fixers, "_resale_lookup", return_value=lambda l: 60000.0):
+            ids = {l.fb_id for l in fixers.find_auction_candidates()}
+        self.assertEqual(ids, {"pickles-wovr", "pickles-dmg", "pickles-dead", "manheim-dmg"})
+
+
 class BidCeiling(unittest.TestCase):
     def test_arithmetic(self):
         data = {"resale_low": 6000, "resale_high": 8000, "repair_cost_low": 500,
@@ -157,7 +179,7 @@ class Prompts(Base):
 
 
 class Job(Base):
-    def run_job(self, outcomes, env=None):
+    def run_job(self, outcomes, env=None, est=None):
         calls = []
 
         def fake(prompt, photos, schema, **kw):
@@ -170,7 +192,7 @@ class Job(Base):
         base_env.update(env or {})
         with mock.patch.object(galleries_mod, "enrich", return_value=True), \
                 mock.patch.object(galleries_mod, "prepare_photos", return_value=[]), \
-                mock.patch.object(fixers, "get_comps", return_value=None), \
+                mock.patch.object(fixers, "get_comps", return_value=est), \
                 mock.patch.object(claude_cli, "analyse", fake), \
                 mock.patch.object(fixers.detail, "fetch_detail",
                                   mock.Mock(return_value=({"is_sold": False}, False))), \
@@ -230,6 +252,32 @@ class Job(Base):
         self.assertIn("THERE IS NO ASKING PRICE", calls[1][0])
         self.assertEqual(stats["watch_added"], 0)
         self.assertEqual((stats["emailed_auction"], stats["emailed_watch"]), (0, 0))
+
+    def test_lots_the_model_values_over_the_cap_are_not_emailed(self):
+        now = utcnow()
+        for i, (fb, title) in enumerate((("manheim-lc", "2021 Toyota Landcruiser"),
+                                         ("manheim-ok", "2012 Toyota Camry"),
+                                         ("manheim-r33", "1996 Nissan Skyline"),
+                                         ("manheim-hilux", "2020 Toyota Hilux"))):
+            lot(self, fb, title=title, source="manheim", year=int(title[:4]),
+                auction_end=now + timedelta(days=i + 1),
+                wovr="Repairable Write-Off" if fb == "manheim-hilux" else None)
+        big = {**analysis(), "data": dict(analysis()["data"], resale_low=68000, resale_high=95000)}
+        stats, _ = self.run_job([big, analysis(), big, big],
+                                env={"FIXER_AUCTION_MAX_PER_RUN": "4"})
+        self.assertEqual(stats["emailed_auction"], 3)
+        text = next(open(os.path.join(self.outbox, f), encoding="utf-8").read()
+                    for f in os.listdir(self.outbox) if f.endswith(".txt"))
+        self.assertNotIn("Landcruiser", text)
+        self.assertIn("2012 Toyota Camry", text)
+        self.assertIn("1996 Nissan Skyline", text)
+        self.assertIn("2020 Toyota Hilux", text)                 # salvage: no resale cap
+
+    def test_fresh_comparables_over_the_cap_save_the_call(self):
+        lot(self, "manheim-lc", title="2021 Toyota Landcruiser", source="manheim")
+        stats, calls = self.run_job([], est={"n": 9, "median": 70000, "confidence": "high"})
+        self.assertEqual(calls, [])
+        self.assertEqual(stats["auction"]["skipped"], 1)
 
     def test_a_new_skyline_alone_sends_an_email(self):
         lot(self, "pickles-sky", source="pickles", title="1999 Nissan Skyline",

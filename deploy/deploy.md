@@ -467,6 +467,13 @@ resale and repair figures and the code works out a **max bid** (leaves
 (worst case), both net of `AUCTION_BUYER_PREMIUM_PCT` fees. They go in the email's
 "At auction" section, ranked by headroom over the public price.
 
+A lot worth more than `FIXER_AUCTION_MAX_RESALE` (10000) once fixed is dropped: before
+the CLI call when Marketplace comparables say so, and from the email when the model's
+own resale midpoint does. `FIXER_AUCTION_MAX_PRICE` (10000) drops one already bid past
+it. Skylines are exempt from both. Salvage lots (damage or write-off recorded, not
+driveable, or in Manheim's damaged catalogue) are exempt from the resale cap only: what
+they are worth once fixed can't be judged from the listing.
+
 What each house shows publicly, and so what the price evidence can be:
 
 | House | Live price | After it closes |
@@ -490,6 +497,10 @@ left behind. The email marks those "backlog overflow". A usage limit still pause
 listed once under "Interesting at auction" (no CLI call). `fb-auctions` searches
 plain "Nissan Skyline" and "Mazda MX-5" nationwide (`WATCH_MODELS` in
 `scrapers/auctions/ingest.py`) unless an enabled car model already covers them.
+
+**Marketplace Skylines** go in the MX-5 email instead: every new one in QLD, NSW and
+VIC (2005 or older, or no year given), listed once with no CLI call. The first run
+emails only those first seen in the last 3 days and records the rest as already sent.
 
 ### When Claude runs out of usage (or is logged out)
 
@@ -538,6 +549,7 @@ not money, it is **usage against the weekly limit**, so the caps matter:
 | `FIXER_MAX_PER_RUN` | 30 (unit pins 30) | CLI calls per fixer run (~20 min at the cap). Only the first runs hit it — the backlog. |
 | `FIXER_MAX_PHOTOS` | 10 | Photos per call. |
 | `FIXER_MAX_PRICE` | 6000 | Asking-price ceiling for fixer prospects. |
+| `FIXER_MIN_SCORE` | 30 | Marketplace prospects scoring below this are never emailed (auction lots unaffected). |
 | `FIXER_RECHECK_MAX` | 20 | Shortlisted cars re-fetched per run to confirm they are still for sale. |
 | `CLAUDE_ANALYSIS_MODEL` | `claude-opus-5-5` | Model for both reports. A smaller model uses less of the allowance. |
 
