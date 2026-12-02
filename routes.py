@@ -9,7 +9,8 @@ from .matcher import normalize, score_title
 from .models import (DEFAULT_CATEGORIES, DEFAULT_PART_TERMS, CarBrand, CarModel,
                      CategoryExclusion, CategoryPlace, CategoryTerm, FB_SCOPES, Listing,
                      ModelKeyword, PartTerm, SearchCategory, SearchLocation,
-                     SOURCE_LABELS, listing_categories, place_key)
+                     SOURCE_FACEBOOK, SOURCE_LABELS, listing_categories, place_key,
+                     utcnow)
 from .refresh import get_status, start_refresh
 from .scrapers.search import category_budget
 
@@ -152,9 +153,9 @@ def _listing_filters() -> dict:
         "year_max":  request.args.get("year_max", type=int),
         "km_max":    request.args.get("km_max", type=int),
         "state":     (request.args.get("state") or "").strip(),
-        # '' (all) | facebook | pickles | manheim | grays | slattery. Combines
-        # with every other filter; an unknown value is ignored, not an error.
-        "source":    (request.args.get("source") or "").strip().lower(),
+        # all | marketplace | auction, plus which auction houses (``site``,
+        # repeatable; none ticked = every house). See _channel_and_sites.
+        **_channel_and_sites(),
         # all | car | part — parts are kept and browsable, just separable.
         "kind":      request.args.get("kind") or "all",
         # Default to classified listings only. A search for "mx-5" drags back
@@ -164,6 +165,39 @@ def _listing_filters() -> dict:
         "status":    request.args.get("status") or "matched",
         "sort":      request.args.get("sort") or "newest",
     }
+
+
+# The auction houses, in display order: every source except Facebook.
+AUCTION_SITES = {k: v for k, v in SOURCE_LABELS.items() if k != SOURCE_FACEBOOK}
+
+
+def _channel_and_sites() -> dict:
+    """``channel`` (all | marketplace | auction) and ``sites`` (auction houses).
+
+    Sites narrow which auction houses are included and never hide Facebook on
+    their own: "all" + Pickles is Marketplace plus Pickles; "auction" + Pickles
+    is Pickles alone. The old single ``source`` parameter (bookmarks, older
+    links) still works: source=facebook is the Marketplace channel, an auction
+    house is that house alone. Unknown values are ignored, not errors."""
+    channel = request.args.get("channel") or "all"
+    if channel not in ("all", "marketplace", "auction"):
+        channel = "all"
+    sites = [s for s in dict.fromkeys(v.strip().lower() for v in request.args.getlist("site"))
+             if s in AUCTION_SITES]
+    legacy = (request.args.get("source") or "").strip().lower()
+    if legacy == SOURCE_FACEBOOK:
+        channel = "marketplace"
+    elif legacy in AUCTION_SITES:
+        channel, sites = "auction", [legacy]
+    return {"channel": channel, "sites": sites}
+
+
+def _auction_over():
+    """SQL: an auction lot whose end time has passed. Over the moment it ends,
+    not when the next auction fetch (every few hours) notices and marks it
+    inactive; matches ``Listing.auction_over``."""
+    return db.and_(Listing.source != SOURCE_FACEBOOK, Listing.auction_end.isnot(None),
+                   Listing.auction_end <= utcnow())
 
 
 def _listings_context() -> dict:
@@ -178,11 +212,14 @@ def _listings_context() -> dict:
                            .filter(listing_categories.c.listing_id == Listing.fb_id)
                            .exists())
         query = query.filter(db.or_(Listing.car_model_id.isnot(None), in_any_category),
-                             Listing.is_active.is_(True), Listing.is_sold.is_(False))
+                             Listing.is_active.is_(True), Listing.is_sold.is_(False),
+                             db.not_(_auction_over()))
     elif f["status"] == "active":
-        query = query.filter(Listing.is_active.is_(True), Listing.is_sold.is_(False))
+        query = query.filter(Listing.is_active.is_(True), Listing.is_sold.is_(False),
+                             db.not_(_auction_over()))
     elif f["status"] == "sold":
-        query = query.filter(db.or_(Listing.is_sold.is_(True), Listing.is_active.is_(False)))
+        query = query.filter(db.or_(Listing.is_sold.is_(True), Listing.is_active.is_(False),
+                                    _auction_over()))
     elif f["status"] == "unmatched":
         query = unassigned_filter(query)
 
@@ -208,8 +245,12 @@ def _listings_context() -> dict:
         query = query.filter(Listing.odometer_km <= f["km_max"])
     if f["state"]:
         query = query.filter(Listing.location_state == f["state"])
-    if f["source"] in SOURCE_LABELS:
-        query = query.filter(Listing.source == f["source"])
+    if f["channel"] == "marketplace":
+        query = query.filter(Listing.source == SOURCE_FACEBOOK)
+    elif f["channel"] == "auction":
+        query = query.filter(Listing.source.in_(f["sites"] or list(AUCTION_SITES)))
+    elif f["sites"]:
+        query = query.filter(Listing.source.in_([SOURCE_FACEBOOK, *f["sites"]]))
     if f["kind"] == "car":
         query = query.filter(Listing.is_part.is_(False))
     elif f["kind"] == "part":
@@ -235,7 +276,7 @@ def _listings_context() -> dict:
 
     return {
         "pagination": pagination, "filters": f, "states": states, "undated": undated,
-        "source_labels": SOURCE_LABELS,
+        "source_labels": SOURCE_LABELS, "auction_sites": AUCTION_SITES,
         "brands": CarBrand.query.order_by(CarBrand.name).all(),
         "models": (CarModel.query.options(joinedload(CarModel.brand))
                    .order_by(CarModel.name).all()),

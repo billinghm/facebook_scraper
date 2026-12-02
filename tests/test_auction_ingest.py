@@ -640,7 +640,7 @@ class Routes(Base):
         self.assertIn("Repairable write-off", page)
         self.assertIn("non-runner", page)
         self.assertIn('href="https://example.test/pickles/1"', page)
-        self.assertIn('<option value="manheim"', page)
+        self.assertIn('name="site" value="manheim"', page)       # the site tick-boxes
 
     def test_pagination_keeps_the_source(self):
         with mock.patch("facebook_scraper.routes.PER_PAGE", 1):
@@ -648,6 +648,60 @@ class Routes(Base):
             self.assertNotIn("source=pickles&amp;page", page)           # one page only
             page = self.get("status=all")
             self.assertIn("page=2", page)
+
+    def add_lot(self, fb_id, source, **kw):
+        row = Listing(fb_id=fb_id, source=source, title=f"2001 Mazda MX-5 {fb_id}",
+                      car_model_id=self.mx5.id, formatted_price="bid $900", price_amount=900.0,
+                      first_seen_at=utcnow(), is_active=True,
+                      auction_end=kw.pop("auction_end", utcnow() + timedelta(days=1)), **kw)
+        db.session.add(row)
+        db.session.commit()
+        return row
+
+    def test_channel_and_site_filters(self):
+        self.add_lot("grays-5", "grays")
+        self.add_lot("manheim-6", "manheim")
+        self.assertIn("4 listing", self.get())
+        self.assertIn("1 listing", self.get("channel=marketplace"))
+        self.assertIn("3 listing", self.get("channel=auction"))
+        self.assertIn("2 listing", self.get("channel=auction&site=pickles&site=grays"))
+        page = self.get("channel=auction&site=grays")
+        self.assertIn("1 listing", page)
+        self.assertIn("MX-5 grays-5", page)
+        # Sites alone narrow the auction houses but keep Marketplace.
+        self.assertIn("2 listing", self.get("site=manheim"))
+        self.assertIn("4 listing", self.get("channel=nonsense&site=nonsense"))
+        # The old single-source links still mean what they meant.
+        self.assertIn("1 listing", self.get("source=grays"))
+        self.assertIn("1 listing", self.get("source=facebook"))
+        page = self.get("channel=auction&site=grays")
+        self.assertRegex(page, r'value="auction"\s+selected')
+        self.assertRegex(page, r'value="grays"\s+checked')
+        self.assertNotRegex(page, r'value="pickles"\s+checked')
+
+    def test_a_lot_leaves_the_page_the_moment_it_ends(self):
+        # Still flagged active (the next auction fetch hasn't run), but over.
+        self.add_lot("grays-7", "grays", auction_end=utcnow() - timedelta(minutes=5))
+        self.add_lot("grays-8", "grays")
+        live = self.get("channel=auction&site=grays")
+        self.assertIn("1 listing", live)
+        self.assertNotIn("MX-5 grays-7", live)
+        self.assertIn("1 listing", self.get("channel=auction&site=grays&status=active"))
+        gone = self.get("channel=auction&site=grays&status=sold")
+        self.assertIn("MX-5 grays-7", gone)
+        self.assertIn("ENDED", gone)
+        self.assertTrue(db.session.get(Listing, "grays-7").auction_over)
+        self.assertFalse(db.session.get(Listing, "grays-8").auction_over)
+        self.assertFalse(db.session.get(Listing, "900").auction_over)      # Facebook
+
+    def test_pagination_keeps_channel_and_sites(self):
+        self.add_lot("grays-5", "grays")
+        self.add_lot("manheim-6", "manheim")
+        with mock.patch("facebook_scraper.routes.PER_PAGE", 1):
+            page = self.get("channel=auction&site=grays&site=manheim")
+        self.assertIn("channel=auction", page)
+        self.assertIn("site=grays&amp;site=manheim", page)
+        self.assertIn("page=2", page)
 
     def test_detail_page_for_an_auction_lot(self):
         page = self.client.get("/facebook/listing/pickles-1").get_data(as_text=True)

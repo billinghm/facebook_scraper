@@ -1228,6 +1228,13 @@ class Listing(db.Model):
         return None
 
     @property
+    def auction_over(self) -> bool:
+        """An auction lot whose end time has passed: over NOW, even before the
+        next auction fetch gets round to marking it inactive."""
+        return bool(self.is_auction and self.auction_end is not None
+                    and self.auction_end <= utcnow())
+
+    @property
     def auction_ends_in(self) -> str | None:
         """"ends in 2d 4h" / "ends in 35m" / "ended". Relative on purpose: the
         stored time is naive UTC and the viewer is not."""

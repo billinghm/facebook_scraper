@@ -70,13 +70,26 @@
                 </select>
             </div>
             <div class="col-6 col-md-2 col-xl-1">
-                <label class="form-label">Source</label>
-                <select class="form-select form-select-sm" name="source">
-                    <option value="">All</option>
-                    {% for key, label in source_labels.items() %}
-                        <option value="{{ key }}" {{ 'selected' if filters.source == key }}>{{ label }}</option>
-                    {% endfor %}
+                <label class="form-label">Listings</label>
+                <select class="form-select form-select-sm" name="channel">
+                    <option value="all"         {{ 'selected' if filters.channel == 'all' }}>All</option>
+                    <option value="marketplace" {{ 'selected' if filters.channel == 'marketplace' }}>Marketplace</option>
+                    <option value="auction"     {{ 'selected' if filters.channel == 'auction' }}>Auctions</option>
                 </select>
+            </div>
+            {# Which auction houses. None ticked = all of them. Ticking one never
+               hides Marketplace by itself: pick "Auctions" above for that. #}
+            <div class="col-12 col-md-4 col-xl-3">
+                <label class="form-label">Auction sites <span class="text-dim">(none = all)</span></label>
+                <div class="d-flex flex-wrap gap-2" style="min-height:31px;align-items:center;">
+                    {% for key, label in auction_sites.items() %}
+                        <label class="form-check form-check-inline m-0" style="font-size:.85rem;">
+                            <input class="form-check-input" type="checkbox" name="site" value="{{ key }}"
+                                   {{ 'checked' if key in filters.sites }}>
+                            {{ label }}
+                        </label>
+                    {% endfor %}
+                </div>
             </div>
             <div class="col-6 col-md-2 col-xl-1">
                 <label class="form-label">Type</label>
