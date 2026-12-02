@@ -2,7 +2,8 @@
 {{ url_for('facebook.home', page=page, q=filters.q or None, model_id=filters.model_id,
            price_min=filters.price_min, price_max=filters.price_max,
            year_min=filters.year_min, year_max=filters.year_max, km_max=filters.km_max,
-           state=filters.state or None, source=filters.source or None,
+           state=filters.state or None, channel=filters.channel,
+           site=filters.sites or None,
            status=filters.status, kind=filters.kind,
            category_id=filters.category_id, sort=filters.sort) }}
 {%- endmacro %}
@@ -70,7 +71,7 @@
                     <div style="height:180px;background:var(--bg-inset);display:flex;align-items:center;
                                 justify-content:center;color:var(--text-muted);"><i class="bi bi-image fs-3"></i></div>
                 {% endif %}
-                {% if l.is_sold or not l.is_active %}
+                {% if l.is_sold or not l.is_active or l.auction_over %}
                     <span class="band band-none" style="position:absolute;top:8px;left:8px;background:rgba(5,5,5,.75);color:#fff;">
                         {{ 'SOLD' if l.is_sold else ('ENDED' if l.is_auction else 'GONE') }}
                     </span>
