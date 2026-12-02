@@ -133,7 +133,11 @@ class Upsert(Base):
         self.assertEqual(row.location_state, "QLD")
         self.assertEqual([p.idx for p in row.photos], [0, 1])       # not duplicated
         self.assertEqual(len(row.price_history), 1)
-        self.assertEqual(len(adapter.queries), 2)
+        # Per run: the MX-5 model, plus the nationwide Skyline watch (the MX-5
+        # watch is skipped: the enabled MX-5 model already searches it).
+        self.assertEqual(len(adapter.queries), 4)
+        self.assertEqual(sorted({(q.make, q.model) for q in adapter.queries}),
+                         [("Mazda", "MX-5"), ("Nissan", "Skyline")])
 
     def test_price_history_follows_changes_only(self):
         adapter = self.install(FakeAdapter(lots=[lot("1", price=1200.0)]))
@@ -357,7 +361,7 @@ class Isolation(Base):
         self.assertEqual(stats["new"], 1)
         self.assertIsNotNone(db.session.get(Listing, "manheim-9"))
         self.assertEqual(len(broken.queries), 1)        # not hammered for the rest of the run
-        self.assertEqual(len(good.queries), 1)
+        self.assertEqual(len(good.queries), 2)          # MX-5 model + Skyline watch
         state = db.session.get(AuctionScanState, ("pickles", f"model:{self.mx5.id}"))
         self.assertEqual(state.last_error, "cloudflare")
 
@@ -396,7 +400,11 @@ class QueryPlan(Base):
         db.session.add(SearchCategory(name="National"))        # not local: not planned
         db.session.commit()
         plan = ingest.build_plan(["pickles", "grays"], pages=2)
-        self.assertEqual(len(plan), 4)
+        # Per source: the MX-5 model, the local category, the Skyline watch.
+        self.assertEqual(len(plan), 6)
+        watch = next(p for p in plan if p.key == "watch:nissan-skyline" and p.source == "grays")
+        self.assertEqual((watch.query.make, watch.query.model, watch.query.state),
+                         ("Nissan", "Skyline", None))
         model_q = next(p for p in plan if p.key == f"model:{self.mx5.id}" and p.source == "grays")
         self.assertEqual((model_q.query.make, model_q.query.model, model_q.query.state,
                           model_q.query.max_pages), ("Mazda", "MX-5", None, 2))

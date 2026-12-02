@@ -31,6 +31,7 @@ from .matcher import run_matching
 from .pricing import take_snapshot as run_price_snapshot
 from .scrapers.auctions.ingest import main as run_auctions, main_photos as run_auction_photos
 from .scrapers.auctions.slattery_sold import main as run_slattery_sold
+from .scrapers.auctions.last_bids import main as run_last_bids
 from .scrapers.detail import main as run_detail, recheck as run_recheck
 from .scrapers.search import main as run_search
 
@@ -88,6 +89,9 @@ STEPS = {
     # Sold prices of ended Slattery lots (public lot pages), into AuctionSale.
     # Capped by SLATTERY_SOLD_BUDGET page fetches; never raises.
     "slattery_sold": ("Slattery sold prices", run_slattery_sold),
+    # The last real bid seen on lots that have now closed (Grays shows bids;
+    # nobody but Slattery shows a sale price). Lower-bound evidence; never raises.
+    "last_bids": ("Auction last bids", run_last_bids),
 }
 
 # Named jobs = ordered lists of steps.
@@ -122,7 +126,7 @@ JOBS = {
     # has its own six-hourly timer and its own budget (FB_AUCTION_BUDGET), and
     # the Facebook pipeline must not wait on, or be slowed by, a third-party site.
     # slattery_sold records what the Slattery lots that have ended since sold for.
-    "auctions": ["auctions", "slattery_sold", "match", "auction_photos"],
+    "auctions": ["auctions", "slattery_sold", "last_bids", "match", "auction_photos"],
     # slattery-sold: manual run (tasks.py slattery-sold [--limit N] [--backfill N]).
     "slattery-sold": ["slattery_sold"],
 }

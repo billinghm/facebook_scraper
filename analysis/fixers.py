@@ -31,12 +31,24 @@ from datetime import timedelta
 from ..db_instance import db
 from ..logging_setup import logger
 from ..models import (SOURCE_FACEBOOK, VEHICLE_CATEGORY_ID, Listing, ListingAnalysis,
-                      PriceHistory, SearchCategory, utcnow)
+                      PriceHistory, SearchCategory, is_token_auction_price, utcnow)
 from ..notify import mailer
 from ..scrapers import detail
 from . import claude_cli, claude_pause, galleries
+from .mx5_parts import brisbane_time
 
 KIND = "fixer"
+# Auction lots get their own kind, so their retries, scores and emails never mix
+# with Facebook's (a lot has no asking price; its verdict is a maximum bid).
+AUCTION_KIND = "fixer_auction"
+# Skylines and MX-5s at any auction house, nationwide: listed in the email for
+# the owner to see, no CLI call. Rows exist only to email each lot once.
+WATCH_KIND = "fixer_watch"
+WATCH_RE = re.compile(r"\b(skyline|mx-?5|miata|eunos)\b", re.I)
+STATUTORY_RE = re.compile(r"\bstatutory\b", re.I)
+# A lot ending sooner than this after the run is no use in an email.
+AUCTION_MIN_LEAD = timedelta(hours=2)
+DEFAULT_OVERFLOW_MODEL = "claude-sonnet-5-5"
 CATEGORY_NAME = "Fixer Cars"
 STATE = "QLD"
 MIN_PRICE = 300
@@ -124,6 +136,68 @@ def max_photos() -> int:
 def recheck_max() -> int:
     """Shortlisted listings re-fetched per run to confirm they're still for sale."""
     return _env_int("FIXER_RECHECK_MAX", 20)
+
+
+def auction_max_per_run() -> int:
+    """Auction lots analysed per run on the primary model."""
+    return max(0, _env_int("FIXER_AUCTION_MAX_PER_RUN", 10))
+
+
+def overflow_model() -> str:
+    """The cheaper model used once the primary caps are spent and candidates are
+    still waiting, so a backlog is worked through instead of left behind."""
+    return os.environ.get("FIXER_OVERFLOW_MODEL") or DEFAULT_OVERFLOW_MODEL
+
+
+def overflow_max_per_run() -> int:
+    """Extra Facebook prospects per run on :func:`overflow_model` (0 disables)."""
+    return max(0, _env_int("FIXER_OVERFLOW_MAX_PER_RUN", 30))
+
+
+def auction_overflow_max_per_run() -> int:
+    """Extra auction lots per run on :func:`overflow_model` (0 disables)."""
+    return max(0, _env_int("FIXER_AUCTION_OVERFLOW_MAX_PER_RUN", 20))
+
+
+def model_for(done: int, primary_cap: int) -> str:
+    """The primary model for the first ``primary_cap`` analyses, then overflow."""
+    return claude_cli.analysis_model() if done < primary_cap else overflow_model()
+
+
+def buyer_premium() -> float:
+    """Buyer's premium and fees as a fraction of the hammer price. Houses differ
+    (and add flat fees), so this is a rough allowance; AUCTION_BUYER_PREMIUM_PCT."""
+    try:
+        return max(0.0, float(os.environ.get("AUCTION_BUYER_PREMIUM_PCT", 0.12)))
+    except (TypeError, ValueError):
+        return 0.12
+
+
+def target_profit() -> int:
+    """The profit the suggested maximum bid leaves, at the expected figures."""
+    return _env_int("FIXER_AUCTION_TARGET_PROFIT", 1500)
+
+
+def auction_max_known_price() -> int:
+    """A lot whose public bid is already above this is not a fixer."""
+    return _env_int("FIXER_AUCTION_MAX_PRICE", 20000)
+
+
+def auction_max_resale() -> int:
+    """A lot whose Marketplace comparables put it above this once fixed is not
+    a fixer buy (it hammers out of reach). Lots with no comparables still count."""
+    return _env_int("FIXER_AUCTION_MAX_RESALE", 25000)
+
+
+def run_interval() -> timedelta:
+    """How often the fixer report runs (the timer: every 6 hours)."""
+    return timedelta(hours=max(1, _env_int("FIXER_RUN_INTERVAL_HOURS", 6)))
+
+
+def auction_overflow_hard_max() -> int:
+    """However many lots are about to close, never more than this many overflow
+    calls in one run: a safety valve on the usage allowance."""
+    return max(0, _env_int("FIXER_AUCTION_OVERFLOW_HARD_MAX", 60))
 
 
 # ── Deterministic filters ─────────────────────────────────────────────────────
@@ -221,6 +295,172 @@ def find_candidates() -> list[Listing]:
     return keep
 
 
+# ── Auction lots ──────────────────────────────────────────────────────────────
+def _raw(listing: Listing) -> dict:
+    try:
+        raw = json.loads(listing.raw_search_json or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def reference_price(listing: Listing) -> tuple[float | None, str | None]:
+    """A real PUBLIC number to set a maximum bid against: the current bid
+    (Grays), a real starting bid (Manheim; Pickles' ``minimumBid``), or a
+    buy-now price. (None, None) when the house shows nothing, which for Pickles
+    auction lots is the norm: it never shows bids to the public."""
+    if listing.price_amount and listing.price_kind in ("current_bid", "starting", "buy_now"):
+        return float(listing.price_amount), listing.price_kind
+    if listing.source == "pickles":
+        try:
+            start = float(_raw(listing).get("minimumBid") or 0)
+        except (TypeError, ValueError):
+            start = 0.0
+        if start > 0 and not is_token_auction_price("starting", start):
+            return start, "starting"
+    return None, None
+
+
+def _ref_text(price: float | None, kind: str | None, listing: Listing) -> str:
+    if price is None:
+        if listing.source == "pickles":
+            return "no public price (Pickles never shows bids to the public)"
+        return "no bids shown yet"
+    label = {"current_bid": "current bid", "starting": "starting bid",
+             "buy_now": "buy now"}.get(kind or "", "price")
+    return f"{label} {_money(price)}"
+
+
+def is_statutory(listing: Listing) -> bool:
+    """A statutory write-off can never be re-registered: no use to a fixer."""
+    return bool(STATUTORY_RE.search(" ".join(
+        str(x or "") for x in (listing.wovr, listing.damage, listing.title))))
+
+
+def is_auction_prospect(listing: Listing, now=None) -> bool:
+    """A whole car, salvage or not, worth a CLI call: a car make, a year, no
+    bike/boat or parts-only wording, not a statutory write-off, ending late
+    enough to act on, and not already bid past what a fixer would pay."""
+    now = now or utcnow()
+    if listing.year is None or listing.year < MIN_YEAR or make_of(listing) is None:
+        return False
+    text = listing_text(listing)
+    if NOT_A_CAR_RE.search(text) or WRECKING_RE.search(text) or is_statutory(listing):
+        return False
+    if listing.auction_end is not None and listing.auction_end <= now + AUCTION_MIN_LEAD:
+        return False
+    price, _ = reference_price(listing)
+    return price is None or price <= auction_max_known_price()
+
+
+def find_auction_candidates() -> list[Listing]:
+    """Unanalysed QLD auction lots from every house (Pickles, Manheim, Grays,
+    Slattery), salvage and clean, ending SOONEST first: a lot closing tomorrow
+    must be judged before one closing next week. Callers apply the caps."""
+    now = utcnow()
+    rows = (Listing.query
+            .filter(Listing.source != SOURCE_FACEBOOK,
+                    Listing.is_active.is_(True), Listing.is_sold.is_(False),
+                    Listing.location_state == STATE,
+                    Listing.last_seen_at >= now - timedelta(days=FRESH_DAYS),
+                    db.or_(Listing.auction_end.is_(None),
+                           Listing.auction_end > now + AUCTION_MIN_LEAD))
+            .all())
+    analyses = {a.listing_id: a for a in
+                ListingAnalysis.query.filter_by(kind=AUCTION_KIND).all()}
+    keep = [l for l in rows
+            if is_auction_prospect(l, now) and needs_analysis(analyses.get(l.fb_id))]
+    if keep:
+        lookup = _resale_lookup()                 # one pool load for the whole run
+        keep = [l for l in keep if not _too_valuable(l, lookup)]
+    far = now + timedelta(days=3650)
+    keep.sort(key=lambda l: (l.auction_end or far, l.fb_id))
+    return keep
+
+
+def _resale_lookup():
+    """A function (listing) -> Marketplace median resale or None, over ONE load
+    of the comparable pool and with no new searches. None if pricing fails."""
+    pricing = _load_pricing()
+    if pricing is None:
+        return None
+    try:
+        pool = pricing.load_pool()
+        home = pricing.home_places()
+        regional = pricing.regional_factor(pool, home)
+    except Exception:
+        logger.exception("Auction resale pre-filter unavailable")
+        return None
+
+    def lookup(listing: Listing):
+        make_key, model_key = pricing.normalise_query(make_of(listing), listing.model)
+        if not make_key or not model_key or not listing.year:
+            return None
+        try:
+            est, _, _ = pricing.estimate_from_comps(
+                pool, make_key, model_key, int(listing.year), listing.odometer_km,
+                state=STATE, exclude_fb_id=listing.fb_id, home=home, regional=regional)
+        except Exception:
+            return None
+        if not est.get("n") or est.get("confidence") == "none":
+            return None
+        return est.get("median")
+    return lookup
+
+
+def _too_valuable(listing: Listing, lookup) -> bool:
+    if lookup is None:
+        return False
+    median = lookup(listing)
+    return median is not None and median > auction_max_resale()
+
+
+def auction_overflow_cap(candidates: list[Listing], now=None) -> int:
+    """Overflow calls this run: the configured number, raised to cover every
+    candidate that would CLOSE before the next run (those can't wait), never
+    above :func:`auction_overflow_hard_max`."""
+    now = now or utcnow()
+    deadline = now + run_interval() + AUCTION_MIN_LEAD
+    due = sum(1 for l in candidates if l.auction_end is not None and l.auction_end <= deadline)
+    need = max(0, due - auction_max_per_run())
+    return min(max(auction_overflow_max_per_run(), need), auction_overflow_hard_max())
+
+
+def watch_label(listing: Listing) -> str | None:
+    """"Skyline" / "MX-5" when the lot is one of the cars the owner wants to see
+    at any auction, else None."""
+    found = WATCH_RE.search(f"{listing.title or ''} {listing.model or ''}")
+    if not found:
+        return None
+    return "Skyline" if found.group(1).lower() == "skyline" else "MX-5"
+
+
+def record_watch_lots(now=None) -> int:
+    """A WATCH_KIND row for every live auction lot, anywhere in Australia, that
+    is a Skyline or an MX-5 and has none yet, so the email lists each once. No
+    CLI call, so this runs even while analysis is paused. Returns rows added."""
+    now = now or utcnow()
+    rows = (Listing.query
+            .filter(Listing.source != SOURCE_FACEBOOK,
+                    Listing.is_active.is_(True), Listing.is_sold.is_(False),
+                    db.or_(Listing.auction_end.is_(None), Listing.auction_end > now))
+            .all())
+    known = {a.listing_id for a in ListingAnalysis.query.filter_by(kind=WATCH_KIND).all()}
+    added = 0
+    for listing in rows:
+        label = watch_label(listing)
+        if not label or listing.fb_id in known:
+            continue
+        db.session.add(ListingAnalysis(
+            listing_id=listing.fb_id, kind=WATCH_KIND, status="ok", is_match=True,
+            attempts=0, analysed_at=now, result_json=json.dumps({"watch": label})))
+        known.add(listing.fb_id)
+        added += 1
+    if added:
+        db.session.commit()
+    return added
+
+
 # ── Resale evidence ───────────────────────────────────────────────────────────
 def _load_pricing():
     """The pricing module, or None if it isn't available (it is built
@@ -274,15 +514,39 @@ def get_auction_sold(listing: Listing) -> dict | None:
     return summary if summary and summary.get("n") else None
 
 
-def auction_block(auction: dict | None) -> str:
-    """The prompt paragraph for :func:`get_auction_sold`, or "" when empty."""
+def get_last_bids(listing: Listing) -> dict | None:
+    """The last bids seen before close on this make/model/year at auction houses
+    that show bids but not sale prices (Grays), or None. LOWER BOUNDS, report-
+    only like :func:`get_auction_sold`. Read-only; any failure counts as "none"."""
     pricing = _load_pricing()
+    make, model = make_of(listing), listing.model
+    if pricing is None or not make or not model:
+        return None
+    try:
+        summary = pricing.auction_last_bid_summary(make, model, listing.year)
+    except Exception:
+        logger.exception("Auction last-bid lookup failed for %s", listing.fb_id)
+        return None
+    return summary if summary and summary.get("n") else None
+
+
+def auction_block(auction: dict | None, last_bids: dict | None = None) -> str:
+    """The prompt paragraph for :func:`get_auction_sold` and
+    :func:`get_last_bids`, or "" when both are empty."""
+    pricing = _load_pricing()
+    out = ""
     line = pricing.auction_sold_line(auction) if pricing and auction else None
-    if not line:
-        return ""
-    return ("\nAUCTION SOLD PRICES (context only: auction hammer prices, wholesale, mostly "
-            "damaged, fleet or repo stock bought by the trade before the buyer's premium; "
-            f"NOT comparable to private resale, so do not anchor resale on them): {line}.\n")
+    if line:
+        out += ("\nAUCTION SOLD PRICES (Slattery; context only: auction hammer prices, "
+                "wholesale, mostly damaged, fleet or repo stock bought by the trade before the "
+                "buyer's premium; NOT comparable to private resale, so do not anchor resale on "
+                f"them): {line}.\n")
+    bid_line = pricing.auction_last_bid_line(last_bids) if pricing and last_bids else None
+    if bid_line:
+        out += (f"\nAUCTION LAST BIDS (context only, wholesale, and LOWER BOUNDS: the final "
+                f"bid was probably higher, and a lot whose reserve was not met may not have "
+                f"sold at all): {bid_line}.\n")
+    return out
 
 
 def _money(value) -> str:
@@ -317,8 +581,13 @@ def comps_block(est: dict | None, listing: Listing) -> str:
                          f"unadjusted; {nat['n']} listings) is a median of {_money(nat['median'])} "
                          f"(IQR {_money(nat['p25'])}-{_money(nat['p75'])}); do not anchor on it, "
                          f"Brisbane is the market that matters." if nat else "")
+    sold = est.get("sold_proxy") or {}
+    sold_line = (f" RECENTLY SOLD on Marketplace: {sold['n']} comparable listing(s) were marked "
+                 f"sold or confirmed gone, last asking a median of {_money(sold.get('median'))} "
+                 f"(a proxy for what they sold for; the buyer likely paid a little less)."
+                 if sold.get("n") else "")
     return (f"COMPARABLE LISTINGS (real market data, your PRIMARY evidence for resale; "
-            f"asking prices run higher than sold prices): {line}.{national_line} Confidence in this "
+            f"asking prices run higher than sold prices): {line}.{national_line}{sold_line} Confidence in this "
             f"estimate: {est.get('confidence')}. Anchor resale_low/resale_high on the Brisbane "
             f"price and set resale_basis to \"comparables\".")
 
@@ -341,7 +610,8 @@ def seller_line(listing: Listing) -> str:
     return "; ".join(parts)
 
 
-def build_prompt(listing: Listing, est: dict | None, auction: dict | None = None) -> str:
+def build_prompt(listing: Listing, est: dict | None, auction: dict | None = None,
+                 last_bids: dict | None = None) -> str:
     description = (listing.description or "(no description)").strip()[:6000]
     listed = (f"{(utcnow() - listing.posted_at).days} days ago" if listing.posted_at
               else "unknown")
@@ -362,7 +632,7 @@ WHAT TO DO:
 7. Give a verdict: strong_buy (clear profit with manageable risk), consider (possible, with caveats) or pass. Keep "summary" to two sentences for the buyer.
 
 {comps_block(est, listing)}
-{auction_block(auction)}
+{auction_block(auction, last_bids)}
 THE LISTING:
 Title: {listing.title or "(untitled)"}
 Price: {_money(listing.price_amount)} (asking)
@@ -370,6 +640,55 @@ Location: {listing.location_text or "unknown"}
 Vehicle: {specs}
 Listed: {listed}
 Seller: {seller_line(listing)}
+Description:
+{description}"""
+
+
+def _yn(value) -> str:
+    return "unknown" if value is None else ("yes" if value else "no")
+
+
+def build_auction_prompt(listing: Listing, est: dict | None, auction: dict | None = None,
+                         last_bids: dict | None = None) -> str:
+    """The prompt for an AUCTION lot. Same buyer, same schema, but there is no
+    asking price: the margins are asked for BEFORE the purchase price, and the
+    maximum bid is worked out from them in code (:func:`bid_ceiling`)."""
+    description = (listing.description or "(no description)").strip()[:6000]
+    ends = (f"{brisbane_time(listing.auction_end)} Brisbane time"
+            + (f" ({listing.auction_ends_in})" if listing.auction_ends_in else "")
+            if listing.auction_end else "unknown")
+    price, kind = reference_price(listing)
+    specs = ", ".join(f"{k} {v}" for k, v in (
+        ("year", listing.year), ("make", listing.make or make_of(listing)),
+        ("model", listing.model), ("variant", listing.variant),
+        ("odometer", f"{listing.odometer_km:,} km" if listing.odometer_km else None),
+        ("colour", listing.colour_ext), ("body", listing.body_style),
+        ("transmission", listing.transmission)) if v) or "not stated"
+    return f"""You are helping a buyer in Brisbane, Australia assess a car being sold at AUCTION by {listing.source_label}. The buyer is a handy home mechanic who buys cheap damaged, non-running or tired cars, repairs them, and resells them for a profit. The lot may be salvage (damaged, a repairable write-off) or a clean fleet, government or dealer car. Judge from the photos and text ONLY, and say so plainly where something can't be known.
+
+THERE IS NO ASKING PRICE: this is an auction, and the buyer needs to know what it is worth bidding. Do not guess the hammer price.
+
+WHAT TO DO:
+1. Diagnose the likely fault(s) or damage from the auction house's description, its damage and write-off fields, and the photos. Say how sure you are. A clean car with no fault may simply need a service and detail.
+2. List the repairs needed, each with a parts-cost range in AUD and a difficulty: diy (hand tools, driveway), needs_tools (specialist tools, a hoist, or a few weekends) or workshop (should be done by a professional). Include getting it registered in QLD (a safety certificate; for a REPAIRABLE write-off, the written-off vehicle inspection and its cost). Then give the total repair_cost_low and repair_cost_high.
+3. Assess hidden-damage risk (low/medium/high): auction photos are few and flattering, and you can't drive it. Flood, fire, structural or airbag-deployment damage, and engines that "turn over" but never ran, are the usual surprises.
+4. Estimate the resale value once repaired and registered, in Brisbane. Then set margin_low = resale_low - repair_cost_high and margin_high = resale_high - repair_cost_low: the margin BEFORE paying for the car. The buyer's maximum bid is worked out from your figures.
+5. trust_flags: stock or mismatched photos, a lot that is really a different car, odometer or VIN notes, anything the auction house's wording hedges on.
+6. A STATUTORY write-off can never be re-registered: that is always a pass. Put other concerns in red_flags.
+7. Give a verdict: strong_buy (clearly worth bidding on), consider (worth bidding with caveats) or pass. Keep "summary" to two sentences for the buyer.
+
+{comps_block(est, listing)}
+{auction_block(auction, last_bids)}
+THE LOT:
+Auction house: {listing.source_label}
+Title: {listing.title or "(untitled)"}
+Public price: {_ref_text(price, kind, listing)}
+Auction ends: {ends}
+Where the car is: {listing.location_text or "unknown"}
+Vehicle: {specs}
+Damage (per the auction house): {listing.damage or "not stated"}
+Write-off status: {listing.wovr or "not stated"}
+Driveable: {_yn(listing.driveable)}; starts: {_yn(listing.starts)}; keys: {_yn(listing.has_keys)}
 Description:
 {description}"""
 
@@ -432,26 +751,79 @@ def compute_score(data: dict, price: float | None = None) -> float:
     else:
         expected = (margin_low + margin_high) / 2
     margin = 40 * max(0.0, min(3000.0, expected)) / 3000.0
+    return round(max(0.0, min(100.0, margin + _judgement_points(data))), 1)
+
+
+def _judgement_points(data: dict) -> float:
+    """verdict (0-45) + hidden-damage risk (0-15) - red flags (-2 each, max -10)."""
     verdict = {"strong_buy": 45, "consider": 20}.get(data.get("verdict"), 0)
     risk = {"low": 15, "medium": 7}.get(data.get("hidden_damage_risk"), 0)
     flags = data.get("red_flags")
     penalty = min(10, 2 * len(flags)) if isinstance(flags, list) else 0
-    return round(max(0.0, min(100.0, margin + verdict + risk - penalty)), 1)
+    return verdict + risk - penalty
+
+
+def bid_ceiling(data: dict) -> dict:
+    """The most to bid on an auction lot, from the model's resale and repair
+    figures, worked out here so a slip in the model's arithmetic can't move it.
+
+        max_bid            leaves FIXER_AUCTION_TARGET_PROFIT at the EXPECTED
+                           figures (midpoint resale minus midpoint repairs)
+        break_even_worst   at the WORST figures (low resale, high repairs) this
+                           bid loses nothing; above it, a bad outcome loses money
+
+    Both are hammer prices: the buyer's premium and fees (AUCTION_BUYER_PREMIUM_PCT)
+    come on top, so they are divided out. Floored at $0; None if a figure is
+    missing. Never raises."""
+    out = {"max_bid": None, "break_even_worst": None,
+           "premium_pct": buyer_premium(), "target_profit": target_profit()}
+    if not isinstance(data, dict):
+        return out
+    resale_lo, resale_hi = _num(data.get("resale_low")), _num(data.get("resale_high"))
+    rep_lo, rep_hi = _num(data.get("repair_cost_low")), _num(data.get("repair_cost_high"))
+    if None in (resale_lo, resale_hi, rep_lo, rep_hi):
+        return out
+    k = 1 + out["premium_pct"]
+    expected_net = (resale_lo + resale_hi) / 2 - (rep_lo + rep_hi) / 2
+    out["max_bid"] = max(0, int(round((expected_net - out["target_profit"]) / k, -1)))
+    out["break_even_worst"] = max(0, int(round((resale_lo - rep_hi) / k, -1)))
+    return out
+
+
+def compute_auction_score(data: dict, ceiling: dict, ref_price: float | None) -> float:
+    """0-100 like :func:`compute_score`, with the margin term replaced by the
+    HEADROOM: suggested max bid minus the public price (current or starting bid
+    when the house shows one, else $0), clamped to $0-$3,000. So a lot already
+    bid past what it is worth scores on judgement alone. Never raises."""
+    if not isinstance(data, dict):
+        return 0.0
+    max_bid = (ceiling or {}).get("max_bid")
+    headroom = (max_bid - (ref_price or 0.0)) if max_bid is not None else 0.0
+    margin = 40 * max(0.0, min(3000.0, headroom)) / 3000.0
+    return round(max(0.0, min(100.0, margin + _judgement_points(data))), 1)
 
 
 def record_analysis(listing: Listing, outcome: dict, photos_used: int,
-                    est: dict | None, auction: dict | None = None) -> ListingAnalysis:
-    row = ListingAnalysis.query.filter_by(listing_id=listing.fb_id, kind=KIND).first()
+                    est: dict | None, auction: dict | None = None, *,
+                    last_bids: dict | None = None, kind: str = KIND,
+                    model: str | None = None) -> ListingAnalysis:
+    """Store one analysis. ``kind`` AUCTION_KIND scores the lot on its maximum
+    bid instead of an asking price; ``model`` is the model that was used (the
+    primary one, or the overflow model on a backlog)."""
+    row = ListingAnalysis.query.filter_by(listing_id=listing.fb_id, kind=kind).first()
     if row is None:
-        row = ListingAnalysis(listing_id=listing.fb_id, kind=KIND, attempts=0)
+        row = ListingAnalysis(listing_id=listing.fb_id, kind=kind, attempts=0)
         db.session.add(row)
     row.attempts = (row.attempts or 0) + 1
     row.analysed_at = utcnow()
-    row.model = claude_cli.analysis_model()
+    row.model = model or claude_cli.analysis_model()
     row.photos_used = photos_used
+    is_auction = kind == AUCTION_KIND
+    ref_price, ref_kind = reference_price(listing) if is_auction else (None, None)
     if outcome.get("ok"):
         data = dict(outcome["data"])
-        lo, hi = computed_margin(data, listing.price_amount)
+        # An auction lot has no asking price: its margins are BEFORE the purchase.
+        lo, hi = computed_margin(data, ref_price if is_auction else listing.price_amount)
         # Keep what the code worked out, and the evidence it was anchored on,
         # next to the model's own answer.
         data["_computed"] = {"margin_low": lo, "margin_high": hi,
@@ -460,14 +832,28 @@ def record_analysis(listing: Listing, outcome: dict, photos_used: int,
                              "comps_national_median": ((est or {}).get("national") or {}).get("median"),
                              "comps_scope": (est or {}).get("scope"),
                              "comps_confidence": (est or {}).get("confidence", "none")}
+        sold = (est or {}).get("sold_proxy") or {}
+        if sold.get("n"):
+            data["_computed"]["fb_sold"] = {"n": sold["n"], "median": sold.get("median")}
         if auction:
             data["_computed"]["auction_sold"] = {
                 "n": auction.get("n"), "clean": auction.get("clean"),
                 "damaged": auction.get("damaged"), "passed_in": auction.get("passed_in")}
+        if last_bids:
+            data["_computed"]["last_bids"] = {
+                "n": last_bids.get("n"), "sources": last_bids.get("sources"),
+                "reserve_met": last_bids.get("reserve_met"),
+                "reserve_not_met": last_bids.get("reserve_not_met")}
+        if is_auction:
+            ceiling = bid_ceiling(data)
+            data["_computed"].update(ceiling)
+            data["_computed"]["ref_price"], data["_computed"]["ref_kind"] = ref_price, ref_kind
+            row.score = compute_auction_score(data, ceiling, ref_price)
+        else:
+            row.score = compute_score(data, listing.price_amount)
         row.status = "ok"
         row.result_json = json.dumps(data, separators=(",", ":"))
         row.is_match = compute_is_match(data)
-        row.score = compute_score(data, listing.price_amount)
         row.error = None
     else:
         row.status = "error"
@@ -529,63 +915,152 @@ def _range(lo, hi) -> str:
     return f"{_money(lo)} to {_money(hi)}"
 
 
-def build_digest(new: list[ListingAnalysis], still: list[ListingAnalysis]) -> tuple[str, str, str]:
-    """(subject, html, text): new prospects ranked, then a short still-available list."""
+def _evidence_facts(comp: dict) -> list[tuple[str, str]]:
+    """The price-evidence rows for one prospect: Marketplace asking and sold,
+    Slattery sold, auction last bids. Only the ones that exist."""
+    out = []
+    market = ""
+    if comp.get("comps_median") is not None:
+        market = f"Brisbane {_money(comp['comps_median'])}"
+        if comp.get("comps_national_median") is not None:
+            market += f", national {_money(comp['comps_national_median'])}"
+        if comp.get("comps_scope"):
+            market += f" ({comp['comps_scope']})"
+        out.append(("Market price", market))
+    fb_sold = comp.get("fb_sold") or {}
+    if fb_sold.get("n"):
+        out.append(("Marketplace sold", f"{fb_sold['n']} confirmed sold/gone, last asked a median of "
+                                        f"{_money(fb_sold.get('median'))}"))
+    pr = _load_pricing()
+    if pr and comp.get("auction_sold"):
+        line = pr.auction_sold_line(comp["auction_sold"])
+        if line:
+            out.append(("Auction sold (wholesale, not comparable)", line))
+    if pr and comp.get("last_bids"):
+        line = pr.auction_last_bid_line(comp["last_bids"])
+        if line:
+            out.append(("Auction last bids", line))
+    return out
+
+
+def _prospect_item(row: ListingAnalysis) -> tuple[str, str]:
+    """(html, text) for one analysed prospect, Facebook or auction."""
     esc = _html.escape
-    n = len(new)
-    subject = f"Fixer prospects: {n} new car{'s' if n != 1 else ''} in Brisbane"
-    html_items, text_items = [], []
-    for row in new:
-        listing, d = row.listing, row.result
-        comp = d.get("_computed") or {}
-        lo, hi = comp.get("margin_low"), comp.get("margin_high")
-        basis = d.get("resale_basis", "model_estimate")
-        basis_txt = (f"comparables, n={comp.get('comps_n', 0)}" if basis == "comparables"
-                     else f"model estimate, no market data (n={comp.get('comps_n', 0)})")
-        market = ""
-        if comp.get("comps_median") is not None:
-            market = f"Brisbane {_money(comp['comps_median'])}"
-            if comp.get("comps_national_median") is not None:
-                market += f", national {_money(comp['comps_national_median'])}"
-            if comp.get("comps_scope"):
-                market += f" ({comp['comps_scope']})"
-        auction_line = ""
-        sold_ctx = comp.get("auction_sold")
-        if sold_ctx:
-            pr = _load_pricing()
-            auction_line = (pr.auction_sold_line(sold_ctx) if pr else None) or ""
-        repairs = "; ".join(
-            f"{r.get('item')} ({_range(r.get('parts_cost_low'), r.get('parts_cost_high'))}, "
-            f"{str(r.get('difficulty', '')).replace('_', ' ')})" for r in d.get("repairs") or [])
-        flags = [str(f) for f in (d.get("red_flags") or []) + (d.get("trust_flags") or [])]
-        url = listing_url(listing)
-        facts = [("Score", f"{row.score:.0f}/100 ({d.get('verdict', '').replace('_', ' ')})"),
-                 ("Fault", d.get("fault_summary") or ""),
-                 ("Repairs", repairs or "none listed"),
-                 ("Repair cost", _range(d.get("repair_cost_low"), d.get("repair_cost_high"))),
-                 ("Resale", f"{_range(d.get('resale_low'), d.get('resale_high'))} ({basis_txt})"),
-                 *([("Market price", market)] if market else []),
-                 *([("Auction sold (wholesale, not comparable)", auction_line)] if auction_line else []),
-                 ("Margin", _range(lo, hi)),
-                 ("Hidden damage risk", d.get("hidden_damage_risk") or "unknown"),
-                 ("Confidence", d.get("confidence") or "unknown")]
-        facts_html = "".join(
-            f"<tr><td style='color:#666;padding:1px 12px 1px 0;vertical-align:top'>{esc(k)}</td><td>{esc(str(v))}</td></tr>"
-            for k, v in facts)
-        flags_html = ("<p style='margin:6px 0 0;color:#a33'><b>Flags:</b> "
-                      + esc("; ".join(flags)) + "</p>") if flags else ""
-        html_items.append(
-            "<div style='border:1px solid #ddd;border-radius:6px;padding:12px;margin:0 0 14px'>"
+    listing, d = row.listing, row.result
+    comp = d.get("_computed") or {}
+    is_auction = row.kind == AUCTION_KIND
+    basis = d.get("resale_basis", "model_estimate")
+    basis_txt = (f"comparables, n={comp.get('comps_n', 0)}" if basis == "comparables"
+                 else f"model estimate, no market data (n={comp.get('comps_n', 0)})")
+    repairs = "; ".join(
+        f"{r.get('item')} ({_range(r.get('parts_cost_low'), r.get('parts_cost_high'))}, "
+        f"{str(r.get('difficulty', '')).replace('_', ' ')})" for r in d.get("repairs") or [])
+    flags = [str(f) for f in (d.get("red_flags") or []) + (d.get("trust_flags") or [])]
+    url = listing_url(listing)
+    facts = [("Score", f"{(row.score or 0):.0f}/100 ({d.get('verdict', '').replace('_', ' ')})")]
+    if is_auction:
+        ends = brisbane_time(listing.auction_end) if listing.auction_end else "unknown"
+        if listing.auction_end and listing.auction_ends_in:
+            ends += f" ({listing.auction_ends_in})"
+        pct = round(100 * (comp.get("premium_pct") or 0))
+        facts += [("Auction", f"{listing.source_label}, ends {ends}"),
+                  ("Public price", _ref_text(comp.get("ref_price"), comp.get("ref_kind"), listing)),
+                  ("Max bid", f"{_money(comp.get('max_bid'))} (leaves about "
+                              f"{_money(comp.get('target_profit'))} profit; ~{pct}% fees on top)"),
+                  ("Break-even bid", f"{_money(comp.get('break_even_worst'))} at the worst-case figures"),
+                  ("Damage", listing.damage or "not stated"),
+                  ("Write-off", listing.wovr or "not stated")]
+    facts += [("Fault", d.get("fault_summary") or ""),
+              ("Repairs", repairs or "none listed"),
+              ("Repair cost", _range(d.get("repair_cost_low"), d.get("repair_cost_high"))),
+              ("Resale", f"{_range(d.get('resale_low'), d.get('resale_high'))} ({basis_txt})"),
+              *_evidence_facts(comp)]
+    if not is_auction:
+        facts.append(("Margin", _range(comp.get("margin_low"), comp.get("margin_high"))))
+    facts += [("Hidden damage risk", d.get("hidden_damage_risk") or "unknown"),
+              ("Confidence", d.get("confidence") or "unknown")]
+    if row.model and row.model != claude_cli.DEFAULT_MODEL:
+        facts.append(("Analysed by", f"{row.model} (backlog overflow)"))
+    facts_html = "".join(
+        f"<tr><td style='color:#666;padding:1px 12px 1px 0;vertical-align:top'>{esc(k)}</td><td>{esc(str(v))}</td></tr>"
+        for k, v in facts)
+    flags_html = ("<p style='margin:6px 0 0;color:#a33'><b>Flags:</b> "
+                  + esc("; ".join(flags)) + "</p>") if flags else ""
+    where = listing.location_text or ("unknown yard" if is_auction else "unknown location")
+    headline = (_ref_text(comp.get("ref_price"), comp.get("ref_kind"), listing) if is_auction
+                else _money(listing.price_amount))
+    html = ("<div style='border:1px solid #ddd;border-radius:6px;padding:12px;margin:0 0 14px'>"
             f"<div style='font-size:16px;font-weight:bold'><a href='{esc(url, quote=True)}'>{esc(listing.title or '(untitled)')}</a></div>"
-            f"<div style='color:#444;margin:2px 0 8px'>{esc(_money(listing.price_amount))} &middot; {esc(listing.location_text or 'unknown location')}</div>"
+            f"<div style='color:#444;margin:2px 0 8px'>{esc(headline)} &middot; {esc(where)}</div>"
             f"<table style='font-size:14px;border-collapse:collapse'>{facts_html}</table>"
             f"<p style='margin:8px 0 0'>{esc(d.get('summary') or '')}</p>{flags_html}</div>")
-        text_items.append(
-            f"{listing.title or '(untitled)'}\n  {_money(listing.price_amount)} - "
-            f"{listing.location_text or 'unknown location'}\n  {url}\n"
+    text = (f"{listing.title or '(untitled)'}\n  {headline} - {where}\n  {url}\n"
             + "".join(f"  {k}: {v}\n" for k, v in facts)
             + f"  {d.get('summary') or ''}\n"
             + (f"  Flags: {'; '.join(flags)}\n" if flags else ""))
+    return html, text
+
+
+def _watch_item(row: ListingAnalysis) -> tuple[str, str]:
+    esc = _html.escape
+    listing = row.listing
+    ends = brisbane_time(listing.auction_end) if listing.auction_end else "end unknown"
+    bits = [listing.source_label, listing.formatted_price or "no price shown",
+            listing.location_text or "unknown yard", f"ends {ends}"]
+    if listing.damage:
+        bits.append(f"damage: {listing.damage}")
+    if listing.wovr:
+        bits.append(listing.wovr)
+    url = listing_url(listing)
+    html = (f"<li><a href='{esc(url, quote=True)}'>{esc(listing.title or '(untitled)')}</a>"
+            f" &middot; {esc(' · '.join(bits))}</li>")
+    text = f"  {listing.title or '(untitled)'} - {' - '.join(bits)}\n    {url}\n"
+    return html, text
+
+
+def build_digest(new: list[ListingAnalysis], still: list[ListingAnalysis],
+                 auction_new: list[ListingAnalysis] | None = None,
+                 watch_new: list[ListingAnalysis] | None = None) -> tuple[str, str, str]:
+    """(subject, html, text): new Facebook prospects ranked, new auction
+    prospects ranked, every new Skyline/MX-5 at auction, then a short
+    still-available list."""
+    esc = _html.escape
+    auction_new, watch_new = auction_new or [], watch_new or []
+    n, a, w = len(new), len(auction_new), len(watch_new)
+    plural = lambda k, word: f"{k} {word}{'s' if k != 1 else ''}"
+    parts = []
+    if n or not (a or w):
+        parts.append(f"{plural(n, 'new car')} in Brisbane")
+    if a:
+        parts.append(f"{a} at auction")
+    if w:
+        parts.append(f"{plural(w, 'Skyline/MX-5')} listed at auction")
+    subject = "Fixer prospects: " + ", ".join(parts)
+
+    html_parts, text_parts = [], []
+    if new:
+        items = [_prospect_item(r) for r in new]
+        if a or w:
+            html_parts.append("<h3 style='margin:18px 0 6px'>Facebook Marketplace</h3>")
+            text_parts.append("== Facebook Marketplace ==\n")
+        html_parts += [h for h, _ in items]
+        text_parts.append("\n".join(t for _, t in items))
+    if auction_new:
+        note = ("QLD auction lots, salvage and clean. No asking price: the max bid is worked out "
+                "from resale minus repairs, with fees on top. Pickles never shows bids publicly.")
+        items = [_prospect_item(r) for r in auction_new]
+        html_parts.append("<h3 style='margin:18px 0 6px'>At auction</h3>"
+                          f"<p style='color:#666;margin:0 0 10px'>{esc(note)}</p>")
+        html_parts += [h for h, _ in items]
+        text_parts.append("== At auction ==\n" + note + "\n\n" + "\n".join(t for _, t in items))
+    if watch_new:
+        items = [_watch_item(r) for r in watch_new]
+        html_parts.append("<h3 style='margin:18px 0 6px'>Interesting at auction: Skylines and MX-5s</h3>"
+                          "<p style='color:#666;margin:0 0 10px'>Every one listed at any auction "
+                          "house in Australia, whatever its condition. Not analysed.</p><ul>"
+                          + "".join(h for h, _ in items) + "</ul>")
+        text_parts.append("== Interesting at auction: Skylines and MX-5s ==\n"
+                          + "".join(t for _, t in items))
 
     still_html = still_text = ""
     if still:
@@ -601,62 +1076,78 @@ def build_digest(new: list[ListingAnalysis], still: list[ListingAnalysis]) -> tu
             f"<h2 style='margin:0 0 4px'>{esc(subject)}</h2>"
             "<p style='color:#666;margin:0 0 14px'>Ranked best first. Judged from photos and text "
             "by an AI model; resale uses real comparable listings where any exist. Inspect "
-            "before you buy.</p>" + "".join(html_items) + still_html + "</body></html>")
-    text = subject + "\n\n" + "\n".join(text_items) + still_text + "\nJudged by an AI model; inspect before you buy.\n"
+            "before you buy.</p>" + "".join(html_parts) + still_html + "</body></html>")
+    text = (subject + "\n\n" + "\n".join(text_parts) + still_text
+            + "\nJudged by an AI model; inspect before you buy.\n")
     return subject, body, text
 
 
+def _live_lot():
+    """SQL condition: the row's listing is a lot still open for bidding."""
+    now = utcnow()
+    return db.and_(Listing.is_active.is_(True), Listing.is_sold.is_(False),
+                   db.or_(Listing.auction_end.is_(None), Listing.auction_end > now))
+
+
 def notify_pending() -> dict:
-    """Email new prospects (ranked) plus the earlier ones still on the market.
+    """Email new prospects (Facebook and auction, ranked), new Skylines/MX-5s
+    at auction, plus the earlier Facebook prospects still on the market.
 
     Sent only when there is something NEW: re-mailing an unchanged shortlist
     every six hours would train the owner to ignore it. ``notified_at`` is set
-    only when the mailer reports a real send or a dry-run write.
+    only when the mailer reports a real send or a dry-run write. An auction lot
+    that closed before it could be emailed is simply never sent.
     """
-    live = (ListingAnalysis.query.join(Listing, Listing.fb_id == ListingAnalysis.listing_id)
-            .filter(ListingAnalysis.kind == KIND, ListingAnalysis.status == "ok",
-                    ListingAnalysis.is_match.is_(True),
-                    Listing.is_active.is_(True), Listing.is_sold.is_(False)))
+    def pending(kind):
+        return (ListingAnalysis.query.join(Listing, Listing.fb_id == ListingAnalysis.listing_id)
+                .filter(ListingAnalysis.kind == kind, ListingAnalysis.status == "ok",
+                        ListingAnalysis.is_match.is_(True)))
+
+    live = pending(KIND).filter(Listing.is_active.is_(True), Listing.is_sold.is_(False))
     new = live.filter(ListingAnalysis.notified_at.is_(None)).order_by(
         ListingAnalysis.score.desc()).all()
-    if not new:
-        return {"new": 0, "emailed": False, "paths": {}, "error": None}
+    auction_new = (pending(AUCTION_KIND).filter(_live_lot(), ListingAnalysis.notified_at.is_(None))
+                   .order_by(ListingAnalysis.score.desc()).all())
+    watch_new = (pending(WATCH_KIND).filter(_live_lot(), ListingAnalysis.notified_at.is_(None))
+                 .order_by(Listing.auction_end.asc()).all())
+    if not (new or auction_new or watch_new):
+        return {"new": 0, "auction": 0, "watch": 0, "emailed": False, "paths": {}, "error": None}
     still = (live.filter(ListingAnalysis.notified_at.isnot(None))
              .order_by(ListingAnalysis.score.desc()).limit(STILL_AVAILABLE_SHOWN).all())
 
-    subject, body_html, body_text = build_digest(new, still)
+    subject, body_html, body_text = build_digest(new, still, auction_new, watch_new)
     outcome = mailer.send(subject, body_html, body_text)
     delivered = outcome["sent"] or outcome["dry_run"]
     if delivered:
         now = utcnow()
-        for row in new:
+        for row in (*new, *auction_new, *watch_new):
             row.notified_at = now
         db.session.commit()
-    return {"new": len(new), "still": len(still), "emailed": delivered,
-            "dry_run": outcome["dry_run"], "paths": outcome["paths"], "error": outcome["error"]}
+    return {"new": len(new), "auction": len(auction_new), "watch": len(watch_new),
+            "still": len(still), "emailed": delivered, "dry_run": outcome["dry_run"],
+            "paths": outcome["paths"], "error": outcome["error"]}
 
 
 # ── The job ───────────────────────────────────────────────────────────────────
-def main() -> dict:
-    """One report run. Called by runner.py as the 'fixers_report' step, so it
-    holds the scrape lock for every Facebook request it makes."""
-    stats = {"candidates": 0, "analysed": 0, "errors": 0, "skipped": 0, "new_matches": 0,
-             "cost_usd": 0.0}
-    stats["recheck"] = recheck_shortlist()
+def _log_failure(listing: Listing, row: ListingAnalysis, what: str) -> None:
+    logger.warning("%s analysis failed for %s (attempt %d): %s",
+                   what, listing.fb_id, row.attempts, row.error)
 
-    # Paused (usage limit, logged out, overloaded): no CLI calls at all this
-    # run, but the recheck above and the digest below need no CLI, so they run.
-    paused = claude_pause.start_of_run(stats)
 
-    cap = max_per_run()
-    candidates = [] if paused else find_candidates()
-    stats["candidates"] = len(candidates)
+def _analyse_facebook(candidates: list[Listing], stats: dict) -> bool:
+    """Facebook prospects, best pre-score first: the first FIXER_MAX_PER_RUN on
+    the primary model, then up to FIXER_OVERFLOW_MAX_PER_RUN more on the
+    overflow model when candidates are still waiting. Returns True if a usage
+    limit / logged-out CLI / overload stopped the run."""
+    primary = max_per_run()
+    cap = primary + overflow_max_per_run()
     # A prospect can turn out unsuitable only AFTER enrichment (no make, say), so
     # walk down the ranking until the cap of real analyses is met, bounding the
     # extra page fetches this can cost.
     attempts_left = cap * 3
     for listing in candidates:
-        if stats["analysed"] + stats["errors"] >= cap or attempts_left <= 0:
+        done = stats["analysed"] + stats["errors"]
+        if done >= cap or attempts_left <= 0:
             break
         attempts_left -= 1
         # Enrich first and re-check the shape: a make or description only known
@@ -671,29 +1162,109 @@ def main() -> dict:
             continue
         est = get_comps(listing)
         auction = get_auction_sold(listing)
-        outcome = claude_cli.analyse(build_prompt(listing, est, auction), photos, SCHEMA)
+        last_bids = get_last_bids(listing)
+        model = model_for(done, primary)
+        outcome = claude_cli.analyse(build_prompt(listing, est, auction, last_bids), photos,
+                                     SCHEMA, model=model)
         stats["cost_usd"] += outcome.get("cost_usd") or 0.0
         # A usage limit / logged-out CLI / overload is not this listing's fault:
         # leave its row untouched (no attempt, no error) and stop the run.
         if claude_pause.handle_outcome(outcome, stats):
-            break
-        row = record_analysis(listing, outcome, len(photos), est, auction)
+            return True
+        row = record_analysis(listing, outcome, len(photos), est, auction,
+                              last_bids=last_bids, model=model)
         if row.status == "ok":
             stats["analysed"] += 1
+            stats["overflow_analysed"] += int(done >= primary)
             stats["new_matches"] += int(row.is_match)
         else:
             stats["errors"] += 1
-            logger.warning("Fixer analysis failed for %s (attempt %d): %s",
-                           listing.fb_id, row.attempts, row.error)
+            _log_failure(listing, row, "Fixer")
+    return False
+
+
+def _analyse_auctions(candidates: list[Listing], stats: dict) -> bool:
+    """QLD auction lots, ending soonest first: FIXER_AUCTION_MAX_PER_RUN on the
+    primary model, then FIXER_AUCTION_OVERFLOW_MAX_PER_RUN more on the overflow
+    model. Same pause rule as :func:`_analyse_facebook`."""
+    a = stats["auction"]
+    primary = auction_max_per_run()
+    cap = primary + auction_overflow_cap(candidates)
+    a["cap"] = cap
+    for listing in candidates:
+        done = a["analysed"] + a["errors"]
+        if done >= cap:
+            break
+        photos = galleries.prepare_photos(listing, max_photos())
+        if not listing.is_active:
+            a["skipped"] += 1
+            continue
+        est = get_comps(listing)
+        auction = get_auction_sold(listing)
+        last_bids = get_last_bids(listing)
+        model = model_for(done, primary)
+        outcome = claude_cli.analyse(build_auction_prompt(listing, est, auction, last_bids),
+                                     photos, SCHEMA, model=model)
+        stats["cost_usd"] += outcome.get("cost_usd") or 0.0
+        if claude_pause.handle_outcome(outcome, stats):
+            return True
+        row = record_analysis(listing, outcome, len(photos), est, auction,
+                              last_bids=last_bids, kind=AUCTION_KIND, model=model)
+        if row.status == "ok":
+            a["analysed"] += 1
+            a["overflow_analysed"] += int(done >= primary)
+            a["new_matches"] += int(row.is_match)
+        else:
+            a["errors"] += 1
+            _log_failure(listing, row, "Auction fixer")
+    return False
+
+
+def main() -> dict:
+    """One report run. Called by runner.py as the 'fixers_report' step, so it
+    holds the scrape lock for every Facebook request it makes."""
+    stats = {"candidates": 0, "analysed": 0, "errors": 0, "skipped": 0, "new_matches": 0,
+             "overflow_analysed": 0, "cost_usd": 0.0,
+             "auction": {"candidates": 0, "analysed": 0, "errors": 0, "skipped": 0,
+                         "new_matches": 0, "overflow_analysed": 0}}
+    stats["recheck"] = recheck_shortlist()
+
+    # Paused (usage limit, logged out, overloaded): no CLI calls at all this
+    # run, but the recheck above, the watch list and the digest below need no
+    # CLI, so they run.
+    paused = claude_pause.start_of_run(stats)
+
+    candidates = [] if paused else find_candidates()
+    stats["candidates"] = len(candidates)
+    stopped = paused or _analyse_facebook(candidates, stats)
+
+    auction_candidates = [] if stopped else find_auction_candidates()
+    stats["auction"]["candidates"] = len(auction_candidates)
+    if not stopped:
+        _analyse_auctions(auction_candidates, stats)
+        a = stats["auction"]
+        a["left_waiting"] = max(0, len(auction_candidates) - a["analysed"] - a["errors"]
+                                - a["skipped"])
+
+    stats["watch_added"] = record_watch_lots()
 
     mail = notify_pending()
     stats["emailed_new"] = mail["new"] if mail["emailed"] else 0
+    stats["emailed_auction"] = mail.get("auction", 0) if mail["emailed"] else 0
+    stats["emailed_watch"] = mail.get("watch", 0) if mail["emailed"] else 0
     stats["email_paths"] = mail["paths"]
     if mail["error"]:
         stats["email_error"] = mail["error"]
-    logger.info("Fixer report: %d candidate(s), %d analysed, %d error(s), %d skipped, "
-                "%d new prospect(s), %d emailed, rechecked %d (%d gone, %d sold), $%.2f",
-                stats["candidates"], stats["analysed"], stats["errors"], stats["skipped"],
-                stats["new_matches"], stats["emailed_new"], stats["recheck"]["checked"],
+    a = stats["auction"]
+    logger.info("Fixer report: %d candidate(s), %d analysed (%d on %s), %d error(s), %d skipped, "
+                "%d new prospect(s); auctions: %d candidate(s), %d analysed (%d on %s), "
+                "%d new, %d left waiting; watch +%d; emailed %d/%d/%d; "
+                "rechecked %d (%d gone, %d sold), $%.2f",
+                stats["candidates"], stats["analysed"], stats["overflow_analysed"],
+                overflow_model(), stats["errors"], stats["skipped"], stats["new_matches"],
+                a["candidates"], a["analysed"], a["overflow_analysed"], overflow_model(),
+                a["new_matches"], a.get("left_waiting", 0), stats["watch_added"],
+                stats["emailed_new"],
+                stats["emailed_auction"], stats["emailed_watch"], stats["recheck"]["checked"],
                 stats["recheck"]["gone"], stats["recheck"]["sold"], stats["cost_usd"])
     return stats

@@ -33,6 +33,15 @@ Environment=PATH=/home/billinghm/.local/bin:/usr/local/bin:/usr/bin:/bin
 # photos, and spends the owner's weekly usage allowance. See deploy.md.
 Environment=FIXER_MAX_PER_RUN=30
 Environment=FIXER_MAX_PHOTOS=10
+# Auction lots (Pickles, Manheim, Grays, Slattery; QLD; salvage and clean),
+# ending soonest first, on the primary model.
+Environment=FIXER_AUCTION_MAX_PER_RUN=10
+# Backlog overflow: once those caps are spent and candidates are still waiting,
+# this many MORE are analysed on the cheaper FIXER_OVERFLOW_MODEL, so the
+# backlog is worked through instead of falling behind. 0 turns overflow off.
+Environment=FIXER_OVERFLOW_MODEL=claude-sonnet-5-5
+Environment=FIXER_OVERFLOW_MAX_PER_RUN=30
+Environment=FIXER_AUCTION_OVERFLOW_MAX_PER_RUN=20
 # Asking-price ceiling for a prospect, and how many shortlisted cars are
 # re-fetched per run to confirm they are still for sale (one request each).
 Environment=FIXER_MAX_PRICE=6000
@@ -40,9 +49,10 @@ Environment=FIXER_RECHECK_MAX=20
 
 ExecStart=/home/billinghm/Documents/projects/portal/venv/bin/python /home/billinghm/Documents/projects/portal/apps/facebook_scraper/tasks.py report-fixers
 
-# Up to ~40s per analysis (plus a bounded Facebook search for comparables) and waiting for the scrape lock; a run that hits
-# this is wedged, not slow.
-TimeoutStartSec=5400
+# Up to 90 analyses at ~20-40s each (plus bounded Facebook searches for
+# comparables) and waiting for the scrape lock; a run that hits this is wedged,
+# not slow.
+TimeoutStartSec=7200
 Nice=10
 IOSchedulingClass=idle
 CPUSchedulingPolicy=batch
