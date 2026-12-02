@@ -196,8 +196,8 @@
                 <div class="term-group">
                     <h3>Places</h3>
                     {% for p in cat.places %}
-                        <span class="chip {{ 'chip-pos' if p.enabled else 'chip-mute chip-off' }}" title="{{ p.source }} · {{ p.seen_count }} listings">
-                            {{ p.label }} <span class="text-faint" style="font-size:.65rem;">{{ p.seen_count }}</span>
+                        <span class="chip {{ 'chip-pos' if p.enabled else 'chip-mute chip-off' }}" title="{{ p.source }} · {{ p.seen_count }} listings{% if p.distance_km is not none %} · {{ '%.0f'|format(p.distance_km) }} km from the anchor{% endif %}">
+                            {{ p.label }} <span class="text-faint" style="font-size:.65rem;">{{ p.seen_count }}{% if p.distance_km is not none %} · {{ '%.0f'|format(p.distance_km) }} km{% endif %}{% if p.auto_disabled %} · auto-off: {{ '%.0f'|format(p.distance_km or 0) }} km{% endif %}</span>
                             <form method="post" class="d-inline" action="{{ url_for('facebook.category_place_toggle', place_id=p.id) }}">
                                 <button class="btn-icon toggle" type="submit" title="{{ 'Disable' if p.enabled else 'Enable' }}">
                                     <i class="bi {{ 'bi-toggle-on' if p.enabled else 'bi-toggle-off' }}"></i>

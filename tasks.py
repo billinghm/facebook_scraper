@@ -20,6 +20,7 @@ Usage:
     python tasks.py purge-unmatched --yes   # delete them (disk reclamation only)
     python tasks.py wait-idle        # block until no scrape is running, then exit
     python tasks.py price-snapshot   # record today's resale prices (also runs in "all")
+    python tasks.py geocode-places [--limit N]   # geocode learned place labels, auto-disable far ones
     python tasks.py price honda jazz 2009   # resale estimate from Facebook comparables
     python tasks.py setup-mx5        # create the "MX-5 Parts" category (idempotent)
     python tasks.py report-mx5       # analyse new MX-5 candidates with the Claude CLI,
@@ -58,6 +59,7 @@ def main(argv=None) -> int:
             # The auction run has its own budget; one flag caps whichever
             # command is being smoke-tested.
             os.environ["FB_AUCTION_BUDGET"] = os.environ["FB_SWEEP_BUDGET"]
+            os.environ["FB_GEOCODE_BUDGET"] = os.environ["FB_SWEEP_BUDGET"]
             del argv[i:i + 2]
         except (IndexError, ValueError):
             logger.error("--limit needs a number, e.g. --limit 1")
@@ -74,6 +76,10 @@ def main(argv=None) -> int:
             return 2
 
     cmd = argv[0] if argv else "all"
+
+    # A manual backfill should clear the whole backlog, not one run's budget.
+    if cmd == "geocode-places":
+        os.environ.setdefault("FB_GEOCODE_BUDGET", "1000")
 
     # One adapter fetch, printed. Read-only and lock-free: no app, no DB, so it
     # is safe beside a running scrape and is how an adapter is checked by hand.

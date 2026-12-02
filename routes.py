@@ -813,6 +813,12 @@ def category_place_toggle(place_id):
     place = db.session.get(CategoryPlace, place_id)
     if place:
         place.enabled = not place.enabled
+        # Re-enabling a place the geocoder switched off is a decision: record
+        # it so automation never switches it off again.
+        if place.enabled and place.auto_disabled:
+            place.user_override = True
+        if place.enabled:
+            place.auto_disabled = False
         db.session.commit()
     return redirect(url_for("facebook.categories"))
 

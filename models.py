@@ -123,6 +123,12 @@ _ADDED_COLUMNS = [
     ("listing", "driveable", "BOOLEAN"),
     ("listing", "starts", "BOOLEAN"),
     ("listing", "has_keys", "BOOLEAN"),
+    # Place geography: how far a learned place is from its category's anchor,
+    # whether the geocoder switched it off, and whether the user has since
+    # overruled that (after which automation never touches it again).
+    ("category_place", "distance_km", "FLOAT"),
+    ("category_place", "auto_disabled", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("category_place", "user_override", "BOOLEAN NOT NULL DEFAULT 0"),
 ]
 
 # ALTER TABLE ADD COLUMN cannot create an index, and create_all() skips tables
@@ -781,12 +787,17 @@ class CategoryPlace(db.Model):
     """One "City, STATE" label a local category admits.
 
     Learned, mostly: every listing a local category's own search returns
-    carries a label, and because Facebook applied the category's radius to
-    that search, the label is inside it. Places can also be typed in by hand.
+    carries a label. Facebook does NOT keep those inside the radius — it pads a
+    thin result set with listings from further away — so a learned label proves
+    nothing about distance. ``distance_km`` (filled in by geo.py once the label
+    is geocoded) is the check, and a learned place further than the radius plus
+    slack is switched off with ``auto_disabled``. Places can also be typed in by
+    hand; automation never touches those.
 
     Disable a learned place you don't want rather than deleting it — the next
     sweep would only learn it again. ``seen_count`` says how many listings
-    carried the label, which is how you judge whether a town matters.
+    carried the label. ``user_override`` records that a person re-enabled an
+    auto-disabled place, after which it is never auto-disabled again.
     """
     __bind_key__ = BIND_KEY
 
@@ -800,6 +811,9 @@ class CategoryPlace(db.Model):
     enabled = db.Column(db.Boolean, nullable=False, default=True)
     seen_count = db.Column(db.Integer, nullable=False, default=0)
     created_at = db.Column(db.DateTime, default=utcnow)
+    distance_km = db.Column(db.Float)                     # from the category's anchor; None = not geocoded
+    auto_disabled = db.Column(db.Boolean, nullable=False, default=False)
+    user_override = db.Column(db.Boolean, nullable=False, default=False)
 
     category = db.relationship("SearchCategory", back_populates="places")
 
@@ -809,6 +823,26 @@ class CategoryPlace(db.Model):
 
     def __repr__(self):
         return f"<CategoryPlace {self.label} ({self.source})>"
+
+
+class PlaceCoord(db.Model):
+    """The gazetteer: coordinates for a "Town, STATE" label, keyed by
+    ``place_key``. Shared by every category and by pricing; filled by geo.py.
+
+    ``status`` is 'ok', 'not_found' (cached for good: asking again gets the
+    same answer) or 'error' (the lookup failed — retried after a week).
+    """
+    __bind_key__ = BIND_KEY
+
+    place_key = db.Column(db.String, primary_key=True)
+    label = db.Column(db.String, nullable=False)
+    lat = db.Column(db.Float)
+    lng = db.Column(db.Float)
+    status = db.Column(db.String, nullable=False, default="ok")
+    looked_up_at = db.Column(db.DateTime, default=utcnow)
+
+    def __repr__(self):
+        return f"<PlaceCoord {self.label} {self.status}>"
 
 
 # ── Scrape targets + round-robin state ────────────────────────────────────────

@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 
 from .analysis.fixers import main as run_fixers_report
 from .analysis.mx5_parts import main as run_mx5_report
+from .geo import main as run_geocode_places
 from .logging_setup import logger
 from .matcher import run_matching
 from .pricing import take_snapshot as run_price_snapshot
@@ -61,6 +62,10 @@ STEPS = {
     "detail":  ("Listing enrichment", run_detail),
     "recheck": ("Availability recheck", run_recheck),
     "match":   ("Taxonomy matching", run_matching),
+    # Geocodes the "Town, STATE" labels local categories learned and switches off
+    # the ones far outside their radius. Network (Nominatim, 1 req/s) but capped
+    # by FB_GEOCODE_BUDGET and never raises: it must not fail or delay a run.
+    "geocode_places": ("Place geocoding", run_geocode_places),
     # Price history. DB-only and idempotent per day (a second run updates
     # that day's rows), so it can ride along with every scrape.
     "price_snapshot": ("Price history snapshot", run_price_snapshot),
@@ -91,7 +96,9 @@ JOBS = {
     # all: also snapshots prices. It is the job that runs whenever the server
     # is up, so history accrues on every day the box is on — a dedicated
     # daily timer would just miss the days it happened to be off.
-    "all":     ["search", "detail", "recheck", "match", "price_snapshot"],
+    "all":     ["search", "geocode_places", "detail", "recheck", "match", "price_snapshot"],
+    # geocode-places: manual backfill (tasks.py geocode-places [--limit N]).
+    "geocode-places": ["geocode_places"],
     "price-snapshot": ["price_snapshot"],
     # report-mx5: analyse unanalysed MX-5 candidates with the Claude CLI, then
     # email the matches. Deliberately NOT part of "all" — it costs usage, so it

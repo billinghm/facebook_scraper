@@ -51,9 +51,10 @@ from datetime import datetime, timedelta
 from sqlalchemy.orm import defer
 
 from .db_instance import db
+from .geo import haversine_km
 from .logging_setup import logger
 from .models import (SOURCE_FACEBOOK, VEHICLE_CATEGORY_ID, CategoryPlace, CompSearch,
-                     Listing, PriceHistory, PriceSnapshot, SearchCategory, SearchLocation,
+                     Listing, PlaceCoord, PriceHistory, PriceSnapshot, SearchCategory, SearchLocation,
                      place_key, utcnow)
 
 
@@ -128,6 +129,10 @@ FACTOR_BOUNDS = (0.85, 1.15)
 FACTOR_MIN_SIDE = 3            # comparables needed on EACH side of a make/model/year-band
 FACTOR_MIN_GROUPS = 3          # make/model/year-bands with both sides needed for a measurement
 FACTOR_YEAR_BAND = 3           # model years per band
+
+# A home-anchor place with known coordinates counts as "the Brisbane area" only
+# within this distance of the anchor; places never geocoded are taken as they are.
+PRICING_HOME_RADIUS_KM = float(os.environ.get("PRICING_HOME_RADIUS_KM", 100))
 
 COMPS_RADIUS_KM = 300          # the on-demand search is wide: any QLD/N-NSW car will do
 
@@ -774,13 +779,27 @@ def home_places() -> frozenset[str]:
     :data:`DEFAULT_HOME_TOWNS` when no category has learned anything yet.
     One cheap query; callers that need it more than once hold on to the result.
     """
-    rows = (db.session.query(CategoryPlace.label)
+    rows = (db.session.query(CategoryPlace.label, SearchLocation.latitude,
+                             SearchLocation.longitude)
             .join(SearchCategory, SearchCategory.id == CategoryPlace.category_id)
             .join(SearchLocation, SearchLocation.id == SearchCategory.location_id)
             .filter(db.func.lower(SearchLocation.name) == HOME_ANCHOR.lower(),
                     CategoryPlace.enabled.is_(True)).all())
     suffix = f", {HOME_STATE.lower()}"
-    keys = {k for k in (place_key(label) for (label,) in rows) if k.endswith(suffix)}
+    coords = {k: (lat, lng) for k, lat, lng in
+              db.session.query(PlaceCoord.place_key, PlaceCoord.lat, PlaceCoord.lng)
+              .filter(PlaceCoord.status == "ok", PlaceCoord.lat.isnot(None))}
+    keys = set()
+    for label, alat, alng in rows:
+        key = place_key(label)
+        if not key.endswith(suffix):
+            continue
+        point = coords.get(key)
+        # A learned label can be hundreds of km out (Facebook pads results), so
+        # with coordinates the distance decides; without, the label is trusted.
+        if point is not None and haversine_km(alat, alng, *point) > PRICING_HOME_RADIUS_KM:
+            continue
+        keys.add(key)
     return frozenset(keys) if keys else default_home_places()
 
 

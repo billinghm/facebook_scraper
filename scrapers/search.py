@@ -296,10 +296,12 @@ def _learn_place(category: SearchCategory, label: str | None,
                  known: dict[str, CategoryPlace]) -> None:
     """Record that a local category's own search returned a listing in ``label``.
 
-    Facebook applied the category's radius to that search, so the label is
-    inside it — this is how a local category learns which towns it covers
-    without anyone maintaining a list. Re-seeing a town bumps its count, which
-    the Categories page shows so a marginal town can be judged and disabled.
+    This does NOT mean the label is inside the category's radius: Facebook pads
+    thin result sets with listings from further away, so a Brisbane search
+    happily returns Port Macquarie and Rockhampton. The place is learned either
+    way (the label is all a listing has) and geo.py later geocodes it, measures
+    its distance from the anchor and auto-disables it if it is far outside the
+    radius. Re-seeing a town bumps its count.
     """
     if not label:
         return
