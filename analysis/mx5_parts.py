@@ -381,6 +381,7 @@ AUSTRALIAN TERMS: cars here are RIGHT-hand drive, so the DRIVER'S side is the RI
 
 HOW TO ANSWER:
 - Judge only from the photos and the text. If you cannot tell, say "unknown" rather than guess; never assume a part is present or blue because it would be convenient.
+- The buyer wants to hear about EVERY blue NB being wrecked or parted out, any shade of blue (light, Strato, navy, dark), whatever side or panels are listed. Set the top-level "is_blue" true if the car being wrecked or parted out, or ANY body panel offered in the listing, is blue of any shade; set "generation" to the generation of that car or those panels.
 - "available" means the listing is actually offering that part for sale separately (a wrecking listing offering the car's panels, or a parts listing). A whole car for sale does NOT make its panels "available" unless the seller says they will sell them separately.
 - For each part, report whether it is blue (any shade), and whether it would fit an NB MX-5. Parts from the other generations (NA 1989-97, NC 2005-15, ND 2015+) mostly do NOT fit an NB; say so where you can, and state your uncertainty. Soft tops especially vary by generation.
 {CONDITION_GUIDE}
@@ -483,9 +484,27 @@ def _wanted(data, name) -> bool:
     return name == "soft_top" or part.get("is_blue") is True
 
 
+DONOR_TYPES = ("wrecking", "parts_listing")
+
+
+def is_blue_nb_donor(data) -> bool:
+    """A blue NB being wrecked or parted out: the owner wants to see EVERY one,
+    whatever the shade of blue and whichever panels happen to be listed, because
+    the seller usually has more than the photos show. "Blue" is the model's
+    top-level is_blue (the car, or any body panel offered; any shade). A
+    generation the model couldn't tell still counts, flagged in the email: a
+    blue wreck missed is worse than one to check."""
+    if not isinstance(data, dict):
+        return False
+    return (data.get("listing_type") in DONOR_TYPES
+            and data.get("generation") in ("NB", "unknown")
+            and data.get("is_blue") is True)
+
+
 def compute_is_match(data: dict) -> bool:
     """Does this analysis mean the owner should be told?
 
+    A blue NB being wrecked or parted out (:func:`is_blue_nb_donor`), OR
     ``listing_type != not_mx5`` AND ( any of bonnet / driver's guard / driver's
     door is available, blue and not poor, OR a soft top is available and not
     poor ), and in either case the part must not be judged to NOT fit an NB
@@ -499,13 +518,17 @@ def compute_is_match(data: dict) -> bool:
     """
     if not isinstance(data, dict) or data.get("listing_type") == "not_mx5":
         return False
-    return any(_wanted(data, n) for n in (*BLUE_PANELS, "soft_top"))
+    return is_blue_nb_donor(data) or any(_wanted(data, n) for n in (*BLUE_PANELS, "soft_top"))
 
 
 def wanted_parts_found(data: dict) -> list[str]:
     """Human labels of the wanted parts that earned the match, for the email.
     The soft top carries its condition rating and the model's condition text."""
     found = []
+    if is_blue_nb_donor(data):
+        verb = "wrecked" if data.get("listing_type") == "wrecking" else "parted out"
+        gen = "NB" if data.get("generation") == "NB" else "MX-5 (generation unclear - check it's an NB)"
+        found.append(f"Blue {gen} being {verb}")
     for name in BLUE_PANELS:
         if _wanted(data, name):
             found.append(f"{PART_LABELS[name]} (blue)")
@@ -698,6 +721,28 @@ def build_digest(rows: list[ListingAnalysis]) -> tuple[str, str, str]:
     return subject, html, text
 
 
+def rescore_stored() -> int:
+    """Re-apply :func:`compute_is_match` to every stored answer, so a change to
+    the owner's rule reaches listings already analysed without paying for a new
+    CLI call. Only ever turns a non-match into a match: a row already a match
+    (and possibly already emailed) is left alone, so nothing is emailed twice or
+    silently dropped. Returns how many rows became matches; they are emailed by
+    the :func:`notify_pending` that follows."""
+    changed = 0
+    rows = (ListingAnalysis.query
+            .filter(ListingAnalysis.kind.in_([KIND, AUCTION_KIND]),
+                    ListingAnalysis.status == "ok", ListingAnalysis.is_match.isnot(True))
+            .all())
+    for row in rows:
+        if compute_is_match(row.result):
+            row.is_match = True
+            changed += 1
+    if changed:
+        db.session.commit()
+        logger.info("MX-5 report: %d stored analysis/analyses now match the current rule", changed)
+    return changed
+
+
 def notify_pending() -> dict:
     """Email every matching analysis the owner hasn't been told about yet.
 
@@ -764,6 +809,9 @@ def main() -> dict:
             logger.warning("MX-5 analysis failed for %s (attempt %d): %s",
                            listing.fb_id, row.attempts, row.error)
 
+    rescored = rescore_stored()
+    stats["new_matches"] += rescored
+    stats["rescored_matches"] = rescored
     mail = notify_pending()
     stats["emailed_matches"] = mail["matches"] if mail["emailed"] else 0
     stats["email_paths"] = mail["paths"]

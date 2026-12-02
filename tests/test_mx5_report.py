@@ -55,8 +55,10 @@ class FacebookScope(unittest.TestCase):
 
 def good_result(**over):
     panel = {"available": "no", "is_blue": False, "fits_nb": "unknown", "evidence": ""}
-    data = {"listing_type": "wrecking", "generation": "NB", "body_colour": "blue",
-            "is_blue": True,
+    # A RED NB wreck: nothing wanted until a test adds it. (A blue one would
+    # match on its own: see BlueNBDonor.)
+    data = {"listing_type": "wrecking", "generation": "NB", "body_colour": "red",
+            "is_blue": False,
             "parts": {"bonnet": dict(panel), "driver_front_guard": dict(panel),
                       "driver_door": dict(panel),
                       "soft_top": {"available": "no", "condition": "", "fits_nb": "unknown",
@@ -152,6 +154,45 @@ class Verdict(unittest.TestCase):
     def test_model_supplied_boolean_is_ignored(self):
         data = good_result(is_match=True)           # an uninvited key
         self.assertFalse(mx5_parts.compute_is_match(data))
+
+
+class BlueNBDonor(unittest.TestCase):
+    """Every blue NB being wrecked or parted out matches, any shade, whatever
+    panels or side are listed."""
+
+    def test_blue_nb_wreck_or_parts_listing_matches_with_no_wanted_panel(self):
+        for kind in ("wrecking", "parts_listing"):
+            data = good_result(listing_type=kind, is_blue=True, body_colour="dark navy blue")
+            self.assertTrue(mx5_parts.compute_is_match(data), kind)
+            self.assertTrue(mx5_parts.wanted_parts_found(data)[0].startswith("Blue NB being"))
+
+    def test_the_passenger_side_navy_panel_sale_matches(self):
+        # The real listing that the driver's-side-only rule missed: an NB parts
+        # sale with only LEFT-side dark navy panels, no wanted panel available.
+        data = good_result(listing_type="parts_listing", is_blue=True,
+                           body_colour="Mixed panels: red, black, dark navy blue and green")
+        for name in mx5_parts.BLUE_PANELS:
+            data["parts"][name].update(available="no", is_blue=False)
+        self.assertTrue(mx5_parts.compute_is_match(data))
+
+    def test_unknown_generation_counts_but_is_flagged(self):
+        data = good_result(generation="unknown", is_blue=True)
+        self.assertTrue(mx5_parts.compute_is_match(data))
+        self.assertIn("generation unclear", mx5_parts.wanted_parts_found(data)[0])
+
+    def test_other_generations_whole_cars_and_non_blue_do_not(self):
+        for over in ({"generation": "NA"}, {"generation": "NC"}, {"listing_type": "whole_car"},
+                     {"listing_type": "unclear"}, {"listing_type": "not_mx5"}, {"is_blue": False},
+                     {"is_blue": "yes"}):
+            data = good_result(is_blue=True)
+            data.update(over)
+            self.assertFalse(mx5_parts.compute_is_match(data), over)
+
+    def test_prompt_says_any_shade_and_any_panel(self):
+        listing = Listing(fb_id="1", title="t", source="facebook")
+        prompt = mx5_parts.build_prompt(listing)
+        self.assertIn("EVERY blue NB being wrecked or parted out", prompt)
+        self.assertIn("any shade of blue", prompt)
 
 
 class Envelope(unittest.TestCase):
@@ -460,6 +501,28 @@ class RunAndEmail(ReportBase):
             out = mx5_parts.notify_pending()
         self.assertFalse(out["emailed"])
         self.assertIsNone(ListingAnalysis.query.one().notified_at)
+
+    def test_stored_answer_that_now_matches_is_emailed_once_without_a_cli_call(self):
+        # Analysed under the old driver's-side-only rule: stored as no match.
+        self.seed()
+        self.add("1", "Mazda NB Mx5 Pannel Sale", found_via_category_id=self.cat.id)
+        old = good_result(listing_type="parts_listing", is_blue=True,
+                          body_colour="dark navy blue doors and guards")
+        old[mx5_parts.VERSION_KEY] = mx5_parts.ANALYSIS_VERSION
+        db.session.add(ListingAnalysis(listing_id="1", kind=mx5_parts.KIND, status="ok",
+                                       attempts=1, is_match=False, result_json=json.dumps(old)))
+        db.session.commit()
+
+        stats, calls = self.run_report([])
+        self.assertEqual(calls, [])                         # no CLI call
+        self.assertEqual((stats["rescored_matches"], stats["emailed_matches"]), (1, 1))
+        body = open(os.path.join(self.outbox, sorted(os.listdir(self.outbox))[0]),
+                    encoding="utf-8").read()
+        self.assertIn("Blue NB being parted out", body)
+
+        stats, _ = self.run_report([])                      # never emailed twice
+        self.assertEqual((stats["rescored_matches"], stats["emailed_matches"]), (0, 0))
+        self.assertEqual(len(os.listdir(self.outbox)), 2)
 
 
 class Mailer(unittest.TestCase):
