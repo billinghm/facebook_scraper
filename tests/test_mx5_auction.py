@@ -115,7 +115,8 @@ class AuctionCandidates(AuctionBase):
         self.lot("failed")
         self.lot("gave-up")
         db.session.add_all([
-            ListingAnalysis(listing_id="done", kind=mx5_parts.AUCTION_KIND, status="ok", attempts=1),
+            ListingAnalysis(listing_id="done", kind=mx5_parts.AUCTION_KIND, status="ok", attempts=1,
+                         result_json='{"_analysis_version": %d}' % mx5_parts.ANALYSIS_VERSION),
             ListingAnalysis(listing_id="failed", kind=mx5_parts.AUCTION_KIND, status="error",
                             attempts=1),
             ListingAnalysis(listing_id="gave-up", kind=mx5_parts.AUCTION_KIND, status="error",

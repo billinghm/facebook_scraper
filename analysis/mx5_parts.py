@@ -67,6 +67,14 @@ LISTING_TYPES = ["wrecking", "parts_listing", "whole_car", "not_mx5", "unclear"]
 GENERATIONS = ["NA", "NB", "NC", "ND", "unknown"]
 YNU = ["yes", "no", "unknown"]
 CONFIDENCE = ["high", "medium", "low"]
+RATINGS = ["good", "fair", "poor", "unknown"]
+# Bump when the prompt or schema changes in a way that makes older stored answers
+# untrustworthy for the verdict. Stored in the result JSON under VERSION_KEY (not
+# part of the model's schema); a row without it is version 1. An "ok" row older
+# than this is re-analysed once, newest first, within MX5_MAX_PER_RUN.
+#   2: per-part condition_rating (the soft top's condition is part of the rule).
+ANALYSIS_VERSION = 2
+VERSION_KEY = "_analysis_version"
 BLUE_PANELS = ("bonnet", "driver_front_guard", "driver_door")
 
 PART_LABELS = {
@@ -84,9 +92,12 @@ def _panel_schema() -> dict:
             "available": {"type": "string", "enum": YNU},
             "is_blue": {"type": "boolean"},
             "fits_nb": {"type": "string", "enum": YNU},
+            "condition_rating": {"type": "string", "enum": RATINGS},
+            "condition": {"type": "string"},
             "evidence": {"type": "string"},
         },
-        "required": ["available", "is_blue", "fits_nb", "evidence"],
+        "required": ["available", "is_blue", "fits_nb", "condition_rating", "condition",
+                     "evidence"],
         "additionalProperties": False,
     }
 
@@ -108,11 +119,13 @@ SCHEMA = {
                     "type": "object",
                     "properties": {
                         "available": {"type": "string", "enum": YNU},
+                        "condition_rating": {"type": "string", "enum": RATINGS},
                         "condition": {"type": "string"},
                         "fits_nb": {"type": "string", "enum": YNU},
                         "evidence": {"type": "string"},
                     },
-                    "required": ["available", "condition", "fits_nb", "evidence"],
+                    "required": ["available", "condition_rating", "condition", "fits_nb",
+                                 "evidence"],
                     "additionalProperties": False,
                 },
             },
@@ -215,7 +228,19 @@ def needs_analysis(row: ListingAnalysis | None) -> bool:
     attempt errored and it is under the retry limit."""
     if row is None:
         return True
-    return row.status == "error" and (row.attempts or 0) < ListingAnalysis.MAX_ATTEMPTS
+    if row.status == "error":
+        return (row.attempts or 0) < ListingAnalysis.MAX_ATTEMPTS
+    # An answer from an older prompt/schema is re-done once. A failed re-analysis
+    # keeps the old answer (see record_analysis) and records ``error``; it is
+    # retried until it has failed MAX_ATTEMPTS times.
+    return (row.status == "ok" and analysis_version(row) < ANALYSIS_VERSION
+            and (row.error is None or (row.attempts or 0) < ListingAnalysis.MAX_ATTEMPTS))
+
+
+def analysis_version(row: ListingAnalysis) -> int:
+    """The prompt/schema version a stored answer was made with (1 if unstamped)."""
+    version = row.result.get(VERSION_KEY)
+    return version if isinstance(version, int) else 1
 
 
 def mx5_places(cat: SearchCategory | None) -> frozenset[str]:
@@ -332,6 +357,11 @@ def find_candidates(limit: int | None = None) -> list[Listing]:
 
 
 # ── Part D.3: the prompt ──────────────────────────────────────────────────────
+CONDITION_GUIDE = """- Give EVERY part a "condition_rating" (and put the reason in "condition", a few words): "good" = usable as-is; "fair" = usable with minor work (e.g. a cloudy plastic rear window, light wear or fading, a small scuff); "poor" = needs replacing or re-skinning (torn or split fabric, a broken or bent frame, missing latches or major pieces, a dented or creased panel); "unknown" = you cannot tell from the photos. Use "unknown" only when the photos really do not show it, and say what is missing."""
+
+SOFT_TOP_GUIDE = """- THE SOFT TOP: colour does not matter for it, so ANY colour of MX-5 being parted out, wrecked or dismantled is a possible source, not only blue ones. For every such car (and for any listing of a whole MX-5 where the seller is selling the roof), check whether a soft top is fitted and judge it from the photos: is it there at all; is the fabric intact (no tears, splits or holes); is the rear window clear, cloudy or torn; does the frame look straight and complete (latches, header rail)? Count it as "available" unless the listing says the roof is sold, not included, or already removed. NA and NB soft tops largely interchange (the frames are shared; the NB later got a glass rear window), so for an NA or NB set fits_nb "yes" (or "unknown" if the year is unclear); NC and ND soft tops do NOT fit an NB, so fits_nb "no"."""
+
+
 def build_prompt(listing: Listing) -> str:
     price = ("price on enquiry (placeholder price)" if listing.price_is_placeholder
              else (listing.formatted_price or (f"${listing.price_amount:,.0f}"
@@ -345,7 +375,7 @@ WHAT THE BUYER WANTS:
 1. A bonnet, in blue.
 2. The driver's side FRONT GUARD, in blue.
 3. The driver's side DOOR, in blue.
-4. A replacement SOFT TOP (colour irrelevant).
+4. A replacement SOFT TOP in decent condition (colour irrelevant; from ANY colour of MX-5).
 
 AUSTRALIAN TERMS: cars here are RIGHT-hand drive, so the DRIVER'S side is the RIGHT-hand side of the car (the right when sitting in the driver's seat facing forward). A "fender" is called a "front guard" in Australia.
 
@@ -353,6 +383,8 @@ HOW TO ANSWER:
 - Judge only from the photos and the text. If you cannot tell, say "unknown" rather than guess; never assume a part is present or blue because it would be convenient.
 - "available" means the listing is actually offering that part for sale separately (a wrecking listing offering the car's panels, or a parts listing). A whole car for sale does NOT make its panels "available" unless the seller says they will sell them separately.
 - For each part, report whether it is blue (any shade), and whether it would fit an NB MX-5. Parts from the other generations (NA 1989-97, NC 2005-15, ND 2015+) mostly do NOT fit an NB; say so where you can, and state your uncertainty. Soft tops especially vary by generation.
+{CONDITION_GUIDE}
+{SOFT_TOP_GUIDE}
 - Quote or describe your evidence briefly (what you saw in which photo, or which words in the text).
 - List red flags: stock photos, a price that is too good to be true, a seller asking to move off Facebook, a wanted ad, a deposit-first request, a part that looks damaged or the wrong side, a listing that is really a different car, and so on.
 - "summary" is two sentences at most, for the buyer.
@@ -397,14 +429,16 @@ WHAT THE BUYER WANTS FROM THE CAR:
 1. A bonnet, in blue.
 2. The driver's side FRONT GUARD, in blue.
 3. The driver's side DOOR, in blue.
-4. A SOFT TOP (colour irrelevant) in usable condition.
+4. A SOFT TOP in decent condition (colour irrelevant; the car can be any colour).
 
 AUSTRALIAN TERMS: cars here are RIGHT-hand drive, so the DRIVER'S side is the RIGHT-hand side of the car (the right when sitting in the driver's seat facing forward). A "fender" is called a "front guard" in Australia. This lot is a right-hand-drive Australian-delivered car unless the photos suggest otherwise.
 
 HOW TO ANSWER, FOR AN AUCTION LOT:
 - For each part, "available" means: the panel (or soft top) is PRESENT on the car and looks undamaged enough to take off and use. Mark it "no" if it is missing, crushed, creased, torn or visibly in the damage zone, and "unknown" if the photos do not let you tell. A whole car IS the source of its panels, so, unlike a wrecker's listing, you do not need the seller to offer them separately.
 - "is_blue" for a panel is the colour of THAT panel in the photos. A blue car can have a repainted or replacement panel in another colour; say so in the evidence.
-- A soft top is "available" only if the car has a soft (fabric) roof fitted and it looks usable. A hard top only, or a torn, mouldy or missing soft top, is "no" or "unknown".
+- A soft top is "available" only if the car has a soft (fabric) roof fitted. A hard top only, or a missing soft top, is "no" or "unknown". A fitted but torn, split or mouldy one is "yes" with condition_rating "poor" (the buyer's rule then ignores it).
+{CONDITION_GUIDE}
+{SOFT_TOP_GUIDE}
 - Say where the damage is, from the photos and the auction's damage field, in each part's "evidence" and in "summary", so the buyer can see which panels the damage spares. A statutory write-off is fine for parts (the car just can't be re-registered); mention it as a fact, not a red flag.
 - Report whether each part would fit an NB MX-5. Parts from the other generations (NA 1989-97, NC 2005-15, ND 2015+) mostly do NOT fit an NB; state your uncertainty. Set "generation" from the photos and year.
 - "listing_type" is "whole_car" for a complete car; use "wrecking" only if the lot is clearly a stripped or shell car sold for parts.
@@ -419,47 +453,72 @@ Description:
 
 
 # ── Part D.5: the deterministic verdict ───────────────────────────────────────
+def condition_rating(part: dict) -> str:
+    """A part's condition_rating; missing or unrecognised (an older stored
+    analysis) counts as "unknown" so old data neither crashes nor mismatches."""
+    rating = part.get("condition_rating")
+    return rating if rating in RATINGS else "unknown"
+
+
+def _parts_of(data) -> dict:
+    parts = data.get("parts") if isinstance(data, dict) else None
+    return parts if isinstance(parts, dict) else {}
+
+
+def _part(data, name) -> dict:
+    part = _parts_of(data).get(name)
+    return part if isinstance(part, dict) else {}
+
+
+def _wanted(data, name) -> bool:
+    """Is this one part something the owner wants? Blue panels: available, blue,
+    not judged to not fit, not in poor condition. Soft top: available, not judged
+    to not fit, and condition good / fair / unknown (never poor: a torn "bad
+    cover" is not a replacement). An unknown rating still counts; the owner checks."""
+    part = _part(data, name)
+    if part.get("available") != "yes" or part.get("fits_nb") == "no":
+        return False
+    if condition_rating(part) == "poor":
+        return False
+    return name == "soft_top" or part.get("is_blue") is True
+
+
 def compute_is_match(data: dict) -> bool:
     """Does this analysis mean the owner should be told?
 
     ``listing_type != not_mx5`` AND ( any of bonnet / driver's guard / driver's
-    door is available AND blue, OR a soft top is available ), and in either
-    case the part must not be judged to NOT fit an NB ("unknown" still counts:
-    NA and NB soft tops largely interchange, and the owner can check). The
-    first real run emailed a blue NA race bonnet that the model itself said
-    would not fit, which is why fit is part of the rule. Computed here, in
-    code, from the structured answer; a model-supplied "is this a match" would
-    be a second opinion about the buyer's wishes, which is not its job.
+    door is available, blue and not poor, OR a soft top is available and not
+    poor ), and in either case the part must not be judged to NOT fit an NB
+    ("unknown" still counts: NA and NB soft tops largely interchange, and the
+    owner can check). The first real run emailed a blue NA race bonnet that the
+    model itself said would not fit, and a torn NA soft top, which is why fit and
+    condition are part of the rule. Computed here, in code, from the structured
+    answer; a model-supplied "is this a match" would be a second opinion about
+    the buyer's wishes, which is not its job.
     Tolerates missing or malformed keys: anything absent counts as "no".
     """
     if not isinstance(data, dict) or data.get("listing_type") == "not_mx5":
         return False
-    parts = data.get("parts")
-    if not isinstance(parts, dict):
-        return False
-
-    def get(name):
-        part = parts.get(name)
-        return part if isinstance(part, dict) else {}
-
-    def usable(name):
-        return get(name).get("available") == "yes" and get(name).get("fits_nb") != "no"
-
-    blue_panel = any(usable(n) and get(n).get("is_blue") is True for n in BLUE_PANELS)
-    soft_top = usable("soft_top")
-    return blue_panel or soft_top
+    return any(_wanted(data, n) for n in (*BLUE_PANELS, "soft_top"))
 
 
 def wanted_parts_found(data: dict) -> list[str]:
-    """Human labels of the wanted parts that earned the match, for the email."""
-    parts = data.get("parts") or {}
+    """Human labels of the wanted parts that earned the match, for the email.
+    The soft top carries its condition rating and the model's condition text."""
     found = []
     for name in BLUE_PANELS:
-        p = parts.get(name) or {}
-        if p.get("available") == "yes" and p.get("is_blue") is True:
+        if _wanted(data, name):
             found.append(f"{PART_LABELS[name]} (blue)")
-    if (parts.get("soft_top") or {}).get("available") == "yes":
-        found.append(PART_LABELS["soft_top"])
+    if _wanted(data, "soft_top"):
+        part = _part(data, "soft_top")
+        rating = condition_rating(part)
+        note = str(part.get("condition") or "").strip()
+        label = f"{PART_LABELS['soft_top']} (condition: {rating}"
+        if rating == "unknown":
+            label += ", can't tell from the photos - check it"
+        if note:
+            label += f" - {note}"
+        found.append(label + ")")
     return found
 
 
@@ -482,16 +541,30 @@ def record_analysis(listing: Listing, outcome: dict, photos_used: int) -> Listin
     if row is None:
         row = ListingAnalysis(listing_id=listing.fb_id, kind=kind, attempts=0)
         db.session.add(row)
+    # A stale ok row (older ANALYSIS_VERSION) being re-done: its notified_at is
+    # left alone, so a lot already emailed is never emailed again, while one that
+    # was not a match and now is has notified_at NULL and is emailed once.
+    stale_ok = row.status == "ok" and bool(row.result_json) and row.id is not None
     row.attempts = (row.attempts or 0) + 1
-    row.analysed_at = utcnow()
-    row.model = claude_cli.analysis_model()
-    row.photos_used = photos_used
     if outcome.get("ok"):
+        if stale_ok:
+            row.attempts = 1
+        row.analysed_at = utcnow()
+        row.model = claude_cli.analysis_model()
+        row.photos_used = photos_used
+        data = dict(outcome["data"])
+        data[VERSION_KEY] = ANALYSIS_VERSION
         row.status = "ok"
-        row.result_json = json.dumps(outcome["data"], separators=(",", ":"))
-        row.is_match = compute_is_match(outcome["data"])
+        row.result_json = json.dumps(data, separators=(",", ":"))
+        row.is_match = compute_is_match(data)
         row.error = None
+    elif stale_ok:
+        # Keep the old answer (and its match/notified state); just note the failure.
+        row.error = outcome.get("error")
     else:
+        row.analysed_at = utcnow()
+        row.model = claude_cli.analysis_model()
+        row.photos_used = photos_used
         row.status = "error"
         row.is_match = False
         row.error = outcome.get("error")

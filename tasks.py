@@ -33,6 +33,8 @@ Usage:
     python tasks.py slattery-sold [--limit N] [--backfill N]   # record sold prices of ended Slattery lots
                                      # (--backfill N: also N never-seen lot ids from the sitemap; opt-in)
     python tasks.py sold mazda mx-5 [year]   # auction sold history (read-only)
+    python tasks.py check-config     # read-only: SMTP, Claude CLI login, sessions, timers (no secrets printed)
+    python tasks.py test-email       # send one test email (or write the dry-run file if SMTP is unset)
 """
 import os
 import sys
@@ -40,6 +42,17 @@ import sys
 # Put apps/ on sys.path so `facebook_scraper` imports whether run standalone or
 # from within the portal tree (same trick as app.py).
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+# Load this app's .env BEFORE anything from the package is imported. Several
+# modules read environment variables at import time (models.py thresholds,
+# pricing.py), and not every command builds the app (bootstrap, auction-test,
+# check-config), so relying on app.py to load it is too late and too narrow.
+# Values already in the environment (systemd Environment= lines) win over .env.
+try:
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+except ImportError:
+    pass
 
 from facebook_scraper.logging_setup import logger
 
@@ -90,6 +103,14 @@ def main(argv=None) -> int:
             return 2
 
     cmd = argv[0] if argv else "all"
+
+    # Server readiness. Neither builds the app, touches the DB or takes the lock.
+    if cmd == "check-config":
+        from facebook_scraper.config_check import check_config
+        return check_config()
+    if cmd == "test-email":
+        from facebook_scraper.config_check import test_email
+        return test_email()
 
     # A manual backfill should clear the whole backlog, not one run's budget.
     if cmd == "geocode-places":

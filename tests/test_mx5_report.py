@@ -96,6 +96,48 @@ class Verdict(unittest.TestCase):
         self.assertTrue(mx5_parts.compute_is_match(
             self.with_part("soft_top", available="yes")))
 
+    def test_rating_enum_is_in_the_schema_for_every_part(self):
+        for name, part in mx5_parts.SCHEMA["properties"]["parts"]["properties"].items():
+            self.assertEqual(part["properties"]["condition_rating"]["enum"],
+                             ["good", "fair", "poor", "unknown"], name)
+            self.assertIn("condition_rating", part["required"], name)
+
+    def test_poor_soft_top_never_matches(self):
+        self.assertFalse(mx5_parts.compute_is_match(
+            self.with_part("soft_top", available="yes", condition_rating="poor",
+                           condition="torn cover, no latches")))
+
+    def test_good_fair_unknown_soft_top_match(self):
+        for rating in ("good", "fair", "unknown"):
+            self.assertTrue(mx5_parts.compute_is_match(
+                self.with_part("soft_top", available="yes", condition_rating=rating)), rating)
+
+    def test_poor_blue_panel_does_not_match(self):
+        self.assertFalse(mx5_parts.compute_is_match(
+            self.with_part("bonnet", available="yes", is_blue=True, condition_rating="poor")))
+        self.assertTrue(mx5_parts.compute_is_match(
+            self.with_part("bonnet", available="yes", is_blue=True, condition_rating="fair")))
+
+    def test_missing_or_odd_rating_is_tolerated_as_unknown(self):
+        data = self.with_part("soft_top", available="yes")      # no rating at all
+        self.assertTrue(mx5_parts.compute_is_match(data))
+        data["parts"]["soft_top"]["condition_rating"] = "banana"
+        self.assertTrue(mx5_parts.compute_is_match(data))
+        self.assertIn("unknown", mx5_parts.wanted_parts_found(data)[0])
+
+    def test_found_line_shows_rating_and_condition_text(self):
+        found = mx5_parts.wanted_parts_found(self.with_part(
+            "soft_top", available="yes", condition_rating="fair", condition="cloudy window"))
+        self.assertEqual(found, ["Soft top (condition: fair - cloudy window)"])
+
+    def test_prompts_tell_the_model_to_rate_the_soft_top_of_a_parted_out_car(self):
+        listing = Listing(fb_id="x", title="Wrecking MX5", description="d")
+        for prompt in (mx5_parts.build_prompt(listing), mx5_parts.build_auction_prompt(listing)):
+            self.assertIn("parted out", prompt)
+            self.assertIn("ANY colour", prompt)
+            self.assertIn("condition_rating", prompt)
+            self.assertIn("rear window", prompt)
+
     def test_not_mx5_never_matches(self):
         data = self.with_part("soft_top", available="yes")
         data["listing_type"] = "not_mx5"
@@ -253,7 +295,8 @@ class Candidates(ReportBase):
             self.add(str(i), f"MX5 part {i}", found_via_category_id=self.cat.id,
                      first_seen_at=utcnow() - timedelta(minutes=i))
         db.session.add_all([
-            ListingAnalysis(listing_id="1", kind=mx5_parts.KIND, status="ok", attempts=1),
+            ListingAnalysis(listing_id="1", kind=mx5_parts.KIND, status="ok", attempts=1,
+                            result_json='{"_analysis_version": %d}' % mx5_parts.ANALYSIS_VERSION),
             ListingAnalysis(listing_id="2", kind=mx5_parts.KIND, status="error", attempts=2),
             ListingAnalysis(listing_id="3", kind=mx5_parts.KIND, status="error", attempts=3),
             # a different report's row must not count
@@ -263,6 +306,82 @@ class Candidates(ReportBase):
         ids = [l.fb_id for l in mx5_parts.find_candidates()]
         self.assertEqual(ids, ["2", "4", "5"])             # newest first, 1 done, 3 gave up
         self.assertEqual([l.fb_id for l in mx5_parts.find_candidates(limit=2)], ["2", "4"])
+
+
+class Reanalysis(ReportBase):
+    def stored(self, listing_id, data, notified=False, **kw):
+        row = ListingAnalysis(listing_id=listing_id, kind=mx5_parts.KIND, status="ok",
+                              is_match=mx5_parts.compute_is_match(data),
+                              result_json=json.dumps(data),
+                              notified_at=utcnow() if notified else None, **kw)
+        db.session.add(row)
+        db.session.commit()
+        return row
+
+    def test_old_version_is_reanalysed_newest_first_within_cap(self):
+        self.seed()
+        for i in range(1, 5):
+            self.add(str(i), f"MX5 part {i}", found_via_category_id=self.cat.id,
+                     first_seen_at=utcnow() - timedelta(minutes=i))
+        self.stored("1", good_result())                                       # v1: no stamp
+        self.stored("2", dict(good_result(), _analysis_version=2))            # current
+        self.stored("3", dict(good_result(), _analysis_version=1))            # old
+        ids = [l.fb_id for l in mx5_parts.find_candidates()]
+        self.assertEqual(ids, ["1", "3", "4"])
+        self.assertEqual([l.fb_id for l in mx5_parts.find_candidates(limit=2)], ["1", "3"])
+
+    def test_failed_reanalysis_keeps_old_answer_and_stops_after_max_attempts(self):
+        self.seed()
+        listing = self.add("1", "MX5 hood", found_via_category_id=self.cat.id)
+        hit = good_result()
+        hit["parts"]["soft_top"]["available"] = "yes"
+        old = self.stored("1", hit, notified=True, attempts=1)
+        for n in range(2):
+            self.assertTrue(mx5_parts.needs_analysis(old))
+            mx5_parts.record_analysis(listing, {"ok": False, "error": "boom"}, 0)
+        row = ListingAnalysis.query.one()
+        self.assertEqual((row.status, row.is_match, row.attempts), ("ok", True, 3))
+        self.assertFalse(mx5_parts.needs_analysis(row))
+
+    def test_success_stamps_version_and_is_not_redone(self):
+        self.seed()
+        listing = self.add("1", "MX5 hood", found_via_category_id=self.cat.id)
+        row = mx5_parts.record_analysis(
+            listing, {"ok": True, "data": good_result(), "error": None}, 0)
+        self.assertEqual(row.result["_analysis_version"], mx5_parts.ANALYSIS_VERSION)
+        self.assertFalse(mx5_parts.needs_analysis(row))
+
+    def test_reanalysis_does_not_re_email_an_already_notified_listing(self):
+        self.seed()
+        self.add("1", "MX5 wrecker", found_via_category_id=self.cat.id,
+                 first_seen_at=utcnow())
+        self.add("2", "MX5 wrecker 2", found_via_category_id=self.cat.id,
+                 first_seen_at=utcnow() - timedelta(minutes=1))
+        self.add("3", "MX5 wrecker 3", found_via_category_id=self.cat.id,
+                 first_seen_at=utcnow() - timedelta(minutes=2))
+        top = good_result()
+        top["parts"]["soft_top"].update(available="yes", fits_nb="yes", condition_rating="good")
+        self.stored("1", top, notified=True)         # match, already emailed
+        self.stored("2", good_result())              # not a match before
+        self.stored("3", top, notified=True)         # emailed, now judged poor
+        poor = good_result()
+        poor["parts"]["soft_top"].update(available="yes", condition_rating="poor")
+        ok = lambda d: {"ok": True, "data": d, "error": None, "cost_usd": 0,
+                        "duration_ms": 1, "raw_session_id": "s"}
+        calls = []
+        outcomes = [ok(top), ok(top), ok(poor)]
+        with mock.patch.object(mx5_parts, "prepare_photos", return_value=[]),                 mock.patch.object(claude_cli, "analyse",
+                                  lambda *a, **k: calls.append(1) or outcomes.pop(0)),                 mock.patch.dict(os.environ, {"MX5_MAX_PER_RUN": "5"}):
+            stats = mx5_parts.main()
+        self.assertEqual((stats["analysed"], stats["emailed_matches"]), (3, 1))
+        rows = {r.listing_id: r for r in ListingAnalysis.query.all()}
+        self.assertTrue(rows["2"].is_match and rows["2"].notified_at is not None)   # newly emailed
+        files = sorted(os.listdir(self.outbox))
+        body = open(os.path.join(self.outbox, files[0]), encoding="utf-8").read()
+        self.assertIn("MX5 wrecker 2", body)
+        self.assertNotIn("MX5 wrecker 3", body)
+        self.assertFalse(rows["3"].is_match)
+        self.assertEqual(len(os.listdir(self.outbox)), 2)
 
 
 class RunAndEmail(ReportBase):

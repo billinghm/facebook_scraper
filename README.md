@@ -322,7 +322,11 @@ default, editable in the category's Settings). MX-5 Parts turns it on: a parts
 donor needn't be registrable.
 
 Adapters live in `scrapers/auctions/<source>.py` and only fetch (contract in
-`base.py`); `scrapers/auctions/ingest.py` does all the database work, on its own
+`base.py`). Pickles is JSON, Manheim and Slattery are server-rendered pages, and
+Grays renders its lots in the browser, so its adapter loads the public search
+pages in headless Chromium (Playwright, already needed for the Facebook
+bootstrap) and reads the rendered page; it never calls Grays' search backend
+directly. `scrapers/auctions/ingest.py` does all the database work, on its own
 timer (`fb-auctions`) and not in `tasks.py all`. The Listings page filters by
 source. See `deploy/deploy.md` for the knobs.
 
@@ -357,3 +361,5 @@ comparables or the 7% haggle.
 | `deploy/` | systemd units + server setup, tuning knobs, gotchas |
 
 Deployment, tuning and troubleshooting: [`deploy/deploy.md`](deploy/deploy.md).
+
+**Server setup** (SMTP, Claude CLI login, timers, all without committing a secret): follow the checklist at the top of [`deploy/deploy.md`](deploy/deploy.md). In short: `bash deploy/server_setup.sh`, fill in `.env` (template: `deploy/facebook_scraper.env.example`), log `claude` in once, then `python tasks.py check-config` and `python tasks.py test-email`.

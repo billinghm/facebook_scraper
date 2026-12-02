@@ -1,0 +1,5 @@
+# Server-side files must keep LF endings even when checked out on Windows.
+*.sh text eol=lf
+deploy/*.service text eol=lf
+deploy/*.timer text eol=lf
+deploy/*.env.example text eol=lf

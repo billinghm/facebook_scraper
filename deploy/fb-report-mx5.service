@@ -31,7 +31,7 @@ Environment=PATH=/home/billinghm/.local/bin:/usr/local/bin:/usr/bin:/bin
 
 # Analyses per run. Each one is a Claude CLI call with up to MX5_MAX_PHOTOS
 # photos, and spends the owner's weekly usage allowance. See deploy.md.
-Environment=MX5_MAX_PER_RUN=20
+Environment=MX5_MAX_PER_RUN=40
 Environment=MX5_MAX_PHOTOS=10
 
 ExecStart=/home/billinghm/Documents/projects/portal/venv/bin/python /home/billinghm/Documents/projects/portal/apps/facebook_scraper/tasks.py report-mx5

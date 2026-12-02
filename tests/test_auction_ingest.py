@@ -347,8 +347,11 @@ class Isolation(Base):
     def test_one_failing_source_does_not_stop_the_others(self):
         broken = self.install(FakeAdapter("pickles", error=AuctionSourceError("cloudflare")))
         good = self.install(FakeAdapter("manheim", lots=[lot("9", source="manheim")]))
-        os.environ["FB_AUCTION_SOURCES"] = "pickles,manheim,grays"      # grays has no adapter
-        stats = ingest.run()
+        os.environ["FB_AUCTION_SOURCES"] = "pickles,manheim,grays"
+        # Stand in for an adapter that failed to import (None is what
+        # load_adapter caches for one), so it is reported, not fatal.
+        with mock.patch.dict(ingest._ADAPTERS, {"grays": None}):
+            stats = ingest.run()
         self.assertEqual(list(stats["failed"]), ["pickles"])
         self.assertEqual(stats["unavailable"], ["grays"])
         self.assertEqual(stats["new"], 1)

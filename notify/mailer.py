@@ -29,6 +29,11 @@ OUTBOX_DIR = os.path.join(_INSTANCE, "outbox")
 
 SMTP_TIMEOUT = 30
 
+# Every environment variable this module reads. The deploy env example must list
+# each one (tests/test_server_config.py checks).
+ENV_KEYS = ("SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD",
+            "SMTP_STARTTLS", "MAIL_FROM", "MAIL_TO")
+
 
 def _recipients() -> list[str]:
     return [a.strip() for a in os.environ.get("MAIL_TO", "").split(",") if a.strip()]

@@ -231,3 +231,5 @@ static/listing_photos/
 
 logs/
 .claude/
+# Server settings live in .env (gitignored above); only the template is committed.
+!deploy/*.env.example

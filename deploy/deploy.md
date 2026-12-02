@@ -1,8 +1,61 @@
 # Deploying the Marketplace scraper on nexus
 
-Two files: `fb-scrape.service` does the work, `fb-scrape.timer` decides when.
-Same shape as the `ct-scrape-*` units already on the box, with one deliberate
-difference — an irregular interval instead of a fixed clock time.
+## Server setup checklist
+
+The server is not always on, and these steps are done by the owner on it. No
+secret is ever committed: everything you fill in lives in `.env` (gitignored)
+or in the Claude CLI's own login store.
+
+1. **Pull** the repo on the server, then `cd apps/facebook_scraper`.
+2. **Run the setup script** (add `--dry-run` first to see what it will do):
+   ```bash
+   bash deploy/server_setup.sh --dry-run
+   bash deploy/server_setup.sh            # sudo is used only for /etc/systemd
+   ```
+   It installs the Python dependencies and **Playwright Chromium** (needed for
+   credential capture *and* the Grays auction adapter; add `--with-deps` on a
+   bare server), creates `.env` from `deploy/facebook_scraper.env.example`
+   (mode 600) **and stops there**, checks the `claude` CLI, and installs and
+   enables every `fb-*` timer with your user and paths substituted in.
+3. **Fill in `.env`** (`$EDITOR .env`): `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`,
+   `SMTP_PASSWORD`, `MAIL_FROM`, `MAIL_TO`. Leave `ANTHROPIC_API_KEY` unset.
+   Re-run the script; it carries on from step 2.
+4. **Log the Claude CLI in, once, as the service user**: run `claude`, type
+   `/login`, pick the subscription account. (Install it first if the script says
+   it is missing.) The reports then reuse that stored login, headless.
+5. **`python tasks.py check-config`**: read-only report. Everything should be
+   `ok` except what you have not done yet (it never prints secret values and
+   fails if `ANTHROPIC_API_KEY` is set anywhere).
+6. **`python tasks.py test-email`**: sends one line through your SMTP settings.
+   Without SMTP configured it writes the dry-run file to `instance/outbox/`
+   instead.
+7. **Facebook session**, one of:
+   - *Easiest:* on your Windows machine run `python init_session.py`, log in by
+     hand, then copy `instance/storage_state.json` to the server's `instance/`.
+     (`init_session.py` starts a visible Chrome, so it cannot run on a headless
+     server.)
+   - *Or* export your facebook.com cookies from a normal browser and run
+     `python import_cookies.py cookies.json` on the server.
+   Then, on the server: `python tasks.py bootstrap` (captures the GraphQL
+   credentials with the headless Chromium) and `python tasks.py all --limit 1`
+   (a one-pair smoke test).
+8. **Timers**: setup already ran `systemctl enable --now` on each. Confirm with
+   `systemctl list-timers 'fb-*' --all`, and fire one by hand:
+   `sudo systemctl start fb-report-mx5.service`.
+
+`python` above is the venv's (`<venv>/bin/python`). Re-running `server_setup.sh`
+is always safe: it only changes what differs.
+
+---
+
+The units in this directory: `fb-scrape` (sweep, enrich, match), `fb-auctions`,
+`fb-report-mx5` and `fb-report-fixers`, each a `.service` that does the work and
+a `.timer` that decides when. Same shape as the `ct-scrape-*` units already on
+the box; `fb-scrape` differs deliberately, with an irregular interval instead of
+a fixed clock time. The committed units are templates written for user
+`billinghm` and `/home/billinghm/Documents/projects/portal/...`;
+`server_setup.sh` rewrites the user and paths for the real machine when it
+installs them, so the repo copies are never edited.
 
 ---
 
@@ -111,7 +164,10 @@ that weights the staleness sort — rather than raising the budget for everythin
 
 ---
 
-## First-time setup
+## First-time setup (manual equivalent of `server_setup.sh`)
+
+Prefer the checklist above. These are the individual steps it performs, for when
+you want to do one by hand.
 
 ```bash
 cd ~/Documents/projects/portal
@@ -127,10 +183,10 @@ sudo "$VENV/bin/playwright" install-deps chromium     # shared libs, on a bare s
 
 cd apps/facebook_scraper
 
-# 3. Log in ONCE, by hand. This opens a real browser window, so it needs a
-#    desktop session — do it over VNC/X-forwarding, or run init_session.py on
-#    Windows and copy instance/storage_state.json to nexus.
-"$VENV/bin/python" init_session.py
+# 3. Log in ONCE, by hand. init_session.py opens a real Chrome window, so on a
+#    headless server run it on Windows and copy instance/storage_state.json to
+#    nexus, or use import_cookies.py with cookies exported from your browser.
+"$VENV/bin/python" init_session.py       # only where a desktop Chrome exists
 
 # 4. Anchors + a starter taxonomy (idempotent; skip if you'll add cars in the UI).
 "$VENV/bin/python" seed.py
@@ -146,11 +202,13 @@ take. That guard is deliberate: it fails closed rather than risk two writers.
 
 ## Install the units
 
-```bash
-cd ~/Documents/projects/portal/apps/facebook_scraper/deploy
+`bash deploy/server_setup.sh` does this for all four pairs (see the checklist).
+By hand, the units must first have `User=`, `WorkingDirectory=`, `ExecStart=`
+and the `/home/billinghm` PATH rewritten for your machine, which is what the
+script's `sed` step does; copying the committed files unedited only works if the
+user and paths happen to match.
 
-# Edit User=, WorkingDirectory= and ExecStart= first if your user or paths
-# differ from billinghm / the paths above.
+```bash
 sudo cp fb-scrape.service fb-scrape.timer /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now fb-scrape.timer
@@ -187,8 +245,20 @@ Matching rebuild complete: {'auto_matched': 71, 'review_pending': 2, 'categorise
 
 ## Tuning
 
-Everything is an environment variable, set per-unit in `fb-scrape.service`.
-Changing one needs `sudo systemctl daemon-reload`.
+Everything is an environment variable. Two places set them:
+
+- **`.env`** (see `deploy/facebook_scraper.env.example`, which lists every
+  setting with its code default). `tasks.py` loads it before importing anything
+  else, so timers, dashboard buttons and manual runs all see it.
+- **`Environment=` lines in the units**, which *win* over `.env` (the process
+  environment is never overridden). The units pin the budgets in the tables
+  below; to change one of those, edit the unit and run
+  `sudo systemctl daemon-reload` (note `server_setup.sh` overwrites the
+  installed units from the repo copies, so change them in the repo too). A
+  setting the units do not pin can simply go in `.env`.
+
+The Defaults below are the code defaults; where a unit pins something else, the
+table says so.
 
 | Variable | Default | Effect |
 |---|---|---|
@@ -340,10 +410,11 @@ and text to the **Claude Code CLI**, and email the results.
 
 | Unit | Runs | Command | Per-run cap |
 |---|---|---|---|
-| `fb-report-mx5` | daily, ~07:00 | `tasks.py report-mx5` | `MX5_MAX_PER_RUN=40` |
-| `fb-report-fixers` | 00:30, 06:30, 12:30, 18:30 | `tasks.py report-fixers` | `FIXER_MAX_PER_RUN=30` |
+| `fb-report-mx5` | daily, ~07:00 | `tasks.py report-mx5` | `MX5_MAX_PER_RUN=40` (unit) |
+| `fb-report-fixers` | 00:30, 06:30, 12:30, 18:30 | `tasks.py report-fixers` | `FIXER_MAX_PER_RUN=30` (unit) |
 
-Install them the same way as the scrape units (enable the **timers**):
+`server_setup.sh` installs these too. By hand, the same way as the scrape units
+(enable the **timers**):
 
 ```bash
 sudo cp fb-report-mx5.service fb-report-mx5.timer fb-report-fixers.service fb-report-fixers.timer /etc/systemd/system/
@@ -373,11 +444,14 @@ attempts), so one catch-up run after a long outage covers everything.
    a backstop, but keep them out.
 3. **`claude` must be findable by the unit.** systemd does not read shell
    profiles; the units set `PATH` to include `~/.local/bin` (where the native
-   installer puts it). If it is installed elsewhere, edit that line or set
-   `CLAUDE_BIN=/full/path/to/claude`. Check as the service user with
-   `sudo -u billinghm env PATH=... which claude`.
+   installer puts it). If it is installed elsewhere, set
+   `CLAUDE_BIN=/full/path/to/claude` in `.env` (or edit the unit's `PATH`).
+   Check the login without spending any usage, as the service user:
+   `claude auth status` (also done by `tasks.py check-config` and
+   `server_setup.sh`).
 4. **SMTP settings** go in `apps/facebook_scraper/.env` (gitignored, loaded by
-   `tasks.py`; `chmod 600` it): `SMTP_HOST`, `SMTP_PORT` (587), `SMTP_USER`,
+   `tasks.py` before anything else; `chmod 600` it; template:
+   `deploy/facebook_scraper.env.example`): `SMTP_HOST`, `SMTP_PORT` (587), `SMTP_USER`,
    `SMTP_PASSWORD`, `SMTP_STARTTLS` (on), `MAIL_FROM`, `MAIL_TO`
    (comma-separated). With any of host/from/to missing, mail is not sent: each
    digest is written to `instance/outbox/` as `.html` and `.txt`, and counted as
@@ -392,9 +466,9 @@ not money, it is **usage against the weekly limit**, so the caps matter:
 
 | Variable | Default | Effect |
 |---|---|---|
-| `MX5_MAX_PER_RUN` | 40 | CLI calls per MX-5 run (~35 s each, so a full run is ~25 min holding the lock). |
+| `MX5_MAX_PER_RUN` | 40 (unit pins 40) | CLI calls per MX-5 run (~35 s each, so ~25 min holding the lock at the cap). |
 | `MX5_MAX_PHOTOS` | 10 | Photos per call. |
-| `FIXER_MAX_PER_RUN` | 30 | CLI calls per fixer run (~20 min at the cap). Only the first runs hit it — the backlog. |
+| `FIXER_MAX_PER_RUN` | 30 (unit pins 30) | CLI calls per fixer run (~20 min at the cap). Only the first runs hit it — the backlog. |
 | `FIXER_MAX_PHOTOS` | 10 | Photos per call. |
 | `FIXER_MAX_PRICE` | 6000 | Asking-price ceiling for fixer prospects. |
 | `FIXER_RECHECK_MAX` | 20 | Shortlisted cars re-fetched per run to confirm they are still for sale. |

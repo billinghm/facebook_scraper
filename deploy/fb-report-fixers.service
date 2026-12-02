@@ -31,7 +31,7 @@ Environment=PATH=/home/billinghm/.local/bin:/usr/local/bin:/usr/bin:/bin
 
 # Analyses per run. Each one is a Claude CLI call with up to FIXER_MAX_PHOTOS
 # photos, and spends the owner's weekly usage allowance. See deploy.md.
-Environment=FIXER_MAX_PER_RUN=15
+Environment=FIXER_MAX_PER_RUN=30
 Environment=FIXER_MAX_PHOTOS=10
 # Asking-price ceiling for a prospect, and how many shortlisted cars are
 # re-fetched per run to confirm they are still for sale (one request each).
