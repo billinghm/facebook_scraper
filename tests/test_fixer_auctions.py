@@ -185,8 +185,8 @@ class Job(Base):
             auction_end=now + timedelta(days=1))
         lot(self, "pickles-b", source="pickles", auction_end=now + timedelta(days=2))
         lot(self, "grays-c", auction_end=now + timedelta(days=4))       # past both caps
-        lot(self, "grays-sky", title="2008 Nissan Skyline Petrol", make="Nissan",
-            model="Skyline", location_state="WA", location_text="Jandakot, WA")
+        lot(self, "grays-sky", title="1998 Nissan Skyline Petrol", make="Nissan",
+            model="Skyline", year=1998, location_state="WA", location_text="Jandakot, WA")
 
         hit = dict(analysis()["data"], resale_low=6000, resale_high=8000,
                    repair_cost_low=500, repair_cost_high=1500)
@@ -219,7 +219,7 @@ class Job(Base):
         for needle in ("Fixer prospects: 1 new car in Brisbane, 2 at auction, "
                        "1 Skyline/MX-5 listed at auction", "== At auction ==", "Max bid",
                        "Break-even bid", "current bid $1,200", "no public price (Pickles",
-                       "Interesting at auction: Skylines and MX-5s", "2008 Nissan Skyline",
+                       "Interesting at auction: Skylines and MX-5s", "1998 Nissan Skyline",
                        "Jandakot, WA", "claude-sonnet-5-5 (backlog overflow)"):
             self.assertIn(needle, text)
 
@@ -233,7 +233,7 @@ class Job(Base):
 
     def test_a_new_skyline_alone_sends_an_email(self):
         lot(self, "pickles-sky", source="pickles", title="1999 Nissan Skyline",
-            make="Nissan", model="Skyline", location_state="VIC")
+            make="Nissan", model="Skyline", year=1999, location_state="VIC")
         stats, calls = self.run_job([], env={"FIXER_AUCTION_MAX_PER_RUN": "0",
                                              "FIXER_AUCTION_OVERFLOW_MAX_PER_RUN": "0"})
         self.assertEqual(calls, [])
@@ -250,7 +250,7 @@ class Job(Base):
 class Watch(Base):
     def test_nationwide_live_lots_only_once(self):
         now = utcnow()
-        lot(self, "grays-sky", title="2008 Nissan Skyline", location_state="WA")
+        lot(self, "grays-sky", title="1998 Nissan Skyline", year=1998, location_state="WA")
         lot(self, "pickles-mx", source="pickles", title="Mazda MX5 Roadster")
         lot(self, "grays-ended", title="1998 Nissan Skyline", auction_end=now - timedelta(hours=1))
         lot(self, "grays-cx5", title="2018 Mazda CX-5")
@@ -260,6 +260,18 @@ class Watch(Base):
         labels = {r.listing_id: r.result["watch"] for r in
                   ListingAnalysis.query.filter_by(kind=fixers.WATCH_KIND)}
         self.assertEqual(labels, {"grays-sky": "Skyline", "pickles-mx": "MX-5"})
+
+    def test_skylines_after_2005_are_not_watched(self):
+        lot(self, "pickles-v36", source="pickles", title="2007 Nissan Skyline", year=2007)
+        lot(self, "grays-v36", title="2008 Nissan Skyline Petrol", year=2008)
+        lot(self, "pickles-r34", source="pickles", title="1999 Nissan Skyline", year=1999)
+        lot(self, "pickles-2005", source="pickles", title="2005 Nissan Skyline", year=2005)
+        lot(self, "pickles-noyear", source="pickles", title="Nissan Skyline", year=None)
+        lot(self, "pickles-mx-new", source="pickles", title="2019 Mazda MX-5", year=2019)
+        fixers.record_watch_lots()
+        watched = {r.listing_id for r in ListingAnalysis.query.filter_by(kind=fixers.WATCH_KIND)}
+        self.assertEqual(watched, {"pickles-r34", "pickles-2005", "pickles-noyear",
+                                   "pickles-mx-new"})
 
 
 class LastBids(Base):
