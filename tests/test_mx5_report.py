@@ -425,6 +425,64 @@ class Reanalysis(ReportBase):
         self.assertEqual(len(os.listdir(self.outbox)), 2)
 
 
+class Skylines(ReportBase):
+    def sky(self, fb_id, title="1996 Nissan Skyline GTS-T", **kw):
+        defaults = dict(fb_category_id=VEHICLE_CATEGORY_ID, location_state="NSW",
+                        location_text="Sydney, NSW", year=1996, is_part=False,
+                        first_seen_at=utcnow(), price_amount=20000.0)
+        defaults.update(kw)
+        return self.add(fb_id, title, **defaults)
+
+    def names(self):
+        return {r.listing_id for r in ListingAnalysis.query.filter_by(
+            kind=mx5_parts.SKYLINE_KIND) if r.notified_at is None}
+
+    def test_which_listings_count(self):
+        self.sky("qld", location_state="QLD", location_text="Toowoomba, QLD")
+        self.sky("nsw")
+        self.sky("vic", location_state="VIC", location_text="Melbourne, VIC")
+        self.sky("r33", "1994 Nissan R33 GTST", year=1994)
+        self.sky("gtr32", "1991 Nissan GTR32 1000HP", year=1991)
+        self.sky("noyear", "Nissan skyline", year=None)
+        self.sky("wa", location_state="WA", location_text="Perth, WA")
+        self.sky("v36", "2007 Nissan Skyline", year=2007)
+        self.sky("part", is_part=True)
+        self.sky("panel", fb_category_id="757715671026531")
+        self.sky("wreck", "R33 Skyline wrecking")
+        self.sky("van", "Skyline caravan", year=1990)
+        self.sky("notnissan", "Yamaha R34", year=2000)
+        self.sky("sold", is_sold=True)
+        self.assertEqual(mx5_parts.record_skylines(), 6)
+        self.assertEqual(self.names(), {"qld", "nsw", "vic", "r33", "gtr32", "noyear"})
+        self.assertEqual(mx5_parts.record_skylines(), 0)
+
+    def test_first_run_skips_old_news_later_runs_do_not(self):
+        old = utcnow() - timedelta(days=10)
+        self.sky("old", first_seen_at=old)
+        self.sky("new")
+        self.assertEqual(mx5_parts.record_skylines(), 1)
+        self.assertEqual(self.names(), {"new"})
+        self.sky("late", first_seen_at=old)             # e.g. the report was off for a week
+        self.assertEqual(mx5_parts.record_skylines(), 1)
+        self.assertEqual(self.names(), {"new", "late"})
+
+    def test_emailed_once_and_alone(self):
+        self.sky("a", "1996 Nissan Skyline R33", odometer_km=150000)
+        self.sky("b", "1989 Nissan Skyline", price_amount=1234.0, price_is_placeholder=True,
+                 location_state="VIC", location_text="Geelong, VIC", year=1989)
+        mx5_parts.record_skylines()
+        out = mx5_parts.notify_pending()
+        self.assertEqual((out["matches"], out["skylines"], out["emailed"]), (0, 2, True))
+        text = next(open(os.path.join(self.outbox, f), encoding="utf-8").read()
+                    for f in os.listdir(self.outbox) if f.endswith(".txt"))
+        for needle in ("Skylines: 2 new in QLD, NSW, VIC", "== New Skylines: NSW ==",
+                       "== New Skylines: VIC ==", "150,000 km", "price on enquiry",
+                       "not judged"):
+            self.assertIn(needle, text)
+        self.assertNotIn("AI model", text)
+        self.assertEqual(mx5_parts.notify_pending()["skylines"], 0)
+
+
 class RunAndEmail(ReportBase):
     def run_report(self, outcomes):
         """Run main() with canned CLI outcomes and no network."""
