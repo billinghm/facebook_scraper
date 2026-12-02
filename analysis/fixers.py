@@ -45,6 +45,9 @@ AUCTION_KIND = "fixer_auction"
 # the owner to see, no CLI call. Rows exist only to email each lot once.
 WATCH_KIND = "fixer_watch"
 WATCH_RE = re.compile(r"\b(skyline|mx-?5|miata|eunos)\b", re.I)
+# Skylines after 2005 are the V36/V37 sedans and coupes (Infiniti G35/G37 under
+# another badge), not what the owner is watching for. Unknown years are kept.
+WATCH_SKYLINE_MAX_YEAR = 2005
 STATUTORY_RE = re.compile(r"\bstatutory\b", re.I)
 # A lot ending sooner than this after the run is no use in an email.
 AUCTION_MIN_LEAD = timedelta(hours=2)
@@ -432,7 +435,11 @@ def watch_label(listing: Listing) -> str | None:
     found = WATCH_RE.search(f"{listing.title or ''} {listing.model or ''}")
     if not found:
         return None
-    return "Skyline" if found.group(1).lower() == "skyline" else "MX-5"
+    if found.group(1).lower() == "skyline":
+        if listing.year is not None and listing.year > WATCH_SKYLINE_MAX_YEAR:
+            return None
+        return "Skyline"
+    return "MX-5"
 
 
 def record_watch_lots(now=None) -> int:
