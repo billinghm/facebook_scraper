@@ -35,6 +35,8 @@ Usage:
     python tasks.py sold mazda mx-5 [year]   # auction sold history (read-only)
     python tasks.py check-config     # read-only: SMTP, Claude CLI login, sessions, timers (no secrets printed)
     python tasks.py test-email       # send one test email (or write the dry-run file if SMTP is unset)
+    python tasks.py claude-status    # read-only: is analysis paused (usage limit / logged out / overloaded)?
+    python tasks.py claude-resume    # clear that pause and give back retries it cost; next run tries again
 """
 import os
 import sys
@@ -111,6 +113,22 @@ def main(argv=None) -> int:
     if cmd == "test-email":
         from facebook_scraper.config_check import test_email
         return test_email()
+
+    # Claude CLI pause (analysis/claude_pause.py). Status is read-only and needs
+    # no app; resume also repairs retry counts, so it builds the app.
+    if cmd == "claude-status":
+        from facebook_scraper.analysis import claude_pause
+        print(claude_pause.describe(claude_pause.read_state()))
+        return 0
+    if cmd == "claude-resume":
+        from facebook_scraper.analysis import claude_pause
+        from facebook_scraper.app import app
+        had = claude_pause.clear()
+        with app.app_context():
+            fixed = claude_pause.repair_rows()
+        print("Pause cleared." if had else "There was no pause.")
+        print(f"Reset retries on {fixed} analysis row(s) that had only hit a usage/login/overload failure.")
+        return 0
 
     # A manual backfill should clear the whole backlog, not one run's budget.
     if cmd == "geocode-places":
@@ -284,25 +302,13 @@ def main(argv=None) -> int:
     # re-scrape: raw_search_json was kept precisely so a field nobody thought
     # to extract could be filled in later.
     if cmd == "backfill":
-        import json as _json
         from facebook_scraper.app import app
-        from facebook_scraper.db_instance import db
+        from facebook_scraper.maintenance import backfill_fb_category_ids
         from facebook_scraper.models import Listing, VEHICLE_CATEGORY_ID
 
         with app.app_context():
-            rows = Listing.query.filter(Listing.raw_search_json.isnot(None),
-                                        Listing.fb_category_id.is_(None)).all()
-            filled = 0
-            for listing in rows:
-                try:
-                    cat = _json.loads(listing.raw_search_json).get(
-                        "marketplace_listing_category_id")
-                except ValueError:
-                    continue
-                if cat:
-                    listing.fb_category_id = str(cat)
-                    filled += 1
-            db.session.commit()
+            # The same step the `all` job runs automatically.
+            filled = backfill_fb_category_ids()["filled"]
 
             total = Listing.query.count()
             known = Listing.query.filter(Listing.fb_category_id.isnot(None)).count()

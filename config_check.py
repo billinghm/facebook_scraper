@@ -114,6 +114,22 @@ def check_config(environ=None, out=print, run=_run, platform=None) -> int:
         else:
             line(_FAIL, "not logged in: run `claude` as the service user and /login")
 
+    from facebook_scraper.analysis import claude_pause
+    state = claude_pause.read_state()
+    if state:
+        line(_WARN, claude_pause.describe(state).replace("\n", "\n         "))
+    else:
+        line(_OK, "analysis is not paused (instance/claude_pause.json absent)")
+
+    from facebook_scraper import alerts
+    active = alerts.active()
+    out("\nActive alerts (instance/alerts.json, read by the portal digest)")
+    if active:
+        for text in alerts.describe(active):
+            line(_WARN, text)
+    else:
+        line(_OK, "none")
+
     # ── Facebook session + browser ──────────────────────────────────────────
     out("\nFacebook session")
     for name, hint in (("storage_state.json", "init_session.py or import_cookies.py"),

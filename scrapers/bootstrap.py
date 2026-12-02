@@ -239,11 +239,13 @@ def capture(headless: bool = True) -> dict:
         save_sample(sample)
 
     if not captured:
-        raise RuntimeError(
-            "Loaded Marketplace but never saw a search GraphQL request. Facebook may "
-            "have changed its request shape — re-run with headless=False to watch, "
-            "and check instance/ for a sample response."
-        )
+        message = ("Loaded Marketplace but never saw a search GraphQL request. Facebook may "
+                   "have changed its request shape — re-run with headless=False to watch, "
+                   "and check instance/ for a sample response.")
+        # Usually an expired login (Marketplace shows a login wall): tell the digest.
+        from ..health import session_bootstrap_failed
+        session_bootstrap_failed(message)
+        raise RuntimeError(message)
 
     captured["cookies"] = {c["name"]: c["value"] for c in cookies}
     save_gql_session(captured)

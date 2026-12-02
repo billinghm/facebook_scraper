@@ -457,6 +457,39 @@ attempts), so one catch-up run after a long outage covers everything.
    digest is written to `instance/outbox/` as `.html` and `.txt`, and counted as
    delivered so it is not re-sent later.
 
+### When Claude runs out of usage (or is logged out)
+
+The reports classify each failed CLI call (`analysis/claude_cli.py`). A **usage
+limit** (5-hour or weekly), a **logged-out CLI** or an **overloaded API** is not
+the listing's fault, so the run stops calling the CLI, leaves that listing's
+retry count alone, and writes a pause to `instance/claude_pause.json`. Until it
+expires both reports skip every CLI call (they still recheck the fixer shortlist
+and email matches already found). The pause is recorded as an alert in
+`instance/alerts.json` for the portal's daily digest; this app sends no alert email itself.
+
+| Pause | Lasts until | What to do |
+|---|---|---|
+| usage limit | the reset time in the CLI's message, else `CLAUDE_PAUSE_LIMIT_MINUTES` (60) | nothing; the next run after that tries one listing and carries on if it works |
+| overloaded | 15 minutes | nothing |
+| logged out | until fixed | as the service user run `claude`, then `/login`; then `tasks.py claude-resume` (or wait: the next run clears it once a call succeeds) |
+
+Timeouts and other failures still count an attempt against that listing (3
+strikes). `tasks.py claude-status` prints the pause (also shown by
+`check-config`); `tasks.py claude-resume` clears it and gives back the retries
+that earlier runs had burned on limit/login/overload errors (this repair also runs
+automatically at the start of every report).
+
+### Alerts for the portal digest
+
+`instance/alerts.json` lists what is wrong right now (removed when it resolves):
+`claude_usage_limit`, `claude_logged_out`, `claude_overloaded` (above);
+`fb_session_expired` (credential capture failed, or two runs in a row swept 10+
+searches and saw nothing while listing pages also failed: copy a fresh
+`storage_state.json` + `gql_session.json` from a machine where `init_session.py`
+was run, or use `import_cookies.py`); `auction_<source>_failing` (every fetch from
+that source failed for 24 h). `tasks.py check-config` lists them. The `all` job
+also fills missing `fb_category_id` values from stored payloads before it sweeps.
+
 ### What it costs, and the caps
 
 Every analysis is one CLI call with up to 10 photos (`MX5_MAX_PHOTOS`,

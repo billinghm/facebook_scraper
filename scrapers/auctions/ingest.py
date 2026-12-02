@@ -433,6 +433,8 @@ def run(sources: list[str] | None = None, budget: int | None = None) -> dict:
         if src not in stats["failed"]:
             stats["expired"] += expire_ended(src, ids)
 
+    from ... import health
+    health.check_auctions(stats, set(seen_by_source))
     logger.info("Auction ingest complete: %s", stats)
     return stats
 

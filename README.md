@@ -208,6 +208,7 @@ CLI, while API credits cost money. Code does everything deterministic — choosi
 candidates, fetching photos, pricing, scoring, emailing — and the CLI is called
 once per listing, with all its photos, only for the judgement. See "Scope, and
 the MX-5 parts report" above, `analysis/fixers.py`, and `deploy/deploy.md`.
+If the CLI is out of usage, logged out or overloaded, both reports pause (`instance/claude_pause.json`, an alert in `instance/alerts.json`, no listing loses a retry); see `tasks.py claude-status` / `claude-resume` and deploy.md.
 
 ### Resale prices come from real comparables, Brisbane first
 

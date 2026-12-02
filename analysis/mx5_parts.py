@@ -34,7 +34,7 @@ from ..logging_setup import logger
 from ..models import (SOURCE_FACEBOOK, CarModel, CategoryTerm, Listing,
                       ListingAnalysis, SearchCategory, SearchLocation, place_key, utcnow)
 from ..notify import mailer
-from . import claude_cli, galleries
+from . import claude_cli, claude_pause, galleries
 
 KIND = "mx5_parts"
 # Auction lots are analysed under their own kind: the same schema and verdict, a
@@ -736,7 +736,10 @@ def main() -> dict:
     holds the scrape lock."""
     stats = {"candidates": 0, "auction_candidates": 0, "analysed": 0, "errors": 0,
              "skipped": 0, "new_matches": 0, "cost_usd": 0.0}
-    candidates = find_candidates(limit=max_per_run())
+    # Paused (usage limit, logged out, overloaded): no CLI calls at all this
+    # run. The digest of already-analysed matches below needs no CLI, so it runs.
+    paused = claude_pause.start_of_run(stats)
+    candidates = [] if paused else find_candidates(limit=max_per_run())
     stats["candidates"] = len(candidates)
     stats["auction_candidates"] = sum(1 for l in candidates if l.is_auction)
 
@@ -747,8 +750,12 @@ def main() -> dict:
             continue
         prompt = build_auction_prompt(listing) if listing.is_auction else build_prompt(listing)
         outcome = claude_cli.analyse(prompt, photos, SCHEMA)
-        row = record_analysis(listing, outcome, len(photos))
         stats["cost_usd"] += outcome.get("cost_usd") or 0.0
+        # A usage limit / logged-out CLI / overload is not this listing's fault:
+        # leave its row untouched (no attempt, no error) and stop the run.
+        if claude_pause.handle_outcome(outcome, stats):
+            break
+        row = record_analysis(listing, outcome, len(photos))
         if row.status == "ok":
             stats["analysed"] += 1
             stats["new_matches"] += int(row.is_match)

@@ -24,7 +24,9 @@ from datetime import datetime, timezone
 from .analysis.fixers import main as run_fixers_report
 from .analysis.mx5_parts import main as run_mx5_report
 from .geo import main as run_geocode_places
+from . import health
 from .logging_setup import logger
+from .maintenance import run_backfill
 from .matcher import run_matching
 from .pricing import take_snapshot as run_price_snapshot
 from .scrapers.auctions.ingest import main as run_auctions, main_photos as run_auction_photos
@@ -63,6 +65,10 @@ STEPS = {
     "detail":  ("Listing enrichment", run_detail),
     "recheck": ("Availability recheck", run_recheck),
     "match":   ("Taxonomy matching", run_matching),
+    # Fills fb_category_id from the raw search payloads when any are missing
+    # (pricing comparables need it). A single indexed lookup when there is
+    # nothing to do.
+    "backfill_categories": ("Category backfill", run_backfill),
     # Geocodes the "Town, STATE" labels local categories learned and switches off
     # the ones far outside their radius. Network (Nominatim, 1 req/s) but capped
     # by FB_GEOCODE_BUDGET and never raises: it must not fail or delay a run.
@@ -100,7 +106,7 @@ JOBS = {
     # all: also snapshots prices. It is the job that runs whenever the server
     # is up, so history accrues on every day the box is on — a dedicated
     # daily timer would just miss the days it happened to be off.
-    "all":     ["search", "geocode_places", "detail", "recheck", "match", "price_snapshot"],
+    "all":     ["backfill_categories", "search", "geocode_places", "detail", "recheck", "match", "price_snapshot"],
     # geocode-places: manual backfill (tasks.py geocode-places [--limit N]).
     "geocode-places": ["geocode_places"],
     "price-snapshot": ["price_snapshot"],
@@ -244,6 +250,7 @@ def run_job(job_name: str, source: str = "scheduled") -> dict:
                 logger.exception("%s failed", label)
                 result["warnings"].append(f"{label}: {exc}")
 
+        health.check_session(result["steps"])      # never raises
         if result["warnings"]:
             result["success"] = False
             result["error"] = result["warnings"][0]

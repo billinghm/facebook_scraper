@@ -34,7 +34,7 @@ from ..models import (SOURCE_FACEBOOK, VEHICLE_CATEGORY_ID, Listing, ListingAnal
                       PriceHistory, SearchCategory, utcnow)
 from ..notify import mailer
 from ..scrapers import detail
-from . import claude_cli, galleries
+from . import claude_cli, claude_pause, galleries
 
 KIND = "fixer"
 CATEGORY_NAME = "Fixer Cars"
@@ -644,8 +644,12 @@ def main() -> dict:
              "cost_usd": 0.0}
     stats["recheck"] = recheck_shortlist()
 
+    # Paused (usage limit, logged out, overloaded): no CLI calls at all this
+    # run, but the recheck above and the digest below need no CLI, so they run.
+    paused = claude_pause.start_of_run(stats)
+
     cap = max_per_run()
-    candidates = find_candidates()
+    candidates = [] if paused else find_candidates()
     stats["candidates"] = len(candidates)
     # A prospect can turn out unsuitable only AFTER enrichment (no make, say), so
     # walk down the ranking until the cap of real analyses is met, bounding the
@@ -668,8 +672,12 @@ def main() -> dict:
         est = get_comps(listing)
         auction = get_auction_sold(listing)
         outcome = claude_cli.analyse(build_prompt(listing, est, auction), photos, SCHEMA)
-        row = record_analysis(listing, outcome, len(photos), est, auction)
         stats["cost_usd"] += outcome.get("cost_usd") or 0.0
+        # A usage limit / logged-out CLI / overload is not this listing's fault:
+        # leave its row untouched (no attempt, no error) and stop the run.
+        if claude_pause.handle_outcome(outcome, stats):
+            break
+        row = record_analysis(listing, outcome, len(photos), est, auction)
         if row.status == "ok":
             stats["analysed"] += 1
             stats["new_matches"] += int(row.is_match)
