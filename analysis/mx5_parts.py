@@ -423,7 +423,11 @@ def compute_is_match(data: dict) -> bool:
     """Does this analysis mean the owner should be told?
 
     ``listing_type != not_mx5`` AND ( any of bonnet / driver's guard / driver's
-    door is available AND blue, OR a soft top is available ). Computed here, in
+    door is available AND blue, OR a soft top is available ), and in either
+    case the part must not be judged to NOT fit an NB ("unknown" still counts:
+    NA and NB soft tops largely interchange, and the owner can check). The
+    first real run emailed a blue NA race bonnet that the model itself said
+    would not fit, which is why fit is part of the rule. Computed here, in
     code, from the structured answer; a model-supplied "is this a match" would
     be a second opinion about the buyer's wishes, which is not its job.
     Tolerates missing or malformed keys: anything absent counts as "no".
@@ -438,9 +442,11 @@ def compute_is_match(data: dict) -> bool:
         part = parts.get(name)
         return part if isinstance(part, dict) else {}
 
-    blue_panel = any(get(n).get("available") == "yes" and get(n).get("is_blue") is True
-                     for n in BLUE_PANELS)
-    soft_top = get("soft_top").get("available") == "yes"
+    def usable(name):
+        return get(name).get("available") == "yes" and get(name).get("fits_nb") != "no"
+
+    blue_panel = any(usable(n) and get(n).get("is_blue") is True for n in BLUE_PANELS)
+    soft_top = usable("soft_top")
     return blue_panel or soft_top
 
 

@@ -939,6 +939,56 @@ class AuctionScanState(db.Model):
         return f"<AuctionScanState {self.source}/{self.query_key} @{self.last_scanned_at}>"
 
 
+class AuctionSale(db.Model):
+    """The outcome of one ended auction lot (today: Slattery only).
+
+    Slattery keeps an ended lot's public page and shows ``salePrice`` on it, the
+    only real SOLD price this app can see. Kept apart from ``Listing`` on purpose:
+    an auction hammer price is a wholesale price (damaged, fleet and repo stock,
+    trade buyers) and must never be mixed into the private-resale comparables in
+    pricing.py. ``pricing.auction_sold_summary`` reads it; nothing else does.
+
+    ``outcome``: 'sold' | 'passed_in' (closed with no sale) | 'withdrawn' (reserved,
+    not currently distinguishable on the page) | 'unknown'. Two bookkeeping values
+    keep a page from being fetched twice and are never reported as history:
+    'not_vehicle' (a backfill id that turned out not to be a car) and 'gone'
+    (the page no longer carries the lot).
+    """
+    __bind_key__ = BIND_KEY
+    __table_args__ = (db.UniqueConstraint("source", "source_id", name="uq_auction_sale_lot"),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    source = db.Column(db.String, nullable=False)
+    source_id = db.Column(db.String, nullable=False)
+    # Listing.fb_id when we had ingested the lot; deliberately no foreign key, so
+    # the history outlives a purged listing.
+    listing_id = db.Column(db.String, index=True)
+    make = db.Column(db.String)
+    model = db.Column(db.String)
+    # pricing.norm_make() and the model's normalised tokens (space-joined), so
+    # lookups match the way the resale pool does.
+    make_key = db.Column(db.String, index=True)
+    model_tokens = db.Column(db.String)
+    variant = db.Column(db.String)
+    year = db.Column(db.Integer)
+    odometer_km = db.Column(db.Integer)
+    body_style = db.Column(db.String)
+    state = db.Column(db.String)
+    location_text = db.Column(db.String)
+    damage = db.Column(db.String)
+    wovr = db.Column(db.String)
+    driveable = db.Column(db.Boolean)
+    sold_price = db.Column(db.Integer)           # whole dollars; set only when sold
+    outcome = db.Column(db.String, nullable=False, index=True)
+    ended_at = db.Column(db.DateTime, index=True)
+    fetched_at = db.Column(db.DateTime, default=utcnow)
+    url = db.Column(db.String)
+    raw_json = db.Column(db.Text)
+
+    def __repr__(self):
+        return f"<AuctionSale {self.source}-{self.source_id} {self.outcome} {self.sold_price}>"
+
+
 # ── Data ──────────────────────────────────────────────────────────────────────
 class Listing(db.Model):
     """One Marketplace listing.

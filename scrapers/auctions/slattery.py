@@ -29,7 +29,7 @@ import logging
 import random
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 
 from .base import AuctionLot, AuctionQuery, AuctionSourceError
@@ -367,8 +367,13 @@ def _sleep_between() -> None:
     time.sleep(random.uniform(*DELAY_RANGE))
 
 
+request_count = 0       # HTTP requests this process has made (reported by the sold collector)
+
+
 def _http_get(url: str) -> str:
     """GET ``url`` -> HTML. Plain requests first, curl_cffi on a 403."""
+    global request_count
+    request_count += 1
     import requests
     try:
         r = requests.get(url, headers=HEADERS, timeout=TIMEOUT)
@@ -483,3 +488,85 @@ def fetch_sold_lot(asset_id: int | str) -> AuctionLot | None:
     html = _http_get(ASSET_URL.format(id=asset_id))
     d = parse_asset_page(html, asset_id)
     return build_lot(d, detail=None) if d else None
+
+
+# ------------------------------------------------------------ sold results
+#
+# An ended lot keeps its public page. ``assetStatusId`` as observed on real
+# pages: 14 = sold (``salePrice`` set), 11 = closed after bids with no sale, 9 =
+# closed with no bids, 7 = open/live, 12 = draft (no ``closesAt``). Only 14 is
+# relied on for a price (``salePrice`` itself is what we trust); the rest steer
+# how a no-sale is labelled. No page text separates "passed in" from "withdrawn
+# by the vendor", so ``withdrawn`` is never produced.
+
+# Page categories that are cars/utes/4WDs (``categoryCode`` on the asset page).
+# Used to filter backfill ids from the sitemap, which lists every kind of lot.
+VEHICLE_CATEGORY_CODES = ("motor-vehicles", "prestige-cars")
+
+STATUS_OPEN = 7
+STATUS_PASSED_IN = (9, 11)
+
+# Results post late: nothing is judged until a lot has been closed this long.
+SOLD_GRACE = timedelta(hours=2)
+# A lot still showing "open" this long after its end time is given up on.
+OPEN_STUCK_AFTER = timedelta(days=3)
+
+
+def sale_outcome(asset: dict, now: datetime | None = None,
+                 grace: timedelta = SOLD_GRACE) -> tuple[str | None, int | None]:
+    """(outcome, sold_price) for a lot page's asset dict.
+
+    ``outcome`` is 'sold', 'passed_in' or 'unknown', or None when the lot is not
+    yet final: no end time, ended inside the grace period, or still showing as
+    open shortly after its end (soft-close extensions, late result posting)."""
+    now = now or datetime.now(timezone.utc).replace(tzinfo=None)
+    closes = _naive_utc(asset.get("closesAt"))
+    if closes is None or closes > now - grace:
+        return None, None
+    sale = _dollars(asset.get("salePrice"))
+    if sale:
+        return "sold", sale
+    status = _to_int(asset.get("assetStatusId"))
+    if status == STATUS_OPEN and closes > now - OPEN_STUCK_AFTER:
+        return None, None
+    if status in STATUS_PASSED_IN:
+        return "passed_in", None
+    return "unknown", None
+
+
+def is_vehicle_asset(asset: dict) -> bool:
+    """True for a car-like lot page (category check + the same non-car title
+    filter the listing adapter uses)."""
+    if asset.get("categoryCode") not in VEHICLE_CATEGORY_CODES:
+        return False
+    return not _NON_CAR_RE.search(asset.get("name") or "")
+
+
+def fetch_asset(asset_id: int | str) -> dict | None:
+    """One lot page -> its raw asset dict (None when the page carries no such
+    lot: deleted, or not a lot id). Raises AuctionSourceError on HTTP failure."""
+    return parse_asset_page(_http_get(ASSET_URL.format(id=asset_id)), asset_id)
+
+
+SITEMAP_INDEX_PATH = "/sitemap.xml"
+_SITEMAP_ASSET_RE = re.compile(r"<loc>\s*[^<]*?/sitemap-asset/sitemap/(\d+)\.xml\s*</loc>")
+_SITEMAP_ID_RE = re.compile(r"<loc>\s*[^<]*?/assets/(\d+)\s*</loc>")
+
+
+def sitemap_asset_ids(max_files: int | None = None) -> list[int]:
+    """Every lot id the public sitemap lists, newest (highest id) first.
+
+    One request for the index plus one per asset sitemap (about 26 files of ~50
+    ids), each after the usual polite delay. The sitemap carries no category,
+    slug or useful ``lastmod``, so these ids still need a page fetch each to
+    tell a car from a pallet of tools."""
+    index = _http_get(BASE_URL + SITEMAP_INDEX_PATH)
+    files = sorted({int(n) for n in _SITEMAP_ASSET_RE.findall(index)})
+    if max_files is not None:
+        files = files[:max_files]
+    ids: set[int] = set()
+    for n in files:
+        _sleep_between()
+        xml = _http_get(f"{BASE_URL}/sitemap-asset/sitemap/{n}.xml")
+        ids.update(int(i) for i in _SITEMAP_ID_RE.findall(xml))
+    return sorted(ids, reverse=True)

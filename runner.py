@@ -28,6 +28,7 @@ from .logging_setup import logger
 from .matcher import run_matching
 from .pricing import take_snapshot as run_price_snapshot
 from .scrapers.auctions.ingest import main as run_auctions, main_photos as run_auction_photos
+from .scrapers.auctions.slattery_sold import main as run_slattery_sold
 from .scrapers.detail import main as run_detail, recheck as run_recheck
 from .scrapers.search import main as run_search
 
@@ -78,6 +79,9 @@ STEPS = {
     # rows with source != 'facebook'. Writes the DB, hence the lock.
     "auctions": ("Auction sources", run_auctions),
     "auction_photos": ("Auction thumbnails", run_auction_photos),
+    # Sold prices of ended Slattery lots (public lot pages), into AuctionSale.
+    # Capped by SLATTERY_SOLD_BUDGET page fetches; never raises.
+    "slattery_sold": ("Slattery sold prices", run_slattery_sold),
 }
 
 # Named jobs = ordered lists of steps.
@@ -111,7 +115,10 @@ JOBS = {
     # thumbnails for the ones that matched. Deliberately NOT part of "all": it
     # has its own six-hourly timer and its own budget (FB_AUCTION_BUDGET), and
     # the Facebook pipeline must not wait on, or be slowed by, a third-party site.
-    "auctions": ["auctions", "match", "auction_photos"],
+    # slattery_sold records what the Slattery lots that have ended since sold for.
+    "auctions": ["auctions", "slattery_sold", "match", "auction_photos"],
+    # slattery-sold: manual run (tasks.py slattery-sold [--limit N] [--backfill N]).
+    "slattery-sold": ["slattery_sold"],
 }
 
 

@@ -258,6 +258,33 @@ def get_comps(listing: Listing) -> dict | None:
     return est
 
 
+def get_auction_sold(listing: Listing) -> dict | None:
+    """What this make/model/year has sold for at auction (Slattery's public sold
+    prices), or None. REPORT-ONLY context: wholesale hammer prices that never
+    feed the resale estimate. Read-only; any failure counts as "none"."""
+    pricing = _load_pricing()
+    make, model = make_of(listing), listing.model
+    if pricing is None or not make or not model:
+        return None
+    try:
+        summary = pricing.auction_sold_summary(make, model, listing.year)
+    except Exception:
+        logger.exception("Auction sold lookup failed for %s", listing.fb_id)
+        return None
+    return summary if summary and summary.get("n") else None
+
+
+def auction_block(auction: dict | None) -> str:
+    """The prompt paragraph for :func:`get_auction_sold`, or "" when empty."""
+    pricing = _load_pricing()
+    line = pricing.auction_sold_line(auction) if pricing and auction else None
+    if not line:
+        return ""
+    return ("\nAUCTION SOLD PRICES (context only: auction hammer prices, wholesale, mostly "
+            "damaged, fleet or repo stock bought by the trade before the buyer's premium; "
+            f"NOT comparable to private resale, so do not anchor resale on them): {line}.\n")
+
+
 def _money(value) -> str:
     return "n/a" if value is None else f"${value:,.0f}"
 
@@ -314,7 +341,7 @@ def seller_line(listing: Listing) -> str:
     return "; ".join(parts)
 
 
-def build_prompt(listing: Listing, est: dict | None) -> str:
+def build_prompt(listing: Listing, est: dict | None, auction: dict | None = None) -> str:
     description = (listing.description or "(no description)").strip()[:6000]
     listed = (f"{(utcnow() - listing.posted_at).days} days ago" if listing.posted_at
               else "unknown")
@@ -335,7 +362,7 @@ WHAT TO DO:
 7. Give a verdict: strong_buy (clear profit with manageable risk), consider (possible, with caveats) or pass. Keep "summary" to two sentences for the buyer.
 
 {comps_block(est, listing)}
-
+{auction_block(auction)}
 THE LISTING:
 Title: {listing.title or "(untitled)"}
 Price: {_money(listing.price_amount)} (asking)
@@ -413,7 +440,7 @@ def compute_score(data: dict, price: float | None = None) -> float:
 
 
 def record_analysis(listing: Listing, outcome: dict, photos_used: int,
-                    est: dict | None) -> ListingAnalysis:
+                    est: dict | None, auction: dict | None = None) -> ListingAnalysis:
     row = ListingAnalysis.query.filter_by(listing_id=listing.fb_id, kind=KIND).first()
     if row is None:
         row = ListingAnalysis(listing_id=listing.fb_id, kind=KIND, attempts=0)
@@ -433,6 +460,10 @@ def record_analysis(listing: Listing, outcome: dict, photos_used: int,
                              "comps_national_median": ((est or {}).get("national") or {}).get("median"),
                              "comps_scope": (est or {}).get("scope"),
                              "comps_confidence": (est or {}).get("confidence", "none")}
+        if auction:
+            data["_computed"]["auction_sold"] = {
+                "n": auction.get("n"), "clean": auction.get("clean"),
+                "damaged": auction.get("damaged"), "passed_in": auction.get("passed_in")}
         row.status = "ok"
         row.result_json = json.dumps(data, separators=(",", ":"))
         row.is_match = compute_is_match(data)
@@ -518,6 +549,11 @@ def build_digest(new: list[ListingAnalysis], still: list[ListingAnalysis]) -> tu
                 market += f", national {_money(comp['comps_national_median'])}"
             if comp.get("comps_scope"):
                 market += f" ({comp['comps_scope']})"
+        auction_line = ""
+        sold_ctx = comp.get("auction_sold")
+        if sold_ctx:
+            pr = _load_pricing()
+            auction_line = (pr.auction_sold_line(sold_ctx) if pr else None) or ""
         repairs = "; ".join(
             f"{r.get('item')} ({_range(r.get('parts_cost_low'), r.get('parts_cost_high'))}, "
             f"{str(r.get('difficulty', '')).replace('_', ' ')})" for r in d.get("repairs") or [])
@@ -529,6 +565,7 @@ def build_digest(new: list[ListingAnalysis], still: list[ListingAnalysis]) -> tu
                  ("Repair cost", _range(d.get("repair_cost_low"), d.get("repair_cost_high"))),
                  ("Resale", f"{_range(d.get('resale_low'), d.get('resale_high'))} ({basis_txt})"),
                  *([("Market price", market)] if market else []),
+                 *([("Auction sold (wholesale, not comparable)", auction_line)] if auction_line else []),
                  ("Margin", _range(lo, hi)),
                  ("Hidden damage risk", d.get("hidden_damage_risk") or "unknown"),
                  ("Confidence", d.get("confidence") or "unknown")]
@@ -629,8 +666,9 @@ def main() -> dict:
             stats["skipped"] += 1
             continue
         est = get_comps(listing)
-        outcome = claude_cli.analyse(build_prompt(listing, est), photos, SCHEMA)
-        row = record_analysis(listing, outcome, len(photos), est)
+        auction = get_auction_sold(listing)
+        outcome = claude_cli.analyse(build_prompt(listing, est, auction), photos, SCHEMA)
+        row = record_analysis(listing, outcome, len(photos), est, auction)
         stats["cost_usd"] += outcome.get("cost_usd") or 0.0
         if row.status == "ok":
             stats["analysed"] += 1

@@ -205,6 +205,8 @@ Changing one needs `sudo systemctl daemon-reload`.
 | `FB_AUCTION_MAX_PAGES` | 3 | Result pages per auction query. |
 | `FB_AUCTION_SOURCES` | all four | Comma list of auction sources to run (`pickles,manheim,grays,slattery`). Drops a blocking site without a code change. |
 | `FB_AUCTION_PHOTO_BUDGET` | 60 | Thumbnails downloaded per auction run, for classified lots only. |
+| `SLATTERY_SOLD_BUDGET` | 30 | Slattery lot pages fetched per run to record sold prices of ended lots (the `slattery_sold` step of the `auctions` job). 0 disables. |
+| `SLATTERY_SOLD_GRACE_HOURS` | 2 | How long after a lot closes before its result is read (results post late). |
 
 Thresholds are also settable **per model** on the Cars page, which is usually
 what you want — the env vars are only the fallback default.

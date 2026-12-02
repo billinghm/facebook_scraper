@@ -30,6 +30,9 @@ Usage:
     python tasks.py auctions         # fetch auction lots (Pickles, Manheim, Grays, Slattery) + match
     python tasks.py auctions --source pickles --limit 2   # smoke test: one source, two queries
     python tasks.py auction-test pickles mazda mx-5       # one adapter fetch, printed, nothing written
+    python tasks.py slattery-sold [--limit N] [--backfill N]   # record sold prices of ended Slattery lots
+                                     # (--backfill N: also N never-seen lot ids from the sitemap; opt-in)
+    python tasks.py sold mazda mx-5 [year]   # auction sold history (read-only)
 """
 import os
 import sys
@@ -60,9 +63,20 @@ def main(argv=None) -> int:
             # command is being smoke-tested.
             os.environ["FB_AUCTION_BUDGET"] = os.environ["FB_SWEEP_BUDGET"]
             os.environ["FB_GEOCODE_BUDGET"] = os.environ["FB_SWEEP_BUDGET"]
+            os.environ["SLATTERY_SOLD_BUDGET"] = os.environ["FB_SWEEP_BUDGET"]
             del argv[i:i + 2]
         except (IndexError, ValueError):
             logger.error("--limit needs a number, e.g. --limit 1")
+            return 2
+
+    # --backfill N: also look at N lot ids from Slattery's sitemap we never saw.
+    if "--backfill" in argv:
+        i = argv.index("--backfill")
+        try:
+            os.environ["SLATTERY_SOLD_BACKFILL"] = str(int(argv[i + 1]))
+            del argv[i:i + 2]
+        except (IndexError, ValueError):
+            logger.error("--backfill needs a number, e.g. --backfill 20")
             return 2
 
     # --source X limits an `auctions` run to one source.
@@ -122,6 +136,46 @@ def main(argv=None) -> int:
                       f"keys={lot.has_keys}  photos={len(lot.image_urls)}")
         return 0
 
+    # Auction sold history for one make/model[/year]. Read-only and lock-free,
+    # like `price`. Wholesale hammer prices: never part of the resale estimate.
+    if cmd == "sold":
+        if len(argv) < 3:
+            logger.error("Usage: tasks.py sold <make> <model> [year]")
+            return 2
+        from facebook_scraper.app import app
+        from facebook_scraper.pricing import (AUCTION_NOTE, auction_sold_rows,
+                                              auction_sold_summary)
+        year = None
+        if len(argv) > 3:
+            try:
+                year = int(argv[3])
+            except ValueError:
+                logger.error("Year must be a number, e.g. 2009")
+                return 2
+        with app.app_context():
+            summary = auction_sold_summary(argv[1], argv[2], year)
+            rows = auction_sold_rows(argv[1], argv[2], year)
+        print(f"  {AUCTION_NOTE}")
+        span = f"year +/-{summary['window']} of {year}" if year is not None else "all years"
+        print(f"  {'sold':<16} {summary['n']} ({span}; passed in: {summary['passed_in']})")
+        for label in ("clean", "damaged"):
+            b = summary[label]
+            if b["n"]:
+                print(f"  {label:<16} n={b['n']} median ${b['median']:,} "
+                      f"(IQR ${b['p25']:,}-${b['p75']:,}, range ${b['min']:,}-${b['max']:,})")
+            else:
+                print(f"  {label:<16} none")
+        for r in rows:
+            cond = " ".join(x for x in (r.damage, r.wovr) if x) or "clean"
+            if r.driveable is False:
+                cond += " (not driveable)"
+            price = f"${r.sold_price:,}" if r.sold_price else r.outcome.replace("_", " ")
+            km = f"{r.odometer_km:,} km" if r.odometer_km else "km ?"
+            when = f"{r.ended_at:%Y-%m-%d}" if r.ended_at else "----------"
+            print(f"    {when}  {r.year or '----'}  {km:>11}  {r.state or '--':<3} "
+                  f"{cond[:38]:<38} {price:>10}  {r.make or ''} {r.model or ''} {r.variant or ''}"[:150])
+        return 0
+
     # Resale estimate for one make/model[/year]. Read-only: it never searches
     # Facebook (that's ensure_comps, which needs the lock), so it's safe to run
     # any time, including while a scrape is going.
@@ -130,7 +184,7 @@ def main(argv=None) -> int:
             logger.error("Usage: tasks.py price <make> <model> [year]")
             return 2
         from facebook_scraper.app import app
-        from facebook_scraper.pricing import estimate_resale
+        from facebook_scraper.pricing import auction_sold_summary, estimate_resale
         year = None
         if len(argv) > 3:
             try:
@@ -159,6 +213,12 @@ def main(argv=None) -> int:
               f"interstate {tiers.get('interstate', 0)}")
         factor = est.get("regional_factor") or {}
         print(f"  {'regional factor':<16} {factor.get('factor')} ({factor.get('reason')})")
+        # Context only: wholesale auction hammer prices, not part of the estimate.
+        from facebook_scraper.pricing import auction_sold_line
+        with app.app_context():
+            auction = auction_sold_summary(argv[1], argv[2], year)
+        print(f"  {'auction sold':<16} {auction_sold_line(auction) or 'none recorded'}"
+              "  [wholesale; not in the estimate]")
         return 0
 
     # wait-idle deliberately does NOT build the Flask app or touch the DB.

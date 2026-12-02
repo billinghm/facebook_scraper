@@ -226,6 +226,8 @@ searched, `ensure_comps` fetches clean examples of a make/model on demand.
 (`PriceSnapshot`) build history as part of every regular scrape. The 7%
 asking-to-sold haggle is an assumption, not a measurement — calibrate it from
 real buys and sells.
+`tasks.py price` also prints what the car has sold for at auction (see below) as
+context; that figure is wholesale and is **not** in the estimate.
 
 **The headline price is a Brisbane price.** The owner buys, repairs and resells
 in Brisbane, so comparables are sorted into three tiers by seller location: the
@@ -323,6 +325,24 @@ Adapters live in `scrapers/auctions/<source>.py` and only fetch (contract in
 `base.py`); `scrapers/auctions/ingest.py` does all the database work, on its own
 timer (`fb-auctions`) and not in `tasks.py all`. The Listings page filters by
 source. See `deploy/deploy.md` for the knobs.
+
+**Slattery sold prices** are the one real sold price any source shows: an ended
+lot keeps its public page `/assets/{id}` with `salePrice`. After each `auctions`
+run the `slattery_sold` step fetches the page of every known Slattery lot that
+ended 2+ hours ago (once each, at most `SLATTERY_SOLD_BUDGET` = 30 pages a run,
+2-4 s apart) and stores the outcome in `AuctionSale` (`sold`, `passed_in`,
+`unknown`; a vendor withdrawal isn't distinguishable on the page), marking the
+Listing sold/inactive with the price in its history. `tasks.py slattery-sold
+[--limit N] [--backfill N]` runs it by hand; `--backfill` also tries N lot ids
+from the public sitemap we never saw. The sitemap has no category or useful
+date, so each id costs a page fetch (it is mostly stale lots, many already
+gone, and most are not cars): opt-in, capped, never on the timer.
+`tasks.py sold mazda mx-5 [year]` prints the history (read-only). These are
+**hammer prices before the buyer's premium, on mostly damaged, fleet and repo
+stock bought by the trade**: stored and reported apart
+(`pricing.auction_sold_summary`, split clean vs damaged), shown in `tasks.py price`
+and the fixer prompt/digest as labelled context, and never part of the resale
+comparables or the 7% haggle.
 
 ## Layout
 

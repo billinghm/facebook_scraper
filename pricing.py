@@ -53,7 +53,7 @@ from sqlalchemy.orm import defer
 from .db_instance import db
 from .geo import haversine_km
 from .logging_setup import logger
-from .models import (SOURCE_FACEBOOK, VEHICLE_CATEGORY_ID, CategoryPlace, CompSearch,
+from .models import (SOURCE_FACEBOOK, AuctionSale, VEHICLE_CATEGORY_ID, CategoryPlace, CompSearch,
                      Listing, PlaceCoord, PriceHistory, PriceSnapshot, SearchCategory, SearchLocation,
                      place_key, utcnow)
 
@@ -1180,6 +1180,81 @@ def estimate_resale(make, model, year, odometer_km=None, *, state="QLD", exclude
     except Exception as exc:    # the contract is: never raises
         logger.exception("estimate_resale failed for %r %r %r", make, model, year)
         return _empty(None, None, None, method=f"error: {type(exc).__name__}: {exc}")
+
+
+# ── Auction sold history (report-only) ────────────────────────────────────────
+AUCTION_NOTE = ("auction hammer prices (wholesale, before buyer's premium): not comparable "
+                "to private resale and not used in the estimate")
+
+
+def _is_clean_sale(row) -> bool:
+    return not (row.damage or "").strip() and not (row.wovr or "").strip()         and row.driveable is not False
+
+
+def _sale_block(prices: list[float]) -> dict:
+    if not prices:
+        return {"n": 0, "median": None, "p25": None, "p75": None, "min": None, "max": None}
+    p25, median, p75 = quartiles(prices)
+    return {"n": len(prices), "median": round(median), "p25": round(p25), "p75": round(p75),
+            "min": round(min(prices)), "max": round(max(prices))}
+
+
+def auction_sold_rows(make, model, year=None, window: int = 2, limit: int | None = None) -> list:
+    """AuctionSale rows of this make/model (and +/- ``window`` years of ``year``),
+    newest first. Every outcome except the internal bookkeeping ones. Never
+    raises (an unreadable table is no history)."""
+    try:
+        make_key, model_key = normalise_query(make, model)
+        if not make_key or not model_key:
+            return []
+        year_i = int(year) if year is not None else None
+        query = (AuctionSale.query
+                 .filter(AuctionSale.make_key == make_key,
+                         AuctionSale.outcome.in_(("sold", "passed_in", "withdrawn", "unknown"))))
+        if year_i is not None:
+            query = query.filter(AuctionSale.year.isnot(None),
+                                 AuctionSale.year.between(year_i - window, year_i + window))
+        rows = [r for r in query.order_by(AuctionSale.ended_at.desc(), AuctionSale.id.desc()).all()
+                if r.model_tokens and model_matches(r.model_tokens.split(), model_key)]
+        return rows[:limit] if limit else rows
+    except Exception:
+        logger.exception("auction_sold_rows failed for %r %r %r", make, model, year)
+        return []
+
+
+def auction_sold_summary(make, model, year=None, window: int = 2) -> dict:
+    """What this car has SOLD for at auction (Slattery's public sold prices):
+    n / median / p25 / p75, split into clean lots (no damage or write-off text,
+    not reported undriveable) and damaged ones, plus how many were passed in.
+
+    REPORT-ONLY. These are wholesale hammer prices for mostly damaged, fleet and
+    repo stock, so they are never mixed into the resale comparables or the
+    estimate; they are context for a human or a model reading the estimate.
+    Never raises."""
+    out = {"make": norm_make(make), "model": norm_model(model, make), "year": year,
+           "window": window, "n": 0, "passed_in": 0, "clean": _sale_block([]),
+           "damaged": _sale_block([]), "note": AUCTION_NOTE}
+    rows = auction_sold_rows(make, model, year, window)
+    sold = [r for r in rows if r.outcome == "sold" and r.sold_price]
+    out["n"] = len(sold)
+    out["passed_in"] = sum(1 for r in rows if r.outcome == "passed_in")
+    out["clean"] = _sale_block([float(r.sold_price) for r in sold if _is_clean_sale(r)])
+    out["damaged"] = _sale_block([float(r.sold_price) for r in sold if not _is_clean_sale(r)])
+    return out
+
+
+def auction_sold_line(summary: dict | None) -> str | None:
+    """One line for a prompt, digest or CLI, or None when there is nothing."""
+    if not summary or not summary.get("n"):
+        return None
+    parts = []
+    for label, key in (("clean", "clean"), ("damaged", "damaged")):
+        b = summary[key]
+        if b["n"]:
+            parts.append(f"{b['n']} {label}: median ${b['median']:,} (IQR ${b['p25']:,}-${b['p75']:,})")
+    if summary.get("passed_in"):
+        parts.append(f"{summary['passed_in']} passed in")
+    return "; ".join(parts)
 
 
 # ── Comparables on demand ─────────────────────────────────────────────────────

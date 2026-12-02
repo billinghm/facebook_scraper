@@ -83,6 +83,15 @@ class Verdict(unittest.TestCase):
         self.assertFalse(mx5_parts.compute_is_match(
             self.with_part("bonnet", available="unknown", is_blue=True)))
 
+    def test_part_judged_not_to_fit_nb_never_matches(self):
+        # The first real run emailed a blue NA race bonnet the model said would not fit.
+        self.assertFalse(mx5_parts.compute_is_match(
+            self.with_part("bonnet", available="yes", is_blue=True, fits_nb="no")))
+        self.assertFalse(mx5_parts.compute_is_match(
+            self.with_part("soft_top", available="yes", fits_nb="no")))
+        self.assertTrue(mx5_parts.compute_is_match(
+            self.with_part("soft_top", available="yes", fits_nb="unknown")))
+
     def test_soft_top_colour_irrelevant(self):
         self.assertTrue(mx5_parts.compute_is_match(
             self.with_part("soft_top", available="yes")))
