@@ -50,6 +50,13 @@ WATCH_RE = re.compile(r"\b(skyline|mx-?5|miata|eunos)\b", re.I)
 # another badge), not what the owner is watching for. Unknown years are kept.
 WATCH_SKYLINE_MAX_YEAR = 2005
 STATUTORY_RE = re.compile(r"\bstatutory\b", re.I)
+# Damage that makes a lot SALVAGE: Pickles' damage types, and the wording of a
+# real accident, flood, fire or theft. NOT the condition notes Grays and
+# Slattery put in the same field ("scratches and dents visible", "warning light
+# on dash", "no keys"): a clean car with a scuff is still a clean car.
+SALVAGE_DAMAGE_RE = re.compile(
+    r"\b(impact|collision|accident|malicious|vandal\w*|hail|fire|burnt|flood\w*|water|"
+    r"theft|stolen|airbags?|structural|damage to)\b", re.I)
 # A lot ending sooner than this after the run is no use in an email.
 AUCTION_MIN_LEAD = timedelta(hours=2)
 DEFAULT_OVERFLOW_MODEL = "claude-sonnet-5-5"
@@ -85,6 +92,7 @@ DIFFICULTY = ["diy", "needs_tools", "workshop"]
 RISK = ["low", "medium", "high"]
 CONFIDENCE = ["high", "medium", "low"]
 DUMMY_PRICE = ["genuine", "unsure", "dummy"]
+REPAIR_BASIS = ["stated", "photo", "likely", "routine"]
 
 _NUM = {"type": "number"}
 _STR = {"type": "string"}
@@ -94,9 +102,13 @@ SCHEMA = {
         "fault_summary": _STR,
         "repairs": {"type": "array", "items": {
             "type": "object",
-            "properties": {"item": _STR, "parts_cost_low": _NUM, "parts_cost_high": _NUM,
+            "properties": {"item": _STR,
+                           "basis": {"type": "string", "enum": REPAIR_BASIS},
+                           "evidence": _STR, "priced_as": _STR,
+                           "parts_cost_low": _NUM, "parts_cost_high": _NUM,
                            "difficulty": {"type": "string", "enum": DIFFICULTY}},
-            "required": ["item", "parts_cost_low", "parts_cost_high", "difficulty"],
+            "required": ["item", "basis", "evidence", "priced_as", "parts_cost_low",
+                         "parts_cost_high", "difficulty"],
             "additionalProperties": False}},
         "repair_cost_low": _NUM, "repair_cost_high": _NUM,
         "resale_low": _NUM, "resale_high": _NUM,
@@ -138,12 +150,12 @@ def max_price() -> int:
 
 
 def min_score() -> float:
-    """Marketplace prospects scoring below this are never emailed. Auction lots
-    are not affected."""
+    """Prospects scoring below this are never emailed: Marketplace cars and
+    auction lots alike (Skylines and MX-5s in the watch list are not scored)."""
     try:
-        return float(os.environ.get("FIXER_MIN_SCORE", 30))
+        return float(os.environ.get("FIXER_MIN_SCORE", 45))
     except (TypeError, ValueError):
-        return 30.0
+        return 45.0
 
 
 def max_per_run() -> int:
@@ -201,7 +213,9 @@ def target_profit() -> int:
 
 
 def auction_max_known_price() -> int:
-    """A lot whose public bid is already above this is not a fixer."""
+    """The most the owner will pay for a lot. One whose public bid is already
+    above this is not a fixer, nor one whose suggested max bid is (other bidders
+    doing the same sums will take it past it). Skylines are exempt."""
     return _env_int("FIXER_AUCTION_MAX_PRICE", 10000)
 
 
@@ -386,10 +400,13 @@ def is_statutory(listing: Listing) -> bool:
 
 
 def is_salvage(listing: Listing) -> bool:
-    """A damaged, written-off or non-driving lot (or one in Manheim's damaged
-    catalogue). Its value once fixed depends on repairs nobody can see, so the
-    resale cap does not apply; the bid cap still does."""
-    if (listing.damage or "").strip() or (listing.wovr or "").strip():
+    """A written-off, accident/flood/fire/theft-damaged or non-driving lot, or
+    one in Manheim's damaged catalogue. Its value once fixed depends on repairs
+    nobody can see, so the resale cap does not apply; the bid cap still does.
+    Cosmetic condition notes in the damage field do not make a lot salvage."""
+    if (listing.wovr or "").strip():
+        return True
+    if SALVAGE_DAMAGE_RE.search(listing.damage or ""):
         return True
     if listing.driveable is False:
         return True
@@ -479,6 +496,15 @@ def resale_over_cap(row: ListingAnalysis) -> bool:
         return False
     lo, hi = _num(row.result.get("resale_low")), _num(row.result.get("resale_high"))
     return None not in (lo, hi) and (lo + hi) / 2 > auction_max_resale()
+
+
+def bid_over_cap(row: ListingAnalysis) -> bool:
+    """The suggested max bid for this lot is past what the owner will pay: it
+    will hammer out of reach. Salvage included; Skylines exempt."""
+    if watch_label(row.listing) == "Skyline":
+        return False
+    max_bid = _num((row.result.get("_computed") or {}).get("max_bid"))
+    return max_bid is not None and max_bid > auction_max_known_price()
 
 
 def _too_valuable(listing: Listing, lookup) -> bool:
@@ -670,6 +696,21 @@ def comps_block(est: dict | None, listing: Listing) -> str:
 
 
 # ── The prompt ────────────────────────────────────────────────────────────────
+# Step 2 of both prompts: the repair list, grounded item by item, so a cost can
+# be traced to something in the ad and to a named part rather than a hunch.
+REPAIR_RULES = """2. List ONLY the repairs this car is SHOWN to need. Every item must be grounded:
+   - basis: "stated" (the ad or the auction house says it; quote their words in evidence), "photo" (you can see it; say which photo and what you see), "likely" (the most probable cause of a symptom that IS stated or shown; name that symptom in evidence) or "routine" (getting it on the road in QLD: {routine}).
+   - Do NOT list repairs for faults nobody has mentioned and the photos don't show. What MIGHT be wrong belongs in hidden_damage_risk and red_flags, never in the repair list or its costs.
+   - When a symptom has several possible causes and the ad doesn't say which (e.g. "won't start", "overheating"), make ONE item for it whose range runs from the cheapest plausible cause to the most expensive plausible one, and name both ends in priced_as. Never price only the cheapest guess.
+   - priced_as: the specific part(s) priced for THIS make, model and year, and the figure for each, in about 30 words at most (e.g. "aftermarket radiator for SH Forester ~$180-250 + coolant $30"). Use typical Australian retail prices (Repco, Supercheap Auto, eBay AU) or wrecker prices for used parts. If you don't know a part's price, say so in priced_as and widen the range; never invent a precise figure.
+   - Costs: diy and needs_tools items are parts (plus tool hire); workshop items are parts PLUS labour at Brisbane workshop rates (about $150-180 an hour), with the hours in priced_as.
+   - difficulty: diy (hand tools, driveway), needs_tools (specialist tools, a hoist, or a few weekends) or workshop (should be done by a professional).
+   repair_cost_low and repair_cost_high are the SUMS of the items' parts_cost_low and parts_cost_high, nothing more: the code adds the items up itself and uses its own total."""
+FB_ROUTINE = "a QLD safety certificate, needed to sell it registered or to register it"
+AUCTION_ROUTINE = ("a QLD safety certificate and registration; for a REPAIRABLE write-off, "
+                   "the written-off vehicle inspection and its cost")
+
+
 def seller_line(listing: Listing) -> str:
     parts = []
     if listing.seller_join_time:
@@ -701,7 +742,7 @@ def build_prompt(listing: Listing, est: dict | None, auction: dict | None = None
 
 WHAT TO DO:
 1. Diagnose the likely fault(s) from the text and photos. Say how sure you are.
-2. List the repairs needed, each with a parts-cost range in AUD and a difficulty: diy (hand tools, driveway), needs_tools (specialist tools, a hoist, or a few weekends) or workshop (should be done by a professional). Then give the total repair_cost_low and repair_cost_high.
+{REPAIR_RULES.format(routine=FB_ROUTINE)}
 3. Assess hidden-damage risk (low/medium/high): what could be wrong that the seller hasn't said or the photos don't show (flood, structural or accident damage, a blown engine behind a "minor" fault).
 4. Estimate the resale value of the car once repaired and registered, then compute the margin: margin_low = resale_low - price - repair_cost_high, margin_high = resale_high - price - repair_cost_low.
 5. Look for too-good-to-be-true signals and put them in trust_flags: a new seller account with no ratings and a price well below comparables; placeholder odometer readings (1,234 / 99,999 / 123,456 and the like); "more description in the last photo" or other attempts to move details off the text; a car that looks parked long-term outside (weathering, moss, flat tyres); stock or mismatched photos; a seller asking you to move off Facebook or pay first.
@@ -748,7 +789,7 @@ THERE IS NO ASKING PRICE: this is an auction, and the buyer needs to know what i
 
 WHAT TO DO:
 1. Diagnose the likely fault(s) or damage from the auction house's description, its damage and write-off fields, and the photos. Say how sure you are. A clean car with no fault may simply need a service and detail.
-2. List the repairs needed, each with a parts-cost range in AUD and a difficulty: diy (hand tools, driveway), needs_tools (specialist tools, a hoist, or a few weekends) or workshop (should be done by a professional). Include getting it registered in QLD (a safety certificate; for a REPAIRABLE write-off, the written-off vehicle inspection and its cost). Then give the total repair_cost_low and repair_cost_high.
+{REPAIR_RULES.format(routine=AUCTION_ROUTINE)}
 3. Assess hidden-damage risk (low/medium/high): auction photos are few and flattering, and you can't drive it. Flood, fire, structural or airbag-deployment damage, and engines that "turn over" but never ran, are the usual surprises.
 4. Estimate the resale value once repaired and registered, in Brisbane. Then set margin_low = resale_low - repair_cost_high and margin_high = resale_high - repair_cost_low: the margin BEFORE paying for the car. The buyer's maximum bid is worked out from your figures.
 5. trust_flags: stock or mismatched photos, a lot that is really a different car, odometer or VIN notes, anything the auction house's wording hedges on.
@@ -776,12 +817,28 @@ def _num(value) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
+def repair_totals(data: dict) -> tuple[float | None, float | None]:
+    """Repair cost range as the SUM of the itemised repairs, so a total can't
+    carry money no listed (and grounded) repair accounts for. The model's own
+    totals only when there are no usable items."""
+    items = data.get("repairs") if isinstance(data, dict) else None
+    if isinstance(items, list) and items and all(isinstance(r, dict) for r in items):
+        lows = [_num(r.get("parts_cost_low")) for r in items]
+        highs = [_num(r.get("parts_cost_high")) for r in items]
+        if None not in lows and None not in highs:
+            return float(sum(lows)), float(sum(max(l, h) for l, h in zip(lows, highs)))
+    if not isinstance(data, dict):
+        return None, None
+    return _num(data.get("repair_cost_low")), _num(data.get("repair_cost_high"))
+
+
 def computed_margin(data: dict, price: float | None) -> tuple[float | None, float | None]:
-    """Margin range recomputed from the model's own resale and repair figures
-    and the real asking price, so an arithmetic slip can't inflate a score.
-    Falls back to the model's margins if a figure is missing."""
+    """Margin range recomputed from the model's resale figures, the itemised
+    repairs (:func:`repair_totals`) and the real asking price, so an arithmetic
+    slip can't inflate a score. Falls back to the model's margins if a figure
+    is missing."""
     resale_lo, resale_hi = _num(data.get("resale_low")), _num(data.get("resale_high"))
-    rep_lo, rep_hi = _num(data.get("repair_cost_low")), _num(data.get("repair_cost_high"))
+    rep_lo, rep_hi = repair_totals(data)
     if None not in (resale_lo, resale_hi, rep_lo, rep_hi, price):
         return resale_lo - price - rep_hi, resale_hi - price - rep_lo
     return _num(data.get("margin_low")), _num(data.get("margin_high"))
@@ -860,7 +917,7 @@ def bid_ceiling(data: dict) -> dict:
     if not isinstance(data, dict):
         return out
     resale_lo, resale_hi = _num(data.get("resale_low")), _num(data.get("resale_high"))
-    rep_lo, rep_hi = _num(data.get("repair_cost_low")), _num(data.get("repair_cost_high"))
+    rep_lo, rep_hi = repair_totals(data)
     if None in (resale_lo, resale_hi, rep_lo, rep_hi):
         return out
     k = 1 + out["premium_pct"]
@@ -906,7 +963,9 @@ def record_analysis(listing: Listing, outcome: dict, photos_used: int,
         lo, hi = computed_margin(data, ref_price if is_auction else listing.price_amount)
         # Keep what the code worked out, and the evidence it was anchored on,
         # next to the model's own answer.
+        rep_lo, rep_hi = repair_totals(data)
         data["_computed"] = {"margin_low": lo, "margin_high": hi,
+                             "repair_low": rep_lo, "repair_high": rep_hi,
                              "comps_n": (est or {}).get("n", 0),
                              "comps_median": (est or {}).get("median"),
                              "comps_national_median": ((est or {}).get("national") or {}).get("median"),
@@ -1026,6 +1085,24 @@ def _evidence_facts(comp: dict) -> list[tuple[str, str]]:
     return out
 
 
+BASIS_LABEL = {"stated": "ad says", "photo": "in photos", "likely": "likely cause",
+               "routine": "routine"}
+
+
+def _repair_line(r: dict) -> str:
+    """One itemised repair: what, why it's on the list, cost and what was priced."""
+    line = f"- {r.get('item')}: {_range(r.get('parts_cost_low'), r.get('parts_cost_high'))}"
+    if r.get("difficulty"):
+        line += f", {str(r['difficulty']).replace('_', ' ')}"
+    why = BASIS_LABEL.get(r.get("basis"))
+    if why:
+        line += f" [{why}" + (f": {r['evidence']}" if r.get("evidence") and r.get("basis") != "routine"
+                              else "") + "]"
+    if r.get("priced_as"):
+        line += f" (priced as {r['priced_as']})"
+    return line
+
+
 def _prospect_item(row: ListingAnalysis) -> tuple[str, str]:
     """(html, text) for one analysed prospect, Facebook or auction."""
     esc = _html.escape
@@ -1035,9 +1112,9 @@ def _prospect_item(row: ListingAnalysis) -> tuple[str, str]:
     basis = d.get("resale_basis", "model_estimate")
     basis_txt = (f"comparables, n={comp.get('comps_n', 0)}" if basis == "comparables"
                  else f"model estimate, no market data (n={comp.get('comps_n', 0)})")
-    repairs = "; ".join(
-        f"{r.get('item')} ({_range(r.get('parts_cost_low'), r.get('parts_cost_high'))}, "
-        f"{str(r.get('difficulty', '')).replace('_', ' ')})" for r in d.get("repairs") or [])
+    repairs = "\n".join(_repair_line(r) for r in d.get("repairs") or [] if isinstance(r, dict))
+    rep_lo, rep_hi = ((comp["repair_low"], comp["repair_high"]) if "repair_low" in comp
+                      else (d.get("repair_cost_low"), d.get("repair_cost_high")))
     flags = [str(f) for f in (d.get("red_flags") or []) + (d.get("trust_flags") or [])]
     url = listing_url(listing)
     facts = [("Score", f"{(row.score or 0):.0f}/100 ({d.get('verdict', '').replace('_', ' ')})")]
@@ -1055,7 +1132,7 @@ def _prospect_item(row: ListingAnalysis) -> tuple[str, str]:
                   ("Write-off", listing.wovr or "not stated")]
     facts += [("Fault", d.get("fault_summary") or ""),
               ("Repairs", repairs or "none listed"),
-              ("Repair cost", _range(d.get("repair_cost_low"), d.get("repair_cost_high"))),
+              ("Repair cost", _range(rep_lo, rep_hi)),
               ("Resale", f"{_range(d.get('resale_low'), d.get('resale_high'))} ({basis_txt})"),
               *_evidence_facts(comp)]
     if not is_auction and d.get("dummy_price") == "unsure":
@@ -1068,7 +1145,7 @@ def _prospect_item(row: ListingAnalysis) -> tuple[str, str]:
     if row.model and row.model != claude_cli.DEFAULT_MODEL:
         facts.append(("Analysed by", f"{row.model} (backlog overflow)"))
     facts_html = "".join(
-        f"<tr><td style='color:#666;padding:1px 12px 1px 0;vertical-align:top'>{esc(k)}</td><td>{esc(str(v))}</td></tr>"
+        f"<tr><td style='color:#666;padding:1px 12px 1px 0;vertical-align:top'>{esc(k)}</td><td>{esc(str(v)).replace(chr(10), '<br>')}</td></tr>"
         for k, v in facts)
     flags_html = ("<p style='margin:6px 0 0;color:#a33'><b>Flags:</b> "
                   + esc("; ".join(flags)) + "</p>") if flags else ""
@@ -1081,7 +1158,7 @@ def _prospect_item(row: ListingAnalysis) -> tuple[str, str]:
             f"<table style='font-size:14px;border-collapse:collapse'>{facts_html}</table>"
             f"<p style='margin:8px 0 0'>{esc(d.get('summary') or '')}</p>{flags_html}</div>")
     text = (f"{listing.title or '(untitled)'}\n  {headline} - {where}\n  {url}\n"
-            + "".join(f"  {k}: {v}\n" for k, v in facts)
+            + "".join(f"  {k}: {str(v).replace(chr(10), chr(10) + '    ')}\n" for k, v in facts)
             + f"  {d.get('summary') or ''}\n"
             + (f"  Flags: {'; '.join(flags)}\n" if flags else ""))
     return html, text
@@ -1184,7 +1261,8 @@ def notify_pending() -> dict:
     only when the mailer reports a real send or a dry-run write. An auction lot
     that closed before it could be emailed is simply never sent. A Facebook car
     whose price is now a fake one is left out of both lists, unsent, until the
-    seller shows a real price. Nor is one scoring under FIXER_MIN_SCORE.
+    seller shows a real price. Nor is a car or lot scoring under
+    FIXER_MIN_SCORE, nor a lot past the resale or max-bid caps.
     """
     def pending(kind):
         return (ListingAnalysis.query.join(Listing, Listing.fb_id == ListingAnalysis.listing_id)
@@ -1196,8 +1274,10 @@ def notify_pending() -> dict:
     new = [r for r in live.filter(ListingAnalysis.notified_at.is_(None)).order_by(
         ListingAnalysis.score.desc()).all() if not has_fake_price(r.listing)]
     auction_new = [r for r in pending(AUCTION_KIND)
-                   .filter(_live_lot(), ListingAnalysis.notified_at.is_(None))
-                   .order_by(ListingAnalysis.score.desc()).all() if not resale_over_cap(r)]
+                   .filter(_live_lot(), ListingAnalysis.notified_at.is_(None),
+                           ListingAnalysis.score >= min_score())
+                   .order_by(ListingAnalysis.score.desc()).all()
+                   if not resale_over_cap(r) and not bid_over_cap(r)]
     watch_new = (pending(WATCH_KIND).filter(_live_lot(), ListingAnalysis.notified_at.is_(None))
                  .order_by(Listing.auction_end.asc()).all())
     if not (new or auction_new or watch_new):
