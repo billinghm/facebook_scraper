@@ -524,6 +524,12 @@ class EnsureComps(unittest.TestCase):
         """A stand-in for _scan_term that upserts nothing but reports a result."""
         return mock.patch.object(fb_search, "_scan_term", return_value=(seen, new))
 
+    @staticmethod
+    def for_sale(scan):
+        """The for-sale searches among the mock's calls (each comparables search
+        is followed by a Sold-filtered one)."""
+        return [c for c in scan.call_args_list if not c.kwargs.get("sold")]
+
     def test_refuses_without_the_lock(self):
         with mock.patch.object(runner, "LOCK_PATH", os.path.join(self.tmp, "scrape.lock")):
             with self.assertRaises(RuntimeError):
@@ -535,13 +541,45 @@ class EnsureComps(unittest.TestCase):
         with scrape_lock(self.tmp), self.scan() as scan:
             out = pricing.ensure_comps("Honda", "Jazz", 2009)
         self.assertTrue(out["searched"])
-        (term, anchor), kwargs = scan.call_args
+        self.assertEqual(scan.call_count, 2)
+        (term, anchor), kwargs = scan.call_args_list[0]
         self.assertEqual(term, "Honda Jazz")
         self.assertEqual(anchor.name, "Brisbane")
         self.assertEqual(kwargs["radius_km"], 300)
         self.assertIsNone(kwargs["category_ids"])                 # None = vehicles only
+        self.assertFalse(kwargs.get("sold"))
+        # Then the same search with the Sold filter, same pages.
+        (sold_term, sold_anchor), sold_kwargs = scan.call_args_list[1]
+        self.assertEqual((sold_term, sold_anchor.name), ("Honda Jazz", "Brisbane"))
+        self.assertTrue(sold_kwargs["sold"])
+        self.assertEqual(sold_kwargs["pages"], pricing.comps_max_pages())
+        self.assertEqual(sold_kwargs["radius_km"], 300)
         row = CompSearch.query.one()
+        # found/new stay the for-sale count.
         self.assertEqual((row.make, row.model, row.found, row.new), ("honda", "jazz", 24, 20))
+        self.assertEqual(out["sold_seen"], 24)
+
+    def test_a_failed_sold_search_keeps_the_for_sale_result(self):
+        def fake(term, anchor, **kw):
+            if kw.get("sold"):
+                raise RuntimeError("sold boom")
+            return 24, 20
+
+        with scrape_lock(self.tmp), mock.patch.object(fb_search, "_scan_term", side_effect=fake):
+            out = pricing.ensure_comps("Honda", "Jazz")
+        self.assertTrue(out["searched"])
+        self.assertNotIn("error", out)
+        self.assertEqual((out["seen"], out["sold_seen"]), (24, 0))
+        self.assertEqual(CompSearch.query.one().found, 24)
+
+    def test_no_search_while_facebook_search_is_blocked(self):
+        from facebook_scraper import health
+        with scrape_lock(self.tmp), self.scan() as scan, \
+                mock.patch.object(health, "search_throttled", return_value=True):
+            out = pricing.ensure_comps("Honda", "Jazz")
+        self.assertEqual((out["searched"], out["reason"]), (False, "throttled"))
+        scan.assert_not_called()
+        self.assertEqual(CompSearch.query.count(), 0)
 
     def test_term_does_not_repeat_the_make(self):
         with scrape_lock(self.tmp), self.scan() as scan:
@@ -570,7 +608,7 @@ class EnsureComps(unittest.TestCase):
             second = pricing.ensure_comps("Honda", "Jazz")
         self.assertTrue(first["searched"])
         self.assertEqual((second["searched"], second["reason"]), (False, "recent"))
-        self.assertEqual(scan.call_count, 1)
+        self.assertEqual(len(self.for_sale(scan)), 1)
 
     def test_searches_again_once_the_row_is_stale(self):
         with scrape_lock(self.tmp), self.scan() as scan:
@@ -579,7 +617,7 @@ class EnsureComps(unittest.TestCase):
             db.session.commit()
             again = pricing.ensure_comps("Honda", "Jazz")
         self.assertTrue(again["searched"])
-        self.assertEqual(scan.call_count, 2)
+        self.assertEqual(len(self.for_sale(scan)), 2)
 
     def test_staleness_is_the_row_not_the_clock(self):
         """A server that was off for a month: an old row is simply stale."""
@@ -588,7 +626,7 @@ class EnsureComps(unittest.TestCase):
         db.session.commit()
         with scrape_lock(self.tmp), self.scan() as scan:
             self.assertTrue(pricing.ensure_comps("Honda", "Jazz")["searched"])
-        self.assertEqual(scan.call_count, 1)
+        self.assertEqual(len(self.for_sale(scan)), 1)
 
     def test_an_empty_search_is_retried_after_a_day_not_a_fortnight(self):
         db.session.add(CompSearch(make="honda", model="jazz", found=0,
@@ -605,7 +643,7 @@ class EnsureComps(unittest.TestCase):
             results = [pricing.ensure_comps("Honda", f"Model{i}", max_searches=2) for i in range(4)]
         self.assertEqual([r["searched"] for r in results], [True, True, False, False])
         self.assertEqual(results[2]["reason"], "cap")
-        self.assertEqual(scan.call_count, 2)
+        self.assertEqual(len(self.for_sale(scan)), 2)
 
     def test_cap_defaults_to_the_environment(self):
         with mock.patch.dict(os.environ, {"COMPS_MAX_SEARCHES_PER_RUN": "1"}), \
@@ -670,8 +708,8 @@ class EnsureComps(unittest.TestCase):
                 mock.patch.object(fb_search, "gql_search", return_value={}), \
                 mock.patch.object(fb_search, "_scan_term", side_effect=fake):
             out = pricing.ensure_comps("Honda", "Jazz")
-        self.assertEqual(out["requests"], 2)
-        self.assertEqual(CompSearch.query.one().requests, 2)
+        self.assertEqual(out["requests"], 4)                     # for sale + sold, 2 each
+        self.assertEqual(CompSearch.query.one().requests, 4)
 
 
 class Snapshots(unittest.TestCase):

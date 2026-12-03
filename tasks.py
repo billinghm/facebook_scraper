@@ -250,6 +250,10 @@ def main(argv=None) -> int:
         tiers = est.get("tiers") or {}
         print(f"  {'tiers':<16} Brisbane {tiers.get('home', 0)}, QLD {tiers.get('state', 0)}, "
               f"interstate {tiers.get('interstate', 0)}")
+        proxy = est.get("sold_proxy") or {}
+        print(f"  {'sold proxy':<16} {money(proxy.get('median'))} from {proxy.get('n', 0)} "
+              f"sold/gone listing(s) (last asking price), {proxy.get('unconfirmed', 0)} "
+              "unconfirmed")
         factor = est.get("regional_factor") or {}
         print(f"  {'regional factor':<16} {factor.get('factor')} ({factor.get('reason')})")
         # Context only: wholesale auction hammer prices, not part of the estimate.

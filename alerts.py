@@ -166,11 +166,11 @@ def note_success(key: str) -> None:
     _update_state(mutate)
 
 
-def bump_counter(key: str) -> int:
-    """Increment and return a consecutive-occurrence counter (0 if unrecordable)."""
+def bump_counter(key: str, by: int = 1) -> int:
+    """Add ``by`` to a consecutive-occurrence counter and return it (0 if unrecordable)."""
     def mutate(state):
         counters = state.setdefault("counters", {})
-        counters[key] = int(counters.get(key, 0)) + 1
+        counters[key] = int(counters.get(key, 0)) + int(by)
         return counters[key]
     return _update_state(mutate) or 0
 

@@ -456,10 +456,25 @@ class Alerts(PauseMixin, test_fixers.Base):
         health.check_session(empty)                               # count restarted
         self.assertEqual(self.keys(), [])
 
-    def test_session_alert_not_raised_when_enrichment_still_works(self):
-        for _ in range(3):
-            health.check_session({"search": {"pairs": 12, "seen": 0},
-                                  "detail": {"attempted": 5, "enriched": 2, "gone": 0}})
+    def test_search_block_with_working_enrichment_is_its_own_alert(self):
+        """Item pages load but search sees nothing: the login is alive and
+        Facebook is blocking search. Not "session expired"; its own alert."""
+        blocked = {"search": {"pairs": 12, "seen": 0},
+                   "detail": {"attempted": 5, "enriched": 2, "gone": 0}}
+        health.check_session(blocked)
+        self.assertEqual(self.keys(), [])
+        self.assertFalse(health.search_throttled())
+        health.check_session(blocked)
+        self.assertEqual(self.keys(), ["fb_search_throttled"])
+        self.assertTrue(health.search_throttled())
+        self.assertEqual(alerts.active()[0]["severity"], "critical")
+        self.assertIn("gql_session.json", alerts.active()[0]["fix"])
+        health.check_session({"search": {"pairs": 0, "seen": 0, "throttled": True}})
+        self.assertEqual(self.keys(), ["fb_search_throttled"])    # a skipped run changes nothing
+        health.check_session({"search": {"pairs": 12, "seen": 40}})
+        self.assertEqual(self.keys(), [])
+        self.assertFalse(health.search_throttled())
+        health.check_session(blocked)                             # count restarted
         self.assertEqual(self.keys(), [])
 
     def test_bootstrap_failure_raises_session_alert(self):

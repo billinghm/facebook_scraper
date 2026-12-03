@@ -22,7 +22,7 @@ import time
 from datetime import datetime, timezone
 
 from .analysis.fixers import main as run_fixers_report
-from .analysis.mx5_parts import main as run_mx5_report
+from .analysis.mx5_parts import main as run_mx5_report, refresh_searches as run_mx5_refresh
 from .geo import main as run_geocode_places
 from . import health
 from .logging_setup import logger
@@ -81,6 +81,10 @@ STEPS = {
     # the DB. It lives here anyway because it writes the DB, and everything that
     # writes the DB goes through the one lock.
     "mx5_report": ("MX-5 parts report", run_mx5_report),
+    # Fresh Facebook searches for exactly what the MX-5 report reads (MX-5s,
+    # the MX-5 Parts category, Skylines, plus their sold search), outside the
+    # daily search allowance.
+    "mx5_refresh": ("MX-5 / Skyline search refresh", run_mx5_refresh),
     "fixers_report": ("Fixer prospect report", run_fixers_report),
     # Auction sources (Pickles, Manheim, Grays, Slattery): lots become Listing
     # rows with source != 'facebook'. Writes the DB, hence the lock.
@@ -117,7 +121,8 @@ JOBS = {
     # report-mx5: analyse unanalysed MX-5 candidates with the Claude CLI, then
     # email the matches. Deliberately NOT part of "all" — it costs usage, so it
     # runs on its own timer, capped by MX5_MAX_PER_RUN.
-    "report-mx5": ["mx5_report"],
+    # mx5_refresh + match first, so the report sees today's listings.
+    "report-mx5": ["mx5_refresh", "match", "mx5_report"],
     # report-fixers: recheck the shortlist, analyse new Brisbane fixer prospects
     # with the Claude CLI, email them. Not in "all" for the same reason.
     "report-fixers": ["fixers_report"],

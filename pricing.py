@@ -1438,6 +1438,14 @@ def ensure_comps(make, model, year=None, *, state="QLD", max_pages: int | None =
     this search touched. The search is recorded in ``CompSearch`` either way, so
     the rule is "is there a recent row?", which stays right however long the
     server has been off.
+
+    The same term is then searched once more with Facebook's Sold filter, the
+    same number of pages, so recently sold cars join the pool as
+    gone-confirmed comparables for :func:`sold_proxy`. ``found``/``seen`` stay
+    the for-sale count; the sold count is returned as ``sold_seen``.
+
+    While Facebook search is blocked for this login (health.search_throttled)
+    nothing is searched ("throttled").
     """
     global _searches_this_run
     assert_scrape_lock_held()
@@ -1463,6 +1471,10 @@ def ensure_comps(make, model, year=None, *, state="QLD", max_pages: int | None =
     if anchor is None:
         return {"searched": False, "reason": "no Brisbane search location", "n_before": have}
 
+    from . import health
+    if health.search_throttled():
+        return {"searched": False, "reason": "throttled", "n_before": have}
+
     make_text, model_text = str(make).strip(), str(model).strip()
     term = model_text if model_text.lower().startswith(make_text.lower()) else f"{make_text} {model_text}"
     pages = comps_max_pages() if max_pages is None else max_pages
@@ -1484,6 +1496,16 @@ def ensure_comps(make, model, year=None, *, state="QLD", max_pages: int | None =
             seen, new = fb_search._scan_term(
                 term, anchor, radius_km=COMPS_RADIUS_KM, label=f"comps/{term}",
                 category_ids=None)
+            sold_seen = sold_new = 0
+            try:
+                sold_seen, sold_new = fb_search._scan_term(
+                    term, anchor, radius_km=COMPS_RADIUS_KM, label=f"comps-sold/{term}",
+                    category_ids=None, sold=True, pages=pages)
+            except Exception:
+                # The for-sale results are already committed; a failed sold search
+                # only means fewer gone-confirmed comparables this time.
+                db.session.rollback()
+                logger.exception("Sold comparables search failed for %r", term)
     except Exception as exc:
         db.session.rollback()
         logger.exception("Comparables search failed for %r", term)
@@ -1497,9 +1519,10 @@ def ensure_comps(make, model, year=None, *, state="QLD", max_pages: int | None =
                               found=seen, new=new, requests=requests))
     db.session.commit()
     after = _local_comps(make, model, make_key, model_key, year, state, now)[0]
-    logger.info("Comparables for %r: %d seen, %d new, %d request(s); n %d -> %d",
-                term, seen, new, requests, have, after)
-    return {"searched": True, "term": term, "seen": seen, "new": new, "requests": requests,
+    logger.info("Comparables for %r: %d seen, %d new, %d sold, %d request(s); n %d -> %d",
+                term, seen, new, sold_seen, requests, have, after)
+    return {"searched": True, "term": term, "seen": seen, "new": new,
+            "sold_seen": sold_seen, "sold_new": sold_new, "requests": requests,
             "n_before": have, "n_after": after}
 
 

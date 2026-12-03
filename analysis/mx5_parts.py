@@ -49,6 +49,9 @@ SKYLINE_RE = re.compile(r"\bskyline|\b(?:gts?-?t?)?r3[1-4](?:\b|gt)", re.I)
 # The first run finds every Skyline already in the database. Those first seen
 # longer ago than this are old news: recorded as sent, not emailed.
 SKYLINE_FIRST_RUN_DAYS = 3
+# Anchors searched for Skylines before each report. At 500 km these cover
+# SKYLINE_STATES (Canberra falls inside Sydney's and Melbourne's circles).
+SKYLINE_ANCHORS = ("Brisbane", "Sydney", "Melbourne", "Townsville", "Cairns")
 CATEGORY_NAME = "MX-5 Parts"
 ANCHOR_NAME = "Brisbane"
 RADIUS_KM = 100
@@ -869,6 +872,39 @@ def notify_pending() -> dict:
 
 
 # ── The job ───────────────────────────────────────────────────────────────────
+def refresh_searches() -> dict:
+    """Before the report: search, now, everything the report reads, so it never
+    works from a rotation that last reached these pairs hours ago.
+
+    * the MX-5 Parts category's search terms, from its own anchor;
+    * the MX-5 model from Brisbane (the report only takes MX-5s around there);
+    * every enabled model whose search terms say "skyline", from SKYLINE_ANCHORS;
+    * the Sold search for those model pairs, when due (FB_SOLD_HOURS).
+
+    Outside the daily search allowance, and skipped while Facebook search is
+    blocked. Called by runner.py as the 'mx5_refresh' step."""
+    from ..scrapers import search as fb_search
+
+    locations = {loc.name.lower(): loc for loc in SearchLocation.query.all()}
+    pairs = []
+    brisbane = locations.get(ANCHOR_NAME.lower())
+    for model in CarModel.query.filter_by(enabled=True).all():
+        terms = " ".join(model.search_terms).lower()
+        if (model.name or "").lower() == "mx-5" and brisbane is not None:
+            pairs.append((model, brisbane))
+        elif "skyline" in terms or "skyline" in (model.name or "").lower():
+            pairs += [(model, locations[n.lower()]) for n in SKYLINE_ANCHORS
+                      if n.lower() in locations]
+    triples = []
+    cat = SearchCategory.query.filter(
+        db.func.lower(SearchCategory.name) == CATEGORY_NAME.lower()).first()
+    if cat is not None and cat.enabled:
+        anchor = cat.location or brisbane
+        if anchor is not None:
+            triples = [(cat, term, anchor) for term in cat.searchable_terms]
+    return fb_search.refresh(pairs, triples)
+
+
 def main() -> dict:
     """One report run: analyse unanalysed candidates (Facebook and auction),
     then email new matches. Called by runner.py as the 'mx5_report' step, so it
