@@ -276,8 +276,7 @@ class HomeAreaDatabase(unittest.TestCase):
             out = pricing.ensure_comps("Honda", "Jazz", 2009)
         self.assertTrue(out["searched"], out)
         self.assertEqual(out["n_before"], 0)
-        self.assertEqual([c.kwargs.get("sold", False) for c in scan.call_args_list],
-                         [False, True])                       # for sale, then sold
+        scan.assert_called_once()
 
     def test_ensure_comps_is_satisfied_by_six_at_home(self):
         local_category("Fixer Cars", "Brisbane", ["Brisbane, QLD"])

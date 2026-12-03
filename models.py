@@ -97,7 +97,7 @@ def place_key(label: str | None) -> str:
 # missing TABLES, never missing columns, so an existing database needs these
 # added explicitly. Same approach as nexus_chat's add_column_if_missing.
 _ADDED_COLUMNS = [
-    ("scan_state", "last_sold_scan_at", "DATETIME"),
+    ("comp_search", "kind", "TEXT DEFAULT 'for_sale'"),
     ("car_model", "aliases", "TEXT DEFAULT ''"),
     ("car_model", "search_with_brand", "BOOLEAN DEFAULT 1"),
     ("listing", "is_part", "BOOLEAN DEFAULT 0"),
@@ -886,9 +886,6 @@ class ScanState(db.Model):
     last_scanned_at = db.Column(db.DateTime, index=True)
     last_result_count = db.Column(db.Integer, default=0)
     last_new_count = db.Column(db.Integer, default=0)
-    # When this pair was last searched for SOLD listings (scrapers.search.sweep_sold),
-    # which runs on its own, much slower clock than the for-sale sweep.
-    last_sold_scan_at = db.Column(db.DateTime)
 
     def __repr__(self):
         return f"<ScanState m={self.model_id} l={self.location_id} @{self.last_scanned_at}>"
@@ -1460,6 +1457,9 @@ class CompSearch(db.Model):
     searched_at = db.Column(db.DateTime, nullable=False, default=utcnow, index=True)
     found = db.Column(db.Integer, nullable=False, default=0)
     new = db.Column(db.Integer, nullable=False, default=0)
+    # "for_sale" (ensure_comps) or "sold" (ensure_sold_comps). NULL on rows from
+    # before the column existed, which were all for-sale searches.
+    kind = db.Column(db.String, default="for_sale")
     requests = db.Column(db.Integer, nullable=False, default=0)
 
     __table_args__ = (db.Index("ix_comp_search_model", "make", "model"),)

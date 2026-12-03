@@ -271,8 +271,9 @@ table says so.
 | `FB_MIN_INTERVAL` | 1.5 | Seconds between requests. |
 | `FB_LOOKBACK_PAGES` | 0 | 0 = stop at the first page with nothing new. N forces N pages, for a backfill. |
 | `FB_MAX_PAGES` | 10 | Hard ceiling per search. |
-| `FB_SOLD_BUDGET` | 8 | Model pairs searched with Marketplace's Sold filter in the refresh before the MX-5 report, each at most once per `FB_SOLD_HOURS` (24). Sold rows are stored sold and inactive and feed the pricing sold proxy. 0 disables. |
-| `FB_SOLD_PAGES` | 2 | Pages per sold search. Comparables searches (`ensure_comps`) also run one sold search for the same term. |
+| `COMPS_SOLD_MAX_PER_RUN` | 5 | Sold searches per fixer report: for each make/model the report prices, Marketplace's Sold filter around Brisbane (300 km), so the estimate's sold proxy sees what cars like it actually sold for. Sold rows are stored sold and inactive. 0 disables. |
+| `COMPS_SOLD_DAYS` | 7 | A make/model's sold search is redone at most this often (a day, if it found nothing). |
+| `COMPS_SOLD_PAGES` | 1 | Pages (24 listings) per sold search. |
 | `FB_MATCH_THRESHOLD` | 90 | Auto-assign at or above this score. |
 | `FB_REVIEW_THRESHOLD` | 80 | Send to the review queue at or above this score. |
 | `FB_AUCTION_BUDGET` | 40 | Auction queries (source x model/category) fetched per run, stalest first. Set in `fb-auctions.service`. 0 disables. |
@@ -414,8 +415,8 @@ CLI**, and email the results. One exception: `report-mx5` first searches
 Facebook afresh for exactly what it reads (MX-5s around Brisbane, the MX-5 Parts
 category, Skylines from Brisbane, Sydney, Melbourne, Townsville and Cairns, and
 the Sold search for those model pairs when due), outside `FB_SEARCHES_PER_DAY`,
-then re-matches. About 18 searches plus pages; skipped while
-`fb_search_throttled` is up.
+then re-matches. About 18 searches plus pages; logged out (first pages only)
+while `fb_search_throttled` is up.
 
 | Unit | Runs | Command | Per-run cap |
 |---|---|---|---|
@@ -550,8 +551,11 @@ searches and saw nothing while listing pages also failed: copy a fresh
 `storage_state.json` + `gql_session.json` from a machine where `init_session.py`
 was run, or use `import_cookies.py`); `fb_search_throttled` (20 searches in a row saw
 nothing while listing pages still loaded: Facebook is blocking search for the
-account. While it is up each run sends one probe search instead of the sweep, and
-comparables searches are skipped; the first sweep that sees listings clears it);
+account. While it is up every search runs LOGGED OUT instead
+(`scrapers/public_search.py`: no cookies, first page of 24 only, location by
+Facebook's city-page id, radius/price/Sold honoured, no category filter), and
+each run first sends one logged-in probe; the first probe that sees listings
+clears the alert and searching goes back to the account);
 `auction_<source>_failing` (every fetch from
 that source failed for 24 h). `tasks.py check-config` lists them. The `all` job
 also fills missing `fb_category_id` values from stored payloads before it sweeps.

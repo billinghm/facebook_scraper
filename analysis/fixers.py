@@ -591,6 +591,13 @@ def get_comps(listing: Listing) -> dict | None:
         # as comparables, so eight 2018 Jazzes would read as "enough" and skip
         # the search — leaving a 2009 Jazz with nothing to be priced against.
         pricing.ensure_comps(make, model, listing.year, state=STATE)
+        # What cars like this actually sold for (Facebook's Sold filter), so
+        # the estimate's sold proxy has more than item-page rechecks to go on.
+        # Its failure costs only the sold data, never the estimate.
+        try:
+            pricing.ensure_sold_comps(make, model)
+        except Exception:
+            logger.exception("Sold comparables search failed for %s", listing.fb_id)
         est = pricing.estimate_resale(make, model, listing.year, listing.odometer_km,
                                       state=STATE, exclude_fb_id=listing.fb_id)
     except Exception:

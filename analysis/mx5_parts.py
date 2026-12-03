@@ -878,8 +878,7 @@ def refresh_searches() -> dict:
 
     * the MX-5 Parts category's search terms, from its own anchor;
     * the MX-5 model from Brisbane (the report only takes MX-5s around there);
-    * every enabled model whose search terms say "skyline", from SKYLINE_ANCHORS;
-    * the Sold search for those model pairs, when due (FB_SOLD_HOURS).
+    * every enabled model whose search terms say "skyline", from SKYLINE_ANCHORS.
 
     Outside the daily search allowance, and skipped while Facebook search is
     blocked. Called by runner.py as the 'mx5_refresh' step."""

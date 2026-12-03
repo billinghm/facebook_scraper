@@ -30,7 +30,7 @@ from ..logging_setup import logger
 from ..models import (SOURCE_FACEBOOK, CarModel, CategoryPlace, CategoryScanState,
                       Listing, PriceHistory, ScanState, SearchCategory,
                       SearchLocation, listing_categories, place_key, utcnow)
-from . import images
+from . import images, public_search
 from .gql_client import GraphQLError, search as gql_search
 from .parse import parse_search_payload
 
@@ -101,21 +101,9 @@ def search_burst() -> float:
         return 4.0
 
 
-def sold_budget() -> int:
-    """How many (model, location) pairs one run may search for SOLD listings.
-    0 turns the sold pass off."""
-    return _env_int("FB_SOLD_BUDGET", 8)
-
-
-def sold_hours() -> int:
-    """A pair's sold search is redone at most this often. Sold listings pile up
-    slowly, so once a day is plenty and keeps the extra volume small."""
-    return _env_int("FB_SOLD_HOURS", 24)
-
-
 def sold_pages() -> int:
-    """Pages per sold search (24 listings each), newest first."""
-    return max(1, _env_int("FB_SOLD_PAGES", 2))
+    """Pages per sold search when the caller doesn't say (24 listings each)."""
+    return max(1, _env_int("FB_SOLD_PAGES", 1))
 
 
 def min_interval() -> float:
@@ -323,7 +311,8 @@ def _scan_term(term: str, location: SearchLocation, *, price_min: int | None = N
                category: SearchCategory | None = None,
                radius_km: int | None = None,
                category_ids: list[str] | None = None,
-               sold: bool = False, pages: int | None = None) -> tuple[int, int]:
+               sold: bool = False, pages: int | None = None,
+               public: bool | None = None) -> tuple[int, int]:
     """Page through one search term at one location.
 
     Takes the price bounds directly rather than a CarModel, because both axes
@@ -339,15 +328,28 @@ def _scan_term(term: str, location: SearchLocation, *, price_min: int | None = N
     their last asking price) and stores them sold and inactive; it pages a
     fixed ``pages`` (default :func:`sold_pages`) rather than stopping at the
     first page with nothing new. ``pages`` also caps a normal search.
+
+    ``public`` searches logged out (scrapers.public_search): the first page
+    only, from the anchors Facebook has a public city page for. ``None`` (the
+    default) means logged out exactly while health's fb_search_throttled alert
+    is up, i.e. while the account's own search is blocked.
     """
-    seen = new = 0
-    cursor = None
-    forced_pages = (pages or sold_pages()) if sold else lookback_pages()
-    page_cap = min(max_pages(), pages) if pages else max_pages()
+    if public is None:
+        from .. import health
+        public = health.search_throttled()
     # Towns this local category already knows, keyed for comparison, so a page
     # of 24 listings costs no queries to learn from.
     known_places = ({place_key(p.label): p for p in category.places}
                     if category is not None and category.is_local else None)
+    if public:
+        return _scan_term_public(term, location, price_min=price_min, price_max=price_max,
+                                 label=label, category=category, radius_km=radius_km,
+                                 sold=sold, known_places=known_places)
+
+    seen = new = 0
+    cursor = None
+    forced_pages = (pages or sold_pages()) if sold else lookback_pages()
+    page_cap = min(max_pages(), pages) if pages else max_pages()
 
     global _requests
     for page in range(1, page_cap + 1):
@@ -370,30 +372,13 @@ def _scan_term(term: str, location: SearchLocation, *, price_min: int | None = N
             break
 
         listings, page_info = parse_search_payload(payload)
-        if sold and listings:
-            marked = [d for d in listings if d.get("is_sold")]
-            if not marked:
-                # The filter should only return sold (or pending) cars. A page
-                # with none flagged means the filter was ignored, and storing
-                # these as sold would poison the price comparison.
-                logger.warning("Sold search for %r (%s) @ %s returned %d listings, none "
-                               "marked sold; ignoring them", term, label, location.name,
-                               len(listings))
-                break
-            listings = marked
-        if not listings:
+        stored = _store_page(listings, term, location, label=label, category=category,
+                             sold=sold, known_places=known_places)
+        if stored is None:
             break
-
-        page_new = 0
-        for data in listings:
-            page_new += upsert_listing(data, location.id,
-                                       category.id if category is not None else None,
-                                       sold=sold)
-            if known_places is not None:
-                _learn_place(category, data.get("location_text"), known_places)
-        seen += len(listings)
+        page_seen, page_new = stored
+        seen += page_seen
         new += page_new
-        db.session.commit()
 
         # Incremental stop: results are newest-first, so a page with nothing new
         # means everything beyond it is older and already stored.
@@ -409,6 +394,60 @@ def _scan_term(term: str, location: SearchLocation, *, price_min: int | None = N
             break
 
     return seen, new
+
+
+def _store_page(listings: list[dict], term: str, location: SearchLocation, *, label: str,
+                category: SearchCategory | None, sold: bool,
+                known_places: dict | None) -> tuple[int, int] | None:
+    """Upsert one page of search results. Returns (seen, new), or None when
+    there is nothing to keep (an empty page, or a Sold page with nothing sold)."""
+    if sold and listings:
+        marked = [d for d in listings if d.get("is_sold")]
+        if not marked:
+            # The filter should only return sold (or pending) cars. A page
+            # with none flagged means the filter was ignored, and storing
+            # these as sold would poison the price comparison.
+            logger.warning("Sold search for %r (%s) @ %s returned %d listings, none "
+                           "marked sold; ignoring them", term, label, location.name,
+                           len(listings))
+            return None
+        listings = marked
+    if not listings:
+        return None
+    page_new = 0
+    for data in listings:
+        page_new += upsert_listing(data, location.id,
+                                   category.id if category is not None else None,
+                                   sold=sold)
+        if known_places is not None:
+            _learn_place(category, data.get("location_text"), known_places)
+    db.session.commit()
+    return len(listings), page_new
+
+
+def _scan_term_public(term: str, location: SearchLocation, *, price_min, price_max,
+                      label: str, category: SearchCategory | None, radius_km: int | None,
+                      sold: bool, known_places: dict | None) -> tuple[int, int]:
+    """One logged-out search: first page only, and only from an anchor that has
+    a public city page (others are skipped without a request)."""
+    global _requests
+    if public_search.city_slug(location.name) is None:
+        logger.debug("No logged-out search from %s; skipped %r", location.name, term)
+        return 0, 0
+    _throttle()
+    _requests += 1
+    try:
+        listings = public_search.search(
+            query=term, location_name=location.name, latitude=location.latitude,
+            longitude=location.longitude, radius_km=radius_km or location.radius_km,
+            price_min=price_min, price_max=price_max, available=not sold)
+    except GraphQLError as exc:
+        logger.warning("Logged-out search failed for %r (%s) @ %s: %s",
+                       term, label, location.name, exc)
+        return 0, 0
+    stored = _store_page(listings, term, location, label=label, category=category,
+                         sold=sold, known_places=known_places)
+    return stored or (0, 0)
 
 
 def _learn_place(category: SearchCategory, label: str | None,
@@ -659,77 +698,6 @@ def sweep_rotation(allowance: float) -> dict:
             "spent": _requests - start}
 
 
-# ── Sold listings ─────────────────────────────────────────────────────────────
-# Facebook's Sold filter returns cars that sold (or are pending) with their last
-# asking price. Those become gone-confirmed comparables for pricing.sold_proxy,
-# which otherwise only learns "sold" from item-page rechecks. Kept to a small
-# daily rotation over the hunted models so it adds little request volume.
-def select_sold_pairs(budget: int | None = None) -> list[tuple[CarModel, SearchLocation]]:
-    """Up to ``budget`` (model, location) pairs whose sold search is due:
-    never done, or older than :func:`sold_hours`. Oldest first."""
-    budget = sold_budget() if budget is None else budget
-    if budget <= 0:
-        return []
-    models = CarModel.query.filter_by(enabled=True).all()
-    locations = SearchLocation.query.filter_by(enabled=True).all()
-    if not models or not locations:
-        return []
-    states = {(s.model_id, s.location_id): s for s in ScanState.query.all()}
-    cutoff = utcnow() - timedelta(hours=sold_hours())
-    due = []
-    for m in models:
-        for loc in locations:
-            state = states.get((m.id, loc.id))
-            last = state.last_sold_scan_at if state is not None else None
-            if last is None or last < cutoff:
-                due.append((last or datetime.min, -max(m.priority or 1, 1), m, loc))
-    due.sort(key=lambda row: (row[0], row[1]))
-    return [(m, loc) for _, _, m, loc in due[:budget]]
-
-
-def _stamp_sold(model_id: int, location_id: int) -> None:
-    state = db.session.get(ScanState, (model_id, location_id))
-    if state is None:
-        state = ScanState(model_id=model_id, location_id=location_id)
-        db.session.add(state)
-    state.last_sold_scan_at = utcnow()
-
-
-def sweep_sold(pairs: list[tuple[CarModel, SearchLocation]] | None = None) -> dict:
-    """One budgeted pass of Sold-filtered searches over the hunted models, or
-    over the given ``pairs`` (those of them that are due)."""
-    if pairs is None:
-        pairs = select_sold_pairs()
-    else:
-        budget = sold_budget()
-        due = {(m.id, loc.id) for m, loc in select_sold_pairs(budget=10**6)}
-        pairs = [(m, loc) for m, loc in pairs if (m.id, loc.id) in due][:max(budget, 0)]
-    if not pairs:
-        return {"pairs": 0, "seen": 0, "new": 0}
-    total_seen = total_new = 0
-    logger.info("Sold search over %d pairs", len(pairs))
-    for model, location in pairs:
-        seen = new = 0
-        try:
-            for term in model.search_terms:
-                s, n = _scan_term(term, location, price_min=model.min_price,
-                                  price_max=model.max_price,
-                                  label=f"sold/{model.display_name}", sold=True)
-                seen += s
-                new += n
-        except Exception:
-            logger.exception("Sold pair failed: %s @ %s", model.display_name, location.name)
-        finally:
-            _stamp_sold(model.id, location.id)
-            db.session.commit()
-        total_seen += seen
-        total_new += new
-        if seen:
-            logger.info("  sold %-23s @ %-14s %3d seen, %3d new",
-                        model.display_name[:23], location.name, seen, new)
-    return {"pairs": len(pairs), "seen": total_seen, "new": total_new}
-
-
 def _probe() -> int:
     """One page of the stalest model pair: does search answer at all?"""
     pairs = select_pairs(1)
@@ -739,23 +707,21 @@ def _probe() -> int:
     term = model.search_terms[0] if model.search_terms else model.display_name
     seen, _ = _scan_term(term, location, price_min=model.min_price,
                          price_max=model.max_price, label=f"probe/{model.display_name}",
-                         pages=1)
+                         pages=1, public=False)
     return seen
 
 
 def refresh(model_pairs: list[tuple[CarModel, SearchLocation]],
-            category_triples: list, *, sold: bool = True) -> dict:
+            category_triples: list) -> dict:
     """Search these pairs now, whatever the rotation or the daily allowance
     says: for a report that must see the latest listings (the MX-5 report).
     Each pair is stamped, so the rotation then leaves it alone for a while.
-    With ``sold``, the model pairs whose sold search is due get one too.
-    Skipped while Facebook search is blocked for the account."""
+    While the account's search is blocked this runs logged out (first page
+    only, big-city anchors only)."""
     from .. import health
 
-    empty = {"pairs": 0, "seen": 0, "new": 0}
     if health.search_throttled():
-        logger.warning("Facebook search is blocked; skipped the pre-report refresh")
-        return {**empty, "skipped": "throttled", "sold": empty}
+        logger.warning("Facebook search is blocked for the account; refreshing logged out")
     seen = new = 0
     for model, location in model_pairs:
         s, n = _run_model_pair(model, location)
@@ -763,11 +729,9 @@ def refresh(model_pairs: list[tuple[CarModel, SearchLocation]],
     for cat, term, location in category_triples:
         s, n = _run_category_triple(cat, term, location)
         seen, new = seen + s, new + n
-    sold_stats = sweep_sold(list(model_pairs)) if sold and seen else empty
-    logger.info("Refresh: %d pairs, %d seen, %d new; sold: %d seen",
-                len(model_pairs) + len(category_triples), seen, new, sold_stats["seen"])
-    return {"pairs": len(model_pairs) + len(category_triples), "seen": seen, "new": new,
-            "sold": sold_stats}
+    logger.info("Refresh: %d pairs, %d seen, %d new",
+                len(model_pairs) + len(category_triples), seen, new)
+    return {"pairs": len(model_pairs) + len(category_triples), "seen": seen, "new": new}
 
 
 def main() -> dict:
@@ -778,10 +742,11 @@ def main() -> dict:
     whole grid still comes round, just spread over the day. Without one (0) it
     scans FB_SWEEP_BUDGET model pairs and FB_CATEGORY_BUDGET category pairs.
 
-    While search is known to be blocked (health.search_throttled), a run
-    sends one probe search instead: piling more searches onto a blocked
-    account only prolongs the block. When the probe sees listings the sweep
-    resumes.
+    While search is known to be blocked (health.search_throttled), a run first
+    sends one logged-in probe search. If it sees listings the alert is cleared
+    and the run sweeps as normal; if not, the run sweeps LOGGED OUT
+    (scrapers.public_search: first pages, big-city anchors) and is flagged
+    ``throttled`` so health ignores what it saw.
 
     Staleness is marked once at the very end, so a listing that either axis
     re-saw this run is not flipped inactive by the other.
@@ -804,13 +769,21 @@ def main() -> dict:
                     allowance, rate)
         return done({**empty, "models": empty, "categories": empty, "budget": True})
 
+    throttled = False
     if health.search_throttled():
         probe_seen = _probe()
         if not probe_seen:
-            logger.warning("Facebook search is still returning nothing; skipped the "
-                           "sweep after one probe search (see the fb_search_throttled alert)")
-            return done({**empty, "models": empty, "categories": empty, "throttled": True})
-        logger.info("Probe search saw %d listings; resuming the sweep", probe_seen)
+            # _scan_term goes logged out while the alert is up, so the rotation
+            # below still finds listings (first pages, big-city anchors).
+            throttled = True
+            logger.warning("Facebook search is still blocked for the account (one "
+                           "logged-in probe saw nothing); sweeping logged out")
+        else:
+            logger.info("Probe search saw %d listings; the account can search again",
+                        probe_seen)
+            from .. import alerts
+            alerts.clear_alert(health.THROTTLE_KEY)
+            alerts.reset_counter("fb_search_empty_runs")
 
     if allowance is not None:
         result = sweep_rotation(allowance - (_requests - start))
@@ -819,10 +792,11 @@ def main() -> dict:
         models = sweep_models()
         categories = sweep_categories()
 
+    flag = {"throttled": True} if throttled else {}
     if not models["pairs"] and not categories["pairs"]:
         logger.warning("Nothing to sweep — check that models, categories and "
                        "locations are enabled.")
-        return done({**empty, "models": models, "categories": categories})
+        return done({**empty, "models": models, "categories": categories, **flag})
 
     deactivate_stale()
     logger.info("Sweep complete: %d pairs, %d seen, %d new, %d search request(s) "
@@ -838,4 +812,5 @@ def main() -> dict:
         "new": models["new"] + categories["new"],
         "models": models,
         "categories": categories,
+        **flag,
     })
