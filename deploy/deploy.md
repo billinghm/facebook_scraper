@@ -262,13 +262,17 @@ table says so.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `FB_SWEEP_BUDGET` | 60 | Model pairs scanned per run. **The main dial.** |
-| `FB_CATEGORY_BUDGET` | 24 | Category pairs per run, on a separate rotation. 0 disables the axis. |
+| `FB_SEARCHES_PER_DAY` | 80 | **The main dial.** Facebook search requests (one per results page) per day, topped up evenly between runs; each run spends what has built up on the stalest pairs of both axes, so the whole grid still comes round, just spread out. Searching the whole grid every run (~3,000 searches a day) got the scraper's account blocked from search on 2026-12-03. 0 = the old per-run budgets below. |
+| `FB_SEARCH_BURST` | 4 | Most searches that can build up (e.g. after the server was off). |
+| `FB_SWEEP_BUDGET` | 60 | Model pairs per run, only when `FB_SEARCHES_PER_DAY=0`. |
+| `FB_CATEGORY_BUDGET` | 24 | Category pairs per run, only when `FB_SEARCHES_PER_DAY=0`. 0 disables the category axis either way. |
 | `FB_DETAIL_BUDGET` | 40 | Listings enriched per run. One request each. |
 | `FB_RECHECK_BUDGET` | 20 | Classified listings whose item page is re-fetched per run: still for sale, current price. One request each. 0 disables. |
 | `FB_MIN_INTERVAL` | 1.5 | Seconds between requests. |
 | `FB_LOOKBACK_PAGES` | 0 | 0 = stop at the first page with nothing new. N forces N pages, for a backfill. |
 | `FB_MAX_PAGES` | 10 | Hard ceiling per search. |
+| `FB_SOLD_BUDGET` | 8 | Model pairs searched with Marketplace's Sold filter in the refresh before the MX-5 report, each at most once per `FB_SOLD_HOURS` (24). Sold rows are stored sold and inactive and feed the pricing sold proxy. 0 disables. |
+| `FB_SOLD_PAGES` | 2 | Pages per sold search. Comparables searches (`ensure_comps`) also run one sold search for the same term. |
 | `FB_MATCH_THRESHOLD` | 90 | Auto-assign at or above this score. |
 | `FB_REVIEW_THRESHOLD` | 80 | Send to the review queue at or above this score. |
 | `FB_AUCTION_BUDGET` | 40 | Auction queries (source x model/category) fetched per run, stalest first. Set in `fb-auctions.service`. 0 disables. |
@@ -404,9 +408,14 @@ until it is fixed, set `FB_AUCTION_SOURCES` to the others.
 
 ## The report units: `fb-report-mx5` and `fb-report-fixers`
 
-Two more service/timer pairs, separate from the scrape. They do not scrape for
-new listings; they take listings already in the database, send each one's photos
-and text to the **Claude Code CLI**, and email the results.
+Two more service/timer pairs, separate from the scrape. They take listings
+already in the database, send each one's photos and text to the **Claude Code
+CLI**, and email the results. One exception: `report-mx5` first searches
+Facebook afresh for exactly what it reads (MX-5s around Brisbane, the MX-5 Parts
+category, Skylines from Brisbane, Sydney, Melbourne, Townsville and Cairns, and
+the Sold search for those model pairs when due), outside `FB_SEARCHES_PER_DAY`,
+then re-matches. About 18 searches plus pages; skipped while
+`fb_search_throttled` is up.
 
 | Unit | Runs | Command | Per-run cap |
 |---|---|---|---|
@@ -539,7 +548,11 @@ automatically at the start of every report).
 `fb_session_expired` (credential capture failed, or two runs in a row swept 10+
 searches and saw nothing while listing pages also failed: copy a fresh
 `storage_state.json` + `gql_session.json` from a machine where `init_session.py`
-was run, or use `import_cookies.py`); `auction_<source>_failing` (every fetch from
+was run, or use `import_cookies.py`); `fb_search_throttled` (20 searches in a row saw
+nothing while listing pages still loaded: Facebook is blocking search for the
+account. While it is up each run sends one probe search instead of the sweep, and
+comparables searches are skipped; the first sweep that sees listings clears it);
+`auction_<source>_failing` (every fetch from
 that source failed for 24 h). `tasks.py check-config` lists them. The `all` job
 also fills missing `fb_category_id` values from stored payloads before it sweeps.
 

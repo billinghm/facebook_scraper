@@ -19,6 +19,10 @@ WorkingDirectory=/home/billinghm/Documents/projects/portal/apps/facebook_scraper
 #
 # These only control *how hard* it works.
 
+# NOTE: FB_SEARCHES_PER_DAY (code default 80) now paces searching: each run
+# spends a share of a daily allowance on the stalest pairs of both axes. The two
+# budgets below only apply with FB_SEARCHES_PER_DAY=0.
+#
 # Pairs (model x location) scanned per run. The grid is models x anchors, which
 # grows fast, so a run takes the stalest N and the rest come round next time.
 # See "Sizing the budget" in deploy.md before changing.

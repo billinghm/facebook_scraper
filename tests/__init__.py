@@ -14,3 +14,6 @@ _alerts.ALERTS_PATH = f"{_DIR}/alerts.json"
 _alerts.STATE_PATH = f"{_DIR}/alert_state.json"
 _alerts.LOCK_PATH = f"{_DIR}/alerts.lock"
 _pause.PAUSE_PATH = f"{_DIR}/claude_pause.json"
+
+from facebook_scraper.scrapers import search as _search
+_search.BUDGET_PATH = f"{_DIR}/search_budget.json"

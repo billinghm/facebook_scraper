@@ -1,0 +1,345 @@
+"""Facebook's Sold filter: the request variable, storing sold rows, the daily
+sold rotation, and backing off while search is blocked for the login.
+
+No network: the GraphQL call and the payload parser are mocked."""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from datetime import timedelta
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))          # apps/
+
+from facebook_scraper import alerts, health
+from facebook_scraper.db_instance import db
+from facebook_scraper.models import (CarBrand, CarModel, CategoryTerm, Listing, ScanState,
+                                     SearchCategory, SearchLocation, utcnow)
+from facebook_scraper.scrapers import gql_client, search
+from facebook_scraper.tests.test_fixer_categories import anchor, make_app
+
+TEMPLATE = json.dumps({
+    "count": 24, "cursor": None,
+    "params": {"bqf": {"callsite": "COMMERCE_MKTPLACE_WWW", "query": "x"},
+               "browse_request_params": {
+                   "commerce_search_and_rp_available": True,
+                   "commerce_search_and_rp_category_id": [],
+                   "filter_location_latitude": 0, "filter_location_longitude": 0,
+                   "filter_radius_km": 1, "filter_price_lower_bound": 0,
+                   "filter_price_upper_bound": 214748364700}}})
+
+
+def brp(variables_json):
+    return json.loads(variables_json)["params"]["browse_request_params"]
+
+
+class Variables(unittest.TestCase):
+    def build(self, template=TEMPLATE, **kw):
+        return gql_client.build_variables(template, query="impreza", latitude=-27.4,
+                                          longitude=153.0, radius_km=300, **kw)
+
+    def test_for_sale_is_the_default(self):
+        self.assertIs(brp(self.build())["commerce_search_and_rp_available"], True)
+
+    def test_sold_sets_the_availability_filter_false(self):
+        out = brp(self.build(available=False))
+        self.assertIs(out["commerce_search_and_rp_available"], False)
+        self.assertEqual(out["filter_radius_km"], 300)
+
+    def test_sold_without_the_filter_in_the_template_refuses(self):
+        template = json.loads(TEMPLATE)
+        del template["params"]["browse_request_params"]["commerce_search_and_rp_available"]
+        with self.assertRaises(gql_client.GraphQLError):
+            self.build(json.dumps(template), available=False)
+        # A for-sale search doesn't need it.
+        self.build(json.dumps(template))
+
+
+class SoldSearch(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.app = make_app(self.tmp)
+        self.ctx = self.app.app_context()
+        self.ctx.push()
+        self.brisbane = anchor("Brisbane", -27.47, 153.03)
+        self.sydney = anchor("Sydney", -33.87, 151.21)
+        brand = CarBrand(name="Subaru")
+        db.session.add(brand)
+        db.session.flush()
+        self.impreza = CarModel(brand_id=brand.id, name="Impreza", search_term="subaru impreza",
+                                min_price=1000, max_price=20000)
+        db.session.add(self.impreza)
+        db.session.commit()
+        os.environ.pop("FB_SOLD_BUDGET", None)
+        alerts.clear_alert(health.THROTTLE_KEY)
+
+    def tearDown(self):
+        alerts.clear_alert(health.THROTTLE_KEY)
+        db.session.remove()
+        for engine in db.engines.values():
+            engine.dispose()
+        self.ctx.pop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def row(self, fb_id, sold, price=5000):
+        return {"fb_id": fb_id, "title": "2009 Subaru Impreza", "price_amount": float(price),
+                "location_text": "Brisbane, QLD", "location_state": "QLD", "is_sold": sold,
+                "fb_category_id": "807311116002614", "year": 2009}
+
+    def run_scan(self, pages_of_rows, **kw):
+        calls = []
+        pages = iter(pages_of_rows)
+
+        def fake_search(**kwargs):
+            calls.append(kwargs)
+            return {}
+
+        def fake_parse(_payload):
+            rows = next(pages, [])
+            return rows, {"has_next_page": True, "end_cursor": "c"}
+
+        with mock.patch.object(search, "gql_search", fake_search), \
+                mock.patch.object(search, "parse_search_payload", fake_parse), \
+                mock.patch.object(search, "_throttle"), \
+                mock.patch.object(search.images, "cache_image", return_value=None):
+            result = search._scan_term("subaru impreza", self.brisbane, **kw)
+        return result, calls
+
+    def test_sold_rows_are_stored_sold_and_inactive(self):
+        live = Listing(fb_id="old", title="2009 Subaru Impreza", price_amount=6000,
+                       is_active=True, is_sold=False)
+        db.session.add(live)
+        db.session.commit()
+        (seen, new), calls = self.run_scan(
+            [[self.row("old", True, 5500), self.row("s2", True), self.row("x", False)],
+             [self.row("s3", True)]], sold=True, pages=2)
+        self.assertEqual((seen, new), (3, 2))     # the unflagged row is dropped
+        self.assertTrue(all(c["available"] is False for c in calls))
+        self.assertEqual(len(calls), 2)            # fixed pages, even with nothing new
+        for fb_id in ("old", "s2", "s3"):
+            row = db.session.get(Listing, fb_id)
+            self.assertTrue(row.is_sold, fb_id)
+            self.assertFalse(row.is_active, fb_id)
+        self.assertIsNone(db.session.get(Listing, "x"))
+        self.assertEqual(db.session.get(Listing, "old").price_amount, 5500)
+
+    def test_a_sold_page_with_nothing_marked_sold_is_ignored(self):
+        """If Facebook ignored the filter, the rows are live cars: storing them
+        as sold would poison the sold-price comparison."""
+        (seen, new), calls = self.run_scan([[self.row("a", False), self.row("b", False)]],
+                                           sold=True)
+        self.assertEqual((seen, new), (0, 0))
+        self.assertEqual(Listing.query.count(), 0)
+
+    def test_ordinary_search_still_asks_for_sale_and_keeps_rows_active(self):
+        (seen, _), calls = self.run_scan([[self.row("a", False)]], pages=1)
+        self.assertEqual(seen, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertIs(calls[0]["available"], True)
+        self.assertTrue(db.session.get(Listing, "a").is_active)
+
+    def test_sold_pairs_are_due_once_a_day(self):
+        pairs = search.select_sold_pairs(budget=10)
+        self.assertEqual({loc.name for _, loc in pairs}, {"Brisbane", "Sydney"})
+        db.session.add(ScanState(model_id=self.impreza.id, location_id=self.brisbane.id,
+                                 last_sold_scan_at=utcnow() - timedelta(hours=2)))
+        db.session.add(ScanState(model_id=self.impreza.id, location_id=self.sydney.id,
+                                 last_sold_scan_at=utcnow() - timedelta(hours=30)))
+        db.session.commit()
+        self.assertEqual([loc.name for _, loc in search.select_sold_pairs(budget=10)],
+                         ["Sydney"])
+        self.assertEqual(search.select_sold_pairs(budget=0), [])
+
+    def test_sweep_sold_searches_with_the_filter_and_stamps(self):
+        with mock.patch.object(search, "_scan_term", return_value=(3, 1)) as scan:
+            out = search.sweep_sold()
+        self.assertEqual(out, {"pairs": 2, "seen": 6, "new": 2})
+        self.assertTrue(all(c.kwargs["sold"] for c in scan.call_args_list))
+        stamps = [s.last_sold_scan_at for s in ScanState.query.all()]
+        self.assertEqual(len(stamps), 2)
+        self.assertTrue(all(stamps))
+        # The for-sale rotation is untouched.
+        self.assertTrue(all(s.last_scanned_at is None for s in ScanState.query.all()))
+        with mock.patch.object(search, "_scan_term", return_value=(3, 1)) as scan:
+            self.assertEqual(search.sweep_sold()["pairs"], 0)      # done for today
+        scan.assert_not_called()
+
+    def test_refresh_searches_the_given_pairs_then_their_due_sold_search(self):
+        with mock.patch.object(search, "_scan_term", return_value=(5, 1)) as scan:
+            out = search.refresh([(self.impreza, self.brisbane)], [])
+        self.assertEqual((out["pairs"], out["seen"]), (1, 5))
+        self.assertEqual([c.kwargs.get("sold", False) for c in scan.call_args_list],
+                         [False, True])
+        state = db.session.get(ScanState, (self.impreza.id, self.brisbane.id))
+        self.assertIsNotNone(state.last_scanned_at)
+        self.assertIsNotNone(state.last_sold_scan_at)
+        with mock.patch.object(search, "_scan_term", return_value=(5, 0)) as scan:
+            search.refresh([(self.impreza, self.brisbane)], [])
+        self.assertEqual([c.kwargs.get("sold", False) for c in scan.call_args_list],
+                         [False])                                  # sold done for today
+
+    def test_refresh_is_skipped_while_search_is_blocked(self):
+        self.raise_throttle()
+        with mock.patch.object(search, "_scan_term") as scan:
+            out = search.refresh([(self.impreza, self.brisbane)], [])
+        scan.assert_not_called()
+        self.assertEqual(out["skipped"], "throttled")
+
+    def test_mx5_report_refresh_picks_what_the_report_reads(self):
+        from facebook_scraper.analysis import mx5_parts
+        nissan = CarBrand(name="Nissan")
+        mazda = CarBrand(name="Mazda")
+        db.session.add_all([nissan, mazda])
+        db.session.flush()
+        mx5 = CarModel(brand_id=mazda.id, name="MX-5", search_term="mazda mx-5, mazda miata")
+        r33 = CarModel(brand_id=nissan.id, name="R33 Skyline",
+                       search_term="nissan r33 skyline, r33")
+        anchor("Melbourne", -37.81, 144.96)
+        anchor("Perth", -31.95, 115.86)
+        cat = SearchCategory(name="MX-5 Parts", location_id=self.brisbane.id, radius_km=100)
+        db.session.add_all([mx5, r33, cat])
+        db.session.flush()
+        db.session.add(CategoryTerm(category_id=cat.id, term="mx5 parts car", search=True))
+        db.session.add(CategoryTerm(category_id=cat.id, term="miata", search=False))
+        db.session.commit()
+        with mock.patch.object(search, "refresh", return_value={}) as refresh:
+            mx5_parts.refresh_searches()
+        pairs, triples = refresh.call_args.args
+        got = sorted((m.name, loc.name) for m, loc in pairs)
+        self.assertEqual(got, [("MX-5", "Brisbane"), ("R33 Skyline", "Brisbane"),
+                               ("R33 Skyline", "Melbourne"), ("R33 Skyline", "Sydney")])
+        self.assertEqual([(c.name, t.term, l.name) for c, t, l in triples],
+                         [("MX-5 Parts", "mx5 parts car", "Brisbane")])
+
+    def raise_throttle(self):
+        alerts.raise_alert(health.THROTTLE_KEY, alerts.CRITICAL, "t", "d", "f")
+
+    def test_blocked_search_sends_one_probe_and_skips_the_sweep(self):
+        self.raise_throttle()
+        with mock.patch.object(search, "_scan_term", return_value=(0, 0)) as scan, \
+                mock.patch.object(search, "sweep_rotation") as rotation:
+            out = search.main()
+        self.assertTrue(out["throttled"])
+        self.assertEqual(out["pairs"], 0)
+        rotation.assert_not_called()
+        scan.assert_called_once()
+        self.assertEqual(scan.call_args.kwargs["pages"], 1)
+        # A skipped run proves nothing either way: the alert stays up.
+        health.check_session({"search": out})
+        self.assertTrue(health.search_throttled())
+
+    def test_a_probe_that_sees_listings_resumes_the_sweep(self):
+        self.raise_throttle()
+        busy = {"pairs": 12, "seen": 40, "new": 2}
+        none = {"pairs": 0, "seen": 0, "new": 0}
+        rotated = {**busy, "models": busy, "categories": none, "spent": 3}
+        with mock.patch.object(search, "_scan_term", return_value=(24, 0)), \
+                mock.patch.object(search, "sweep_rotation", return_value=rotated) as rotation, \
+                mock.patch.object(search, "deactivate_stale"):
+            out = search.main()
+        rotation.assert_called_once()
+        self.assertNotIn("throttled", out)
+        health.check_session({"search": out})
+        self.assertFalse(health.search_throttled())
+
+
+class DailyAllowance(unittest.TestCase):
+    """The token bucket and the combined rotation that spends it."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.app = make_app(self.tmp)
+        self.ctx = self.app.app_context()
+        self.ctx.push()
+        self.brisbane = anchor("Brisbane", -27.47, 153.03)
+        self.sydney = anchor("Sydney", -33.87, 151.21)
+        brand = CarBrand(name="Mazda")
+        db.session.add(brand)
+        db.session.flush()
+        self.mx5 = CarModel(brand_id=brand.id, name="MX-5", search_term="mazda mx-5, mazda miata")
+        cat = SearchCategory(name="Fixer Cars", location_id=self.brisbane.id, radius_km=75)
+        db.session.add_all([self.mx5, cat])
+        db.session.flush()
+        for t in ("needs work", "project car", "mechanic special"):
+            db.session.add(CategoryTerm(category_id=cat.id, term=t, search=True))
+        db.session.commit()
+        self.env = mock.patch.dict(os.environ, {"FB_SEARCHES_PER_DAY": "80",
+                                                "FB_SEARCH_BURST": "4"})
+        self.env.start()
+        if os.path.exists(search.BUDGET_PATH):
+            os.remove(search.BUDGET_PATH)
+        alerts.clear_alert(health.THROTTLE_KEY)
+
+    def tearDown(self):
+        self.env.stop()
+        if os.path.exists(search.BUDGET_PATH):
+            os.remove(search.BUDGET_PATH)
+        db.session.remove()
+        for engine in db.engines.values():
+            engine.dispose()
+        self.ctx.pop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_bucket_fills_at_the_daily_rate_up_to_the_burst(self):
+        now = utcnow()
+        self.assertEqual(search.available_searches(now), 4)          # first run: a burst
+        search._save_budget(-1.0, now)
+        self.assertAlmostEqual(search.available_searches(now + timedelta(minutes=30)),
+                               -1 + 80 / 48, places=3)
+        self.assertEqual(search.available_searches(now + timedelta(days=3)), 4)
+
+    def fake_scan(self, cost_per_term=1):
+        def scan(term, location, **kw):
+            search._requests += cost_per_term
+            return 10, 1
+        return mock.patch.object(search, "_scan_term", side_effect=scan)
+
+    def test_rotation_mixes_both_axes_and_stops_at_the_allowance(self):
+        with self.fake_scan():
+            out = search.sweep_rotation(3)
+        # Never-scanned pairs first; a model pair costs 2 (two terms) and is
+        # finished once started, so the spend may pass 3.
+        self.assertGreaterEqual(out["spent"], 3)
+        self.assertLessEqual(out["spent"], 4)
+        self.assertLess(out["pairs"], 5)
+        with self.fake_scan() as scan:
+            out2 = search.sweep_rotation(100)
+        # A big allowance walks the whole grid once: 2 model pairs + 3 terms,
+        # the ones the first run missed first.
+        self.assertEqual((out2["models"]["pairs"], out2["categories"]["pairs"]), (2, 3))
+        first_done = out["pairs"]
+        later = [c.args[0] for c in scan.call_args_list]
+        self.assertEqual(len(later), 2 * 2 + 3)
+        self.assertNotIn(later[0], [c for c in later[-first_done:]] if first_done else [])
+
+    def test_a_run_spends_the_allowance_and_saves_the_rest(self):
+        with self.fake_scan(), mock.patch.object(search, "deactivate_stale"):
+            out = search.main()
+        self.assertGreater(out["pairs"], 0)
+        left = search.available_searches()
+        self.assertLess(left, 1)                                     # spent this run
+        with self.fake_scan() as scan:
+            again = search.main()                                    # straight after
+        self.assertTrue(again["budget"])
+        self.assertEqual(again["pairs"], 0)
+        scan.assert_not_called()
+        # A run that searched nothing changes no alert.
+        health.check_session({"search": again})
+        self.assertEqual(alerts.active(), [])
+
+    def test_no_daily_allowance_means_the_old_per_run_budgets(self):
+        none = {"pairs": 0, "seen": 0, "new": 0}
+        with mock.patch.dict(os.environ, {"FB_SEARCHES_PER_DAY": "0"}), \
+                mock.patch.object(search, "sweep_models", return_value=none) as models, \
+                mock.patch.object(search, "sweep_categories", return_value=none), \
+                mock.patch.object(search, "sweep_rotation") as rotation:
+            search.main()
+        models.assert_called_once()
+        rotation.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

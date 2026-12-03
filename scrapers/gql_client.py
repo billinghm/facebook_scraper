@@ -62,6 +62,10 @@ _KEY_CATEGORY = "commerce_search_and_rp_category_id"
 # Cars are not posted. Anything offering shipping is a part, an accessory or
 # merchandise, and shipping is enabled in every template Facebook hands out.
 _KEY_SHIPPING = "commerce_enable_shipping"
+# Marketplace's "Availability: Available / Sold" filter. The web page's
+# ?availability=out%20of%20stock puts False here (read off the page's own
+# preloaded query, 2026-12-03); True is the ordinary for-sale search.
+_KEY_AVAILABLE = "commerce_search_and_rp_available"
 
 # Facebook's "no upper bound" sentinel, taken from a real request.
 _PRICE_UNBOUNDED = 214748364700
@@ -110,8 +114,13 @@ def build_variables(template_json: str, *, query: str, latitude: float,
                     longitude: float, radius_km: int, cursor: str | None = None,
                     count: int = 24, price_min: int | None = None,
                     price_max: int | None = None,
-                    category_ids: list[str] | None = None) -> str:
+                    category_ids: list[str] | None = None,
+                    available: bool = True) -> str:
     """Clone the captured variables and patch in this search's parameters.
+
+    ``available=False`` asks for SOLD listings instead of ones for sale. If the
+    captured template has no availability key to set, that raises rather than
+    quietly running the for-sale search: its results would be stored as sold.
 
     ``category_ids`` are the Facebook categories to filter to. ``None`` (the
     model sweep, and any category scoped to vehicles) means vehicles only, as it
@@ -154,6 +163,11 @@ def build_variables(template_json: str, *, query: str, latitude: float,
             # Not fatal — Facebook varies its variable shape between query
             # versions, and a missing filter just means a broader search.
             logger.debug("Variable %r not present in the captured template", key)
+
+    if _set_deep(variables, _KEY_AVAILABLE, bool(available)) == 0 and not available:
+        raise GraphQLError(f"The captured search has no {_KEY_AVAILABLE!r} filter, so it "
+                           "can't be asked for sold listings; recapture with "
+                           "`tasks.py bootstrap`.")
 
     if cursor:
         if _set_deep(variables, _KEY_CURSOR, cursor) == 0:
@@ -275,8 +289,9 @@ def search(*, query: str, latitude: float, longitude: float, radius_km: int,
            cursor: str | None = None, count: int = 24,
            price_min: int | None = None, price_max: int | None = None,
            category_ids: list[str] | None = None,
-           allow_bootstrap: bool = True) -> dict:
+           allow_bootstrap: bool = True, available: bool = True) -> dict:
     """Run one Marketplace search and return the raw GraphQL payload.
+    ``available=False`` searches sold listings (see :func:`build_variables`).
 
     Re-bootstraps **once** if the cached credentials look stale, then gives up —
     so a genuine Facebook outage fails the step instead of spawning browsers in
@@ -294,6 +309,7 @@ def search(*, query: str, latitude: float, longitude: float, radius_km: int,
         query=query, latitude=latitude, longitude=longitude,
         radius_km=radius_km, cursor=cursor, count=count,
         price_min=price_min, price_max=price_max, category_ids=category_ids,
+        available=available,
     )
 
     try:
@@ -327,6 +343,7 @@ def search(*, query: str, latitude: float, longitude: float, radius_km: int,
         query=query, latitude=latitude, longitude=longitude,
         radius_km=radius_km, cursor=cursor, count=count,
         price_min=price_min, price_max=price_max, category_ids=category_ids,
+        available=available,
     )
     payload = _post(session, variables)
     if _is_stale(payload):
