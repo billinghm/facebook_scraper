@@ -258,13 +258,16 @@ class Job(Base):
         for i, (fb, title) in enumerate((("manheim-lc", "2021 Toyota Landcruiser"),
                                          ("manheim-ok", "2012 Toyota Camry"),
                                          ("manheim-r33", "1996 Nissan Skyline"),
-                                         ("manheim-hilux", "2020 Toyota Hilux"))):
+                                         ("manheim-hilux", "2020 Toyota Hilux"),
+                                         ("manheim-prado", "2017 Toyota Prado"))):
             lot(self, fb, title=title, source="manheim", year=int(title[:4]),
                 auction_end=now + timedelta(days=i + 1),
-                wovr="Repairable Write-Off" if fb == "manheim-hilux" else None)
+                wovr="Repairable Write-Off" if fb in ("manheim-hilux", "manheim-prado") else None)
         big = {**analysis(), "data": dict(analysis()["data"], resale_low=68000, resale_high=95000)}
-        stats, _ = self.run_job([big, analysis(), big, big],
-                                env={"FIXER_AUCTION_MAX_PER_RUN": "4"})
+        # Resale midpoint $12,000 (over the resale cap), max bid about $9,300 (under the bid cap).
+        mid = {**analysis(), "data": dict(analysis()["data"], resale_low=11000, resale_high=13000)}
+        stats, _ = self.run_job([big, analysis(), big, mid, big],
+                                env={"FIXER_AUCTION_MAX_PER_RUN": "5"})
         self.assertEqual(stats["emailed_auction"], 3)
         text = next(open(os.path.join(self.outbox, f), encoding="utf-8").read()
                     for f in os.listdir(self.outbox) if f.endswith(".txt"))
@@ -272,6 +275,23 @@ class Job(Base):
         self.assertIn("2012 Toyota Camry", text)
         self.assertIn("1996 Nissan Skyline", text)
         self.assertIn("2020 Toyota Hilux", text)                 # salvage: no resale cap
+        self.assertNotIn("Prado", text)                          # ...but the bid cap applies
+
+    def test_cosmetic_condition_notes_are_not_salvage(self):
+        for damage, salvage in (("Impact", True), ("Malicious, Impact", True), ("Hail", True),
+                                ("Damage To Front Bumper, Damage To Bonnet", True),
+                                ("Scratches And Dents Visible Around Vehicle", False),
+                                ("Amber Traction Control Light On Dash", False), (None, False)):
+            l = lot(self, f"grays-{damage}", damage=damage)
+            self.assertEqual(fixers.is_salvage(l), salvage, damage)
+
+    def test_repair_totals_are_the_sum_of_the_items(self):
+        d = dict(analysis()["data"], repair_cost_low=50, repair_cost_high=9000,
+                 repairs=[{"item": "a", "parts_cost_low": 100, "parts_cost_high": 300},
+                          {"item": "b", "parts_cost_low": 200, "parts_cost_high": 150}])
+        self.assertEqual(fixers.repair_totals(d), (300.0, 500.0))   # not the model's 9000
+        self.assertEqual(fixers.repair_totals(dict(d, repairs=[])), (50.0, 9000.0))
+        self.assertEqual(fixers.computed_margin(d, 1000.0), (5000 - 1000 - 500, 6000 - 1000 - 300))
 
     def test_fresh_comparables_over_the_cap_save_the_call(self):
         lot(self, "manheim-lc", title="2021 Toyota Landcruiser", source="manheim")

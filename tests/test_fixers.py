@@ -433,8 +433,8 @@ class Job(Base):
         self.assertEqual((mail["new"], mail["still"]), (1, 1))
 
     def test_low_scores_are_never_emailed(self):
-        for fb, score, notified in (("at", 30.0, None), ("under", 29.9, None),
-                                    ("old_low", 20.0, utcnow()), ("old_ok", 45.0, utcnow())):
+        for fb, score, notified in (("at", 45.0, None), ("under", 44.9, None),
+                                    ("old_low", 30.0, utcnow()), ("old_ok", 60.0, utcnow())):
             self.add(fb)
             db.session.add(ListingAnalysis(listing_id=fb, kind=fixers.KIND, status="ok",
                                            is_match=True, score=score, notified_at=notified,

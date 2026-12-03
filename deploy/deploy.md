@@ -469,10 +469,18 @@ resale and repair figures and the code works out a **max bid** (leaves
 
 A lot worth more than `FIXER_AUCTION_MAX_RESALE` (10000) once fixed is dropped: before
 the CLI call when Marketplace comparables say so, and from the email when the model's
-own resale midpoint does. `FIXER_AUCTION_MAX_PRICE` (10000) drops one already bid past
-it. Skylines are exempt from both. Salvage lots (damage or write-off recorded, not
-driveable, or in Manheim's damaged catalogue) are exempt from the resale cap only: what
-they are worth once fixed can't be judged from the listing.
+own resale midpoint does. `FIXER_AUCTION_MAX_PRICE` (10000) is the most the owner will
+pay: a lot already bid past it is skipped, and one whose suggested max bid is past it is
+not emailed. Skylines are exempt from all of these. Salvage lots (a write-off status;
+accident, hail, flood, fire, malicious or theft damage; not driveable; or in Manheim's
+damaged catalogue) are exempt from the resale cap only, since what they are worth once
+fixed can't be judged from the listing. Cosmetic condition notes ("scratches and dents
+visible") do not make a lot salvage. Lots scoring under `FIXER_MIN_SCORE` are not emailed.
+
+Repair costs are itemised and grounded: each repair says whether the ad states it, the
+photos show it, it is the likely cause of a stated symptom, or it is routine (safety
+certificate, registration, WOVR inspection), with the part priced. The code adds the items
+up itself; that sum, not the model's total, drives the margin and the max bid.
 
 What each house shows publicly, and so what the price evidence can be:
 
@@ -549,7 +557,7 @@ not money, it is **usage against the weekly limit**, so the caps matter:
 | `FIXER_MAX_PER_RUN` | 30 (unit pins 30) | CLI calls per fixer run (~20 min at the cap). Only the first runs hit it — the backlog. |
 | `FIXER_MAX_PHOTOS` | 10 | Photos per call. |
 | `FIXER_MAX_PRICE` | 6000 | Asking-price ceiling for fixer prospects. |
-| `FIXER_MIN_SCORE` | 30 | Marketplace prospects scoring below this are never emailed (auction lots unaffected). |
+| `FIXER_MIN_SCORE` | 45 | Marketplace cars and auction lots scoring below this are never emailed (the Skyline/MX-5 watch list is not scored). |
 | `FIXER_RECHECK_MAX` | 20 | Shortlisted cars re-fetched per run to confirm they are still for sale. |
 | `CLAUDE_ANALYSIS_MODEL` | `claude-opus-5-5` | Model for both reports. A smaller model uses less of the allowance. |
 
