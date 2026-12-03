@@ -72,6 +72,10 @@ def check_session(steps: dict) -> None:
         search = steps.get("search")
         if not isinstance(search, dict):
             return
+        if search.get("throttled"):
+            # A run that swept logged out while the account is blocked: what it
+            # saw says nothing about the account. The logged-in probe decides.
+            return
         if (search.get("seen") or 0) > 0:
             alerts.reset_counter("fb_empty_runs")
             alerts.reset_counter("fb_search_empty_runs")

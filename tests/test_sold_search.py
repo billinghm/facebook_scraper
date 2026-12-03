@@ -141,52 +141,48 @@ class SoldSearch(unittest.TestCase):
         self.assertIs(calls[0]["available"], True)
         self.assertTrue(db.session.get(Listing, "a").is_active)
 
-    def test_sold_pairs_are_due_once_a_day(self):
-        pairs = search.select_sold_pairs(budget=10)
-        self.assertEqual({loc.name for _, loc in pairs}, {"Brisbane", "Sydney"})
-        db.session.add(ScanState(model_id=self.impreza.id, location_id=self.brisbane.id,
-                                 last_sold_scan_at=utcnow() - timedelta(hours=2)))
-        db.session.add(ScanState(model_id=self.impreza.id, location_id=self.sydney.id,
-                                 last_sold_scan_at=utcnow() - timedelta(hours=30)))
-        db.session.commit()
-        self.assertEqual([loc.name for _, loc in search.select_sold_pairs(budget=10)],
-                         ["Sydney"])
-        self.assertEqual(search.select_sold_pairs(budget=0), [])
-
-    def test_sweep_sold_searches_with_the_filter_and_stamps(self):
-        with mock.patch.object(search, "_scan_term", return_value=(3, 1)) as scan:
-            out = search.sweep_sold()
-        self.assertEqual(out, {"pairs": 2, "seen": 6, "new": 2})
-        self.assertTrue(all(c.kwargs["sold"] for c in scan.call_args_list))
-        stamps = [s.last_sold_scan_at for s in ScanState.query.all()]
-        self.assertEqual(len(stamps), 2)
-        self.assertTrue(all(stamps))
-        # The for-sale rotation is untouched.
-        self.assertTrue(all(s.last_scanned_at is None for s in ScanState.query.all()))
-        with mock.patch.object(search, "_scan_term", return_value=(3, 1)) as scan:
-            self.assertEqual(search.sweep_sold()["pairs"], 0)      # done for today
-        scan.assert_not_called()
-
-    def test_refresh_searches_the_given_pairs_then_their_due_sold_search(self):
+    def test_refresh_searches_the_given_pairs_and_stamps_them(self):
         with mock.patch.object(search, "_scan_term", return_value=(5, 1)) as scan:
             out = search.refresh([(self.impreza, self.brisbane)], [])
         self.assertEqual((out["pairs"], out["seen"]), (1, 5))
-        self.assertEqual([c.kwargs.get("sold", False) for c in scan.call_args_list],
-                         [False, True])
+        self.assertFalse(any(c.kwargs.get("sold") for c in scan.call_args_list))
         state = db.session.get(ScanState, (self.impreza.id, self.brisbane.id))
         self.assertIsNotNone(state.last_scanned_at)
-        self.assertIsNotNone(state.last_sold_scan_at)
-        with mock.patch.object(search, "_scan_term", return_value=(5, 0)) as scan:
-            search.refresh([(self.impreza, self.brisbane)], [])
-        self.assertEqual([c.kwargs.get("sold", False) for c in scan.call_args_list],
-                         [False])                                  # sold done for today
 
-    def test_refresh_is_skipped_while_search_is_blocked(self):
+    def test_refresh_still_runs_while_search_is_blocked(self):
+        """It goes logged out (inside _scan_term) rather than skipping."""
         self.raise_throttle()
-        with mock.patch.object(search, "_scan_term") as scan:
+        with mock.patch.object(search, "_scan_term", return_value=(4, 1)) as scan:
             out = search.refresh([(self.impreza, self.brisbane)], [])
-        scan.assert_not_called()
-        self.assertEqual(out["skipped"], "throttled")
+        self.assertTrue(scan.called)
+        self.assertEqual(out["seen"], 4)
+
+    def test_blocked_account_searches_logged_out(self):
+        self.raise_throttle()
+        rows = [self.row("p1", False), self.row("p2", False)]
+        with mock.patch.object(search.public_search, "search", return_value=rows) as pub, \
+                mock.patch.object(search, "gql_search") as gql, \
+                mock.patch.object(search, "_throttle"), \
+                mock.patch.object(search.images, "cache_image", return_value=None):
+            seen, new = search._scan_term("subaru impreza", self.brisbane, price_min=1000,
+                                          price_max=20000)
+            sold_seen, _ = search._scan_term("subaru impreza", self.brisbane, sold=True)
+        gql.assert_not_called()
+        self.assertEqual((seen, new), (2, 2))
+        self.assertEqual(sold_seen, 0)                 # nothing marked sold: ignored
+        first = pub.call_args_list[0].kwargs
+        self.assertEqual((first["location_name"], first["price_max"], first["available"]),
+                         ("Brisbane", 20000, True))
+        self.assertIs(pub.call_args_list[1].kwargs["available"], False)
+        self.assertTrue(db.session.get(Listing, "p1").is_active)
+
+    def test_logged_out_skips_an_anchor_with_no_city_page(self):
+        nowhere = anchor("Oodnadatta", -27.55, 135.45)
+        with mock.patch.object(search.public_search, "search") as pub, \
+                mock.patch.object(search, "_throttle"):
+            out = search._scan_term("r33", nowhere, public=True)
+        self.assertEqual(out, (0, 0))
+        pub.assert_not_called()
 
     def test_mx5_report_refresh_picks_what_the_report_reads(self):
         from facebook_scraper.analysis import mx5_parts
@@ -217,17 +213,22 @@ class SoldSearch(unittest.TestCase):
     def raise_throttle(self):
         alerts.raise_alert(health.THROTTLE_KEY, alerts.CRITICAL, "t", "d", "f")
 
-    def test_blocked_search_sends_one_probe_and_skips_the_sweep(self):
+    def test_blocked_search_probes_logged_in_then_sweeps_logged_out(self):
         self.raise_throttle()
+        busy = {"pairs": 3, "seen": 40, "new": 2}
+        none = {"pairs": 0, "seen": 0, "new": 0}
+        rotated = {**busy, "models": busy, "categories": none, "spent": 3}
         with mock.patch.object(search, "_scan_term", return_value=(0, 0)) as scan, \
-                mock.patch.object(search, "sweep_rotation") as rotation:
+                mock.patch.object(search, "sweep_rotation", return_value=rotated) as rotation, \
+                mock.patch.object(search, "deactivate_stale"):
             out = search.main()
-        self.assertTrue(out["throttled"])
-        self.assertEqual(out["pairs"], 0)
-        rotation.assert_not_called()
-        scan.assert_called_once()
+        scan.assert_called_once()                        # the probe
+        self.assertIs(scan.call_args.kwargs["public"], False)
         self.assertEqual(scan.call_args.kwargs["pages"], 1)
-        # A skipped run proves nothing either way: the alert stays up.
+        rotation.assert_called_once()                    # logged out, inside _scan_term
+        self.assertTrue(out["throttled"])
+        self.assertEqual(out["seen"], 40)
+        # Listings seen logged out say nothing about the account: the alert stays.
         health.check_session({"search": out})
         self.assertTrue(health.search_throttled())
 

@@ -82,7 +82,7 @@ STEPS = {
     # writes the DB goes through the one lock.
     "mx5_report": ("MX-5 parts report", run_mx5_report),
     # Fresh Facebook searches for exactly what the MX-5 report reads (MX-5s,
-    # the MX-5 Parts category, Skylines, plus their sold search), outside the
+    # the MX-5 Parts category, Skylines), outside the
     # daily search allowance.
     "mx5_refresh": ("MX-5 / Skyline search refresh", run_mx5_refresh),
     "fixers_report": ("Fixer prospect report", run_fixers_report),

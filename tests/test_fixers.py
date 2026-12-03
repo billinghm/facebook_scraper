@@ -232,7 +232,8 @@ class Comps(Base):
            "make": "Toyota", "model": "Camry", "year": 2005}
 
     def pricing(self, est):
-        return SimpleNamespace(ensure_comps=mock.Mock(), estimate_resale=mock.Mock(return_value=est))
+        return SimpleNamespace(ensure_comps=mock.Mock(), ensure_sold_comps=mock.Mock(),
+                               estimate_resale=mock.Mock(return_value=est))
 
     def test_comps_reach_the_prompt(self):
         row = self.add("1")
@@ -242,6 +243,7 @@ class Comps(Base):
         # The year must be passed: without it ensure_comps judges "enough
         # comparables" across every year of the model, and skips searching for a
         # car whose own year has none.
+        pricing.ensure_sold_comps.assert_called_once_with("Toyota", "Camry")
         pricing.ensure_comps.assert_called_once_with("Toyota", "Camry", row.year,
                                                      state="QLD")
         self.assertEqual(pricing.estimate_resale.call_args.kwargs,

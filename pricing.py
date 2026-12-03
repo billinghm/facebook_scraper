@@ -167,6 +167,21 @@ def comps_max_searches_per_run() -> int:
     return _env_int("COMPS_MAX_SEARCHES_PER_RUN", 5)
 
 
+def comps_sold_days() -> int:
+    """A make/model whose SOLD search is younger than this is not searched again."""
+    return _env_int("COMPS_SOLD_DAYS", 7)
+
+
+def comps_sold_max_per_run() -> int:
+    """Sold searches one process may make. 0 turns them off."""
+    return _env_int("COMPS_SOLD_MAX_PER_RUN", 5)
+
+
+def comps_sold_pages() -> int:
+    """Result pages per sold search (24 listings each, most recently sold first)."""
+    return max(1, _env_int("COMPS_SOLD_PAGES", 1))
+
+
 # ── Normalisation ─────────────────────────────────────────────────────────────
 # Facebook data spells one car many ways: "Mazda3", "Mazda 3", "mazda2",
 # "Mazda Mazda2", "MX-5", "mx5", "Nissan Nissan Skyline". The match is therefore
@@ -1310,12 +1325,14 @@ def auction_last_bid_line(summary: dict | None) -> str | None:
 
 # ── Comparables on demand ─────────────────────────────────────────────────────
 _searches_this_run = 0     # per process; see reset_search_counter()
+_sold_searches_this_run = 0
 
 
 def reset_search_counter() -> None:
     """Zero the per-process search count (tests; long-lived processes)."""
-    global _searches_this_run
+    global _searches_this_run, _sold_searches_this_run
     _searches_this_run = 0
+    _sold_searches_this_run = 0
 
 
 def assert_scrape_lock_held() -> None:
@@ -1364,9 +1381,16 @@ def _page_limit(pages: int):
                 os.environ[k] = v
 
 
-def _last_search(make_key: str, model_key: str) -> CompSearch | None:
-    return (CompSearch.query.filter_by(make=make_key, model=model_key)
+def _last_search(make_key: str, model_key: str, kind: str = "for_sale") -> CompSearch | None:
+    kinds = (CompSearch.kind == kind if kind != "for_sale"
+             else db.or_(CompSearch.kind.is_(None), CompSearch.kind == "for_sale"))
+    return (CompSearch.query.filter_by(make=make_key, model=model_key).filter(kinds)
             .order_by(CompSearch.searched_at.desc()).first())
+
+
+def _search_term(make, model) -> str:
+    make_text, model_text = str(make).strip(), str(model).strip()
+    return model_text if model_text.lower().startswith(make_text.lower()) else f"{make_text} {model_text}"
 
 
 def _search_is_fresh(row: CompSearch | None, now: datetime) -> bool:
@@ -1439,13 +1463,9 @@ def ensure_comps(make, model, year=None, *, state="QLD", max_pages: int | None =
     the rule is "is there a recent row?", which stays right however long the
     server has been off.
 
-    The same term is then searched once more with Facebook's Sold filter, the
-    same number of pages, so recently sold cars join the pool as
-    gone-confirmed comparables for :func:`sold_proxy`. ``found``/``seen`` stay
-    the for-sale count; the sold count is returned as ``sold_seen``.
-
-    While Facebook search is blocked for this login (health.search_throttled)
-    nothing is searched ("throttled").
+    While Facebook search is blocked for the account (health.search_throttled)
+    the search runs logged out: first page only (scrapers.public_search).
+    Sold listings are a separate search: :func:`ensure_sold_comps`.
     """
     global _searches_this_run
     assert_scrape_lock_held()
@@ -1471,10 +1491,6 @@ def ensure_comps(make, model, year=None, *, state="QLD", max_pages: int | None =
     if anchor is None:
         return {"searched": False, "reason": "no Brisbane search location", "n_before": have}
 
-    from . import health
-    if health.search_throttled():
-        return {"searched": False, "reason": "throttled", "n_before": have}
-
     make_text, model_text = str(make).strip(), str(model).strip()
     term = model_text if model_text.lower().startswith(make_text.lower()) else f"{make_text} {model_text}"
     pages = comps_max_pages() if max_pages is None else max_pages
@@ -1496,16 +1512,6 @@ def ensure_comps(make, model, year=None, *, state="QLD", max_pages: int | None =
             seen, new = fb_search._scan_term(
                 term, anchor, radius_km=COMPS_RADIUS_KM, label=f"comps/{term}",
                 category_ids=None)
-            sold_seen = sold_new = 0
-            try:
-                sold_seen, sold_new = fb_search._scan_term(
-                    term, anchor, radius_km=COMPS_RADIUS_KM, label=f"comps-sold/{term}",
-                    category_ids=None, sold=True, pages=pages)
-            except Exception:
-                # The for-sale results are already committed; a failed sold search
-                # only means fewer gone-confirmed comparables this time.
-                db.session.rollback()
-                logger.exception("Sold comparables search failed for %r", term)
     except Exception as exc:
         db.session.rollback()
         logger.exception("Comparables search failed for %r", term)
@@ -1519,11 +1525,62 @@ def ensure_comps(make, model, year=None, *, state="QLD", max_pages: int | None =
                               found=seen, new=new, requests=requests))
     db.session.commit()
     after = _local_comps(make, model, make_key, model_key, year, state, now)[0]
-    logger.info("Comparables for %r: %d seen, %d new, %d sold, %d request(s); n %d -> %d",
-                term, seen, new, sold_seen, requests, have, after)
-    return {"searched": True, "term": term, "seen": seen, "new": new,
-            "sold_seen": sold_seen, "sold_new": sold_new, "requests": requests,
+    logger.info("Comparables for %r: %d seen, %d new, %d request(s); n %d -> %d",
+                term, seen, new, requests, have, after)
+    return {"searched": True, "term": term, "seen": seen, "new": new, "requests": requests,
             "n_before": have, "n_after": after}
+
+
+def ensure_sold_comps(make, model, *, now: datetime | None = None) -> dict:
+    """Search Facebook's SOLD listings for this make and model around Brisbane,
+    unless that was done within COMPS_SOLD_DAYS (a day, if it found nothing).
+    **Call with the scrape lock held.**
+
+    Sold listings come back with their last asking price and are stored sold
+    and inactive, which makes them gone-confirmed comparables for
+    :func:`sold_proxy`: what cars like this actually went for, rather than what
+    is still unsold. Unlike :func:`ensure_comps` this does not wait until the
+    for-sale pool is thin: a common car (the ones the for-sale search never
+    needs) is exactly where sold prices are most plentiful. Capped at
+    COMPS_SOLD_MAX_PER_RUN per process, COMPS_SOLD_PAGES pages each; recorded in
+    ``CompSearch`` with ``kind="sold"``. Logged out while the account's search
+    is blocked.
+    """
+    global _sold_searches_this_run
+    assert_scrape_lock_held()
+    now = now or utcnow()
+    make_key, model_key = normalise_query(make, model)
+    if not make_key or not model_key:
+        return {"searched": False, "reason": "make and model are required"}
+    last = _last_search(make_key, model_key, kind="sold")
+    if last is not None and last.searched_at is not None:
+        window = comps_sold_days() if last.found > 0 else 1
+        if now - last.searched_at < timedelta(days=window):
+            return {"searched": False, "reason": "recent"}
+    if _sold_searches_this_run >= comps_sold_max_per_run():
+        return {"searched": False, "reason": "cap"}
+    anchor = SearchLocation.query.filter_by(name="Brisbane").first()
+    if anchor is None:
+        return {"searched": False, "reason": "no Brisbane search location"}
+
+    term = _search_term(make, model)
+    from .scrapers import search as fb_search
+    _sold_searches_this_run += 1
+    before = fb_search._requests
+    try:
+        seen, new = fb_search._scan_term(term, anchor, radius_km=COMPS_RADIUS_KM,
+                                         label=f"comps-sold/{term}", category_ids=None,
+                                         sold=True, pages=comps_sold_pages())
+    except Exception as exc:
+        db.session.rollback()
+        logger.exception("Sold comparables search failed for %r", term)
+        return {"searched": True, "error": f"{type(exc).__name__}: {exc}"}
+    requests = fb_search._requests - before
+    db.session.add(CompSearch(make=make_key, model=model_key, term=term, searched_at=now,
+                              found=seen, new=new, requests=requests, kind="sold"))
+    db.session.commit()
+    logger.info("Sold comparables for %r: %d sold listing(s), %d new", term, seen, new)
+    return {"searched": True, "term": term, "seen": seen, "new": new, "requests": requests}
 
 
 # ── History ───────────────────────────────────────────────────────────────────
