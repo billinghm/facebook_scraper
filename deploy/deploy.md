@@ -516,9 +516,11 @@ listed once under "Interesting at auction" (no CLI call). `fb-auctions` searches
 plain "Nissan Skyline" and "Mazda MX-5" nationwide (`WATCH_MODELS` in
 `scrapers/auctions/ingest.py`) unless an enabled car model already covers them.
 
-**Marketplace Skylines** go in the MX-5 email instead: every new one in QLD, NSW and
-VIC (2005 or older, or no year given), listed once with no CLI call. The first run
-emails only those first seen in the last 3 days and records the rest as already sent.
+**Marketplace Skylines** go in the MX-5 email instead, but only R33s, each rated out
+of 100 for buying (`analysis/skyline_r33.py`). Every possible R33 is first screened
+by a cheap model (`R33_SCREEN_MODEL`, Haiku: text and two photos, "is this a whole
+R33 for sale?"), so parts, wanted ads and other generations never reach the rating
+model (`R33_MODEL`, Sonnet). There is no plain list of other Skylines any more.
 
 ### When Claude runs out of usage (or is logged out)
 
@@ -571,6 +573,7 @@ not money, it is **usage against the weekly limit**, so the caps matter:
 |---|---|---|
 | `MX5_MAX_PER_RUN` | 40 (unit pins 40) | CLI calls per MX-5 run (~35 s each, so ~25 min holding the lock at the cap). |
 | `MX5_MAX_PHOTOS` | 10 | Photos per call (also used for R33 ratings). |
+| `R33_SCREEN_MODEL` / `R33_MODEL` | claude-haiku-5-5 / claude-sonnet-5-5 | The R33 screen and the R33 rating. |
 | `R33_MAX_PER_RUN` | 15 | R33 Skylines rated per MX-5 run (`analysis/skyline_r33.py`): the CLI describes the car (R33?, gearbox, turbo, sunroof, mods, engine, rust) and code scores it out of 100. |
 | `R33_BUDGET` / `R33_STRETCH_MAX` / `R33_STRETCH_MIN_SCORE` | 35000 / 40000 / 90 | Price rules of the R33 rating: free up to the budget, up to the stretch only for a car scoring 90+ before price, -20 otherwise, -40 above the stretch. |
 | `R33_FAR_OK_SCORE` | 95 | An R33 found in WA, SA, NT, Tasmania or QLD north of Gladstone loses 8-15 points unless it scores this much before price (sunroof and next to nothing wrong). |

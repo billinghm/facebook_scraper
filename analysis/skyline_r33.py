@@ -13,8 +13,11 @@ in the email, so a rating can always be traced back to what caused it.
 
 Candidates are Marketplace Skylines anywhere in Australia that could be an R33
 (:func:`looks_r33`): the title says R33 or GTS25t, or the year is one an R33
-could carry and the title names no other generation. The model then confirms;
-one it says is not an R33 drops back to the plain "other Skylines" list.
+could carry and the title names no other generation. Two CLI calls, so the
+expensive model only sees real cars: a cheap screen (R33_SCREEN_MODEL, Haiku)
+on the text and a couple of photos asks "is this a whole R33 for sale?" and
+drops parts, wrecking, wanted ads and other generations; the rest are rated by
+R33_MODEL (Sonnet). Anything not confirmed as an R33 is not emailed.
 """
 from __future__ import annotations
 
@@ -89,7 +92,29 @@ FAR_STATES = ("WA", "SA", "NT")
 GLADSTONE_LAT = -23.85             # QLD north of this is "far north"
 
 
+SCREEN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "is_whole_r33_for_sale": {"type": "string", "enum": ["yes", "no", "unsure"]},
+        "what_it_is": {"type": "string"},
+    },
+    "required": ["is_whole_r33_for_sale", "what_it_is"],
+    "additionalProperties": False,
+}
+SCREEN_PHOTOS = 2
+
+
 # ── Knobs ────────────────────────────────────────────────────────────────────
+def screen_model() -> str:
+    """The cheap first pass: is this a whole R33 for sale at all?"""
+    return os.environ.get("R33_SCREEN_MODEL") or "claude-haiku-5-5"
+
+
+def rating_model() -> str:
+    """The full description the rating is computed from."""
+    return os.environ.get("R33_MODEL") or "claude-sonnet-5-5"
+
+
 def _env_int(name: str, default: int) -> int:
     try:
         return int(os.environ.get(name, default))
@@ -163,7 +188,21 @@ def needs_analysis(row: ListingAnalysis | None) -> bool:
     return row.status == "ok" and analysis_version(row) < ANALYSIS_VERSION
 
 
-# ── The prompt ───────────────────────────────────────────────────────────────
+# ── The prompts ──────────────────────────────────────────────────────────────
+def build_screen_prompt(listing: Listing) -> str:
+    description = (listing.description or "(no description)").strip()[:3000]
+    return f"""Is this Facebook Marketplace listing a WHOLE Nissan Skyline R33 (1993-98: ECR33 GTS-T / GTS25t / GTS25, ENR33, or BCNR33 GT-R) offered for sale as a car?
+
+Answer "no" for: parts or a wrecking/parting-out ad, a wanted ad, an R32, R34, R31, V35/V36 350GT/370GT or any other car, a shell with no engine, or a swap/trade-only ad. Facebook titles often say "Nissan Skyline GT-R" for any Skyline, so judge from the text and photos, not that badge. Answer "unsure" if you cannot tell which generation it is. "what_it_is": a few words, e.g. "R33 GTS-T coupe", "R34 GT-T", "R33 parts".
+
+Title: {listing.title or "(untitled)"}
+Year (as listed): {listing.year or "not stated"}
+Price: {listing.formatted_price or listing.price_amount or "not stated"}
+Description:
+{description}
+"""
+
+
 def build_prompt(listing: Listing) -> str:
     price = ("price on enquiry (placeholder price)" if listing.price_is_placeholder
              else (listing.formatted_price or (f"${listing.price_amount:,.0f}"
@@ -310,14 +349,34 @@ def score(data: dict, listing: Listing, locate=None) -> dict:
 
 
 # ── Running the analysis ─────────────────────────────────────────────────────
-def record(listing: Listing, outcome: dict, photos_used: int) -> ListingAnalysis:
+def record_screened_out(listing: Listing, screen: dict, photos_used: int) -> ListingAnalysis:
+    """The screen says this is not a whole R33 for sale: stored as an answer
+    (so it is never screened again) that is not a match."""
     row = ListingAnalysis.query.filter_by(listing_id=listing.fb_id, kind=KIND).first()
     if row is None:
         row = ListingAnalysis(listing_id=listing.fb_id, kind=KIND, attempts=0)
         db.session.add(row)
     row.attempts = (row.attempts or 0) + 1
     row.analysed_at = utcnow()
-    row.model = claude_cli.analysis_model()
+    row.model = screen_model()
+    row.photos_used = photos_used
+    row.status, row.error, row.is_match = "ok", None, False
+    row.result_json = json.dumps({"screened_out": True, "is_r33": "no",
+                                  "what_it_is": str(screen.get("what_it_is") or "")[:200],
+                                  VERSION_KEY: ANALYSIS_VERSION}, separators=(",", ":"))
+    db.session.commit()
+    return row
+
+
+def record(listing: Listing, outcome: dict, photos_used: int,
+           model: str | None = None) -> ListingAnalysis:
+    row = ListingAnalysis.query.filter_by(listing_id=listing.fb_id, kind=KIND).first()
+    if row is None:
+        row = ListingAnalysis(listing_id=listing.fb_id, kind=KIND, attempts=0)
+        db.session.add(row)
+    row.attempts = (row.attempts or 0) + 1
+    row.analysed_at = utcnow()
+    row.model = model or rating_model()
     row.photos_used = photos_used
     if outcome.get("ok"):
         data = dict(outcome["data"])
@@ -336,10 +395,14 @@ def record(listing: Listing, outcome: dict, photos_used: int) -> ListingAnalysis
 
 def analyse_pending(stats: dict, paused: bool) -> None:
     """Analyse up to R33_MAX_PER_RUN candidates that need it, newest first.
-    Updates ``stats`` (r33_candidates, r33_analysed, r33_errors). Stops at a
-    usage limit, logged-out CLI or overload like the MX-5 analysis does."""
+    Each is screened first by the cheap model; only a possible whole R33 goes
+    on to the full description (a failed screen goes on too, rather than lose
+    a car). Updates ``stats`` (r33_candidates, r33_screened_out, r33_analysed,
+    r33_errors). Stops at a usage limit, logged-out CLI or overload like the
+    MX-5 analysis does."""
     stats.setdefault("r33_analysed", 0)
     stats.setdefault("r33_errors", 0)
+    stats.setdefault("r33_screened_out", 0)
     if paused:
         return
     rows = {r.listing_id: r for r in ListingAnalysis.query.filter_by(kind=KIND).all()}
@@ -349,11 +412,24 @@ def analyse_pending(stats: dict, paused: bool) -> None:
         photos = galleries.prepare_photos(listing, _env_int("MX5_MAX_PHOTOS", 10))
         if not listing.is_active:
             continue
-        outcome = claude_cli.analyse(build_prompt(listing), photos, SCHEMA)
+        screen = claude_cli.analyse(build_screen_prompt(listing), photos[:SCREEN_PHOTOS],
+                                    SCREEN_SCHEMA, model=screen_model())
+        stats["cost_usd"] = (stats.get("cost_usd") or 0.0) + (screen.get("cost_usd") or 0.0)
+        if claude_pause.handle_outcome(screen, stats):
+            break
+        if screen.get("ok") and (screen.get("data") or {}).get("is_whole_r33_for_sale") == "no":
+            record_screened_out(listing, screen["data"], len(photos[:SCREEN_PHOTOS]))
+            stats["r33_screened_out"] += 1
+            continue
+        if not screen.get("ok"):
+            logger.warning("R33 screen failed for %s, rating it anyway: %s",
+                           listing.fb_id, screen.get("error"))
+        model = rating_model()
+        outcome = claude_cli.analyse(build_prompt(listing), photos, SCHEMA, model=model)
         stats["cost_usd"] = (stats.get("cost_usd") or 0.0) + (outcome.get("cost_usd") or 0.0)
         if claude_pause.handle_outcome(outcome, stats):
             break
-        row = record(listing, outcome, len(photos))
+        row = record(listing, outcome, len(photos), model)
         if row.status == "ok" and not row.error:
             stats["r33_analysed"] += 1
         else:
@@ -369,19 +445,6 @@ def pending_rated() -> list[ListingAnalysis]:
                     ListingAnalysis.is_match.is_(True), ListingAnalysis.notified_at.is_(None),
                     Listing.is_active.is_(True), Listing.is_sold.is_(False))
             .all())
-
-
-def returned_ids() -> set[str]:
-    """Possible R33s handed back to the plain Skyline list: the model said it is
-    not an R33, or every attempt to analyse it failed. Every other possible R33
-    waits for its rating instead of being listed unrated first."""
-    out = set()
-    for row in ListingAnalysis.query.filter_by(kind=KIND).all():
-        if row.status == "ok" and not row.is_match:
-            out.add(row.listing_id)
-        elif row.status == "error" and (row.attempts or 0) >= ListingAnalysis.MAX_ATTEMPTS:
-            out.add(row.listing_id)
-    return out
 
 
 # ── The email section ─────────────────────────────────────────────────────────

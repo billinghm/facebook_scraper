@@ -142,18 +142,28 @@ class RunAndEmail(ReportBase):
         defaults.update(kw)
         return self.add(fb_id, title, **defaults)
 
-    def run_report(self, outcomes):
-        """``outcomes``: a list (in call order) or {title substring: outcome}."""
-        calls = []
+    def run_report(self, outcomes, screen_no=()):
+        """``outcomes``: rating outcomes, a list (in call order) or {title
+        substring: outcome}. The screen says "yes" except for titles containing
+        one of ``screen_no``. Returns (stats, rating prompts); the screen calls
+        are in ``self.screens``."""
+        calls, self.screens = [], []
 
         def fake(prompt, photos, schema, **kw):
+            if schema is skyline_r33.SCREEN_SCHEMA:
+                self.screens.append((prompt, len(photos), kw.get("model")))
+                title = prompt.split("Title: ", 1)[1].splitlines()[0]
+                answer = "no" if any(k in title for k in screen_no) else "yes"
+                return self.ok({"is_whole_r33_for_sale": answer, "what_it_is": "parts"})
+            self.models.append(kw.get("model"))
             calls.append(prompt)
             if isinstance(outcomes, dict):
                 title = prompt.split("Title: ", 1)[1].splitlines()[0]
                 return next(v for k, v in outcomes.items() if k in title)
             return outcomes.pop(0)
 
-        with mock.patch.object(galleries, "prepare_photos", return_value=[]), \
+        self.models = []
+        with mock.patch.object(galleries, "prepare_photos", return_value=["a", "b", "c"]), \
                 mock.patch.object(claude_cli, "analyse", fake), \
                 mock.patch.object(mx5_parts, "prepare_photos", return_value=[]), \
                 mock.patch.object(geo, "locate", locate):
@@ -172,34 +182,49 @@ class RunAndEmail(ReportBase):
         self.r33("good")
         self.r33("auto", "1997 Nissan Skyline GTS25t", year=1997)
         self.r33("notr33", "1994 Nissan Skyline", year=1994)
+        self.r33("parts", "1995 Nissan Skyline R33 bonnet and guards", year=1995)
         stats, calls = self.run_report({
             "GT-R": self.ok(ideal(summary="Clean.")),
             "GTS25t": self.ok(ideal(transmission="automatic", summary="Auto.")),
             "1994": self.ok(ideal(is_r33="no", summary="It's an R32.")),
-        })
-        self.assertEqual((stats["r33_analysed"], stats["emailed_r33"]), (3, 2))
+        }, screen_no=("bonnet",))
+        self.assertEqual((stats["r33_analysed"], stats["r33_screened_out"],
+                          stats["emailed_r33"]), (3, 1, 2))
         self.assertIn("MANUAL TURBO", calls[0])
+        # Haiku screens every candidate on two photos; Sonnet rates only the cars.
+        self.assertEqual(len(self.screens), 4)
+        self.assertTrue(all(n == 2 and m == "claude-haiku-5-5" for _, n, m in self.screens))
+        self.assertEqual(self.models, ["claude-sonnet-5-5"] * 3)
+        parts = ListingAnalysis.query.filter_by(listing_id="parts").one()
+        self.assertEqual((parts.status, parts.is_match, parts.model),
+                         ("ok", False, "claude-haiku-5-5"))
         text = self.outbox_text()
         self.assertIn("R33 Skylines, rated", text)
         self.assertIn("100/100 · Worth a look", text)
         self.assertIn("No: automatic", text)
         self.assertLess(text.index("100/100"), text.index("No: automatic"))
-        # The one the model says is not an R33 goes back to the plain list, in
-        # the same run's email.
-        plain = ListingAnalysis.query.filter_by(kind=mx5_parts.SKYLINE_KIND).one()
-        self.assertEqual(plain.listing_id, "notr33")
-        self.assertIn("== New Skylines: NSW ==", text)
-        self.assertIn("item/notr33/", text.split("== New Skylines: NSW ==")[1])
-        # Nothing is rated or emailed twice.
+        # Not an R33, or not a car: not emailed at all.
+        self.assertNotIn("item/notr33/", text)
+        self.assertNotIn("item/parts/", text)
+        # Nothing is screened, rated or emailed twice.
         stats, calls = self.run_report([])
-        self.assertEqual((len(calls), stats["emailed_r33"]), (0, 0))
+        self.assertEqual((len(calls), len(self.screens), stats["emailed_r33"]), (0, 0, 0))
 
-    def test_a_possible_r33_is_not_listed_unrated_while_it_waits(self):
-        self.r33("wait")
-        mx5_parts.record_skylines()
-        self.assertEqual(ListingAnalysis.query.filter_by(kind=mx5_parts.SKYLINE_KIND).count(), 0)
+    def test_a_failed_screen_still_gets_rated(self):
+        self.r33("x")
+        fail = {"ok": False, "data": None, "error": "boom", "cost_usd": None,
+                "duration_ms": None, "raw_session_id": None}
+        real = claude_cli.analyse
+        outcomes = [fail, self.ok(ideal())]
+        with mock.patch.object(galleries, "prepare_photos", return_value=[]), \
+                mock.patch.object(claude_cli, "analyse", lambda *a, **k: outcomes.pop(0)), \
+                mock.patch.object(mx5_parts, "prepare_photos", return_value=[]), \
+                mock.patch.object(geo, "locate", locate):
+            stats = mx5_parts.main()
+        self.assertIs(claude_cli.analyse, real)
+        self.assertEqual((stats["r33_analysed"], stats["emailed_r33"]), (1, 1))
 
-    def test_failed_analyses_retry_then_fall_back_to_the_plain_list(self):
+    def test_failed_analyses_retry_then_stop(self):
         self.r33("flaky")
         fail = {"ok": False, "data": None, "error": "boom", "cost_usd": None,
                 "duration_ms": None, "raw_session_id": None}
@@ -208,8 +233,7 @@ class RunAndEmail(ReportBase):
         row = ListingAnalysis.query.filter_by(kind=skyline_r33.KIND).one()
         self.assertEqual((row.status, row.attempts), ("error", ListingAnalysis.MAX_ATTEMPTS))
         stats, calls = self.run_report([])
-        self.assertEqual(len(calls), 0)
-        self.assertEqual(ListingAnalysis.query.filter_by(kind=mx5_parts.SKYLINE_KIND).count(), 1)
+        self.assertEqual((len(calls), stats["emailed_r33"]), (0, 0))
 
     def test_per_run_cap(self):
         for i in range(4):
