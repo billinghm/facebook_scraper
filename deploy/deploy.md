@@ -570,7 +570,10 @@ not money, it is **usage against the weekly limit**, so the caps matter:
 | Variable | Default | Effect |
 |---|---|---|
 | `MX5_MAX_PER_RUN` | 40 (unit pins 40) | CLI calls per MX-5 run (~35 s each, so ~25 min holding the lock at the cap). |
-| `MX5_MAX_PHOTOS` | 10 | Photos per call. |
+| `MX5_MAX_PHOTOS` | 10 | Photos per call (also used for R33 ratings). |
+| `R33_MAX_PER_RUN` | 15 | R33 Skylines rated per MX-5 run (`analysis/skyline_r33.py`): the CLI describes the car (R33?, gearbox, turbo, sunroof, mods, engine, rust) and code scores it out of 100. |
+| `R33_BUDGET` / `R33_STRETCH_MAX` / `R33_STRETCH_MIN_SCORE` | 35000 / 40000 / 90 | Price rules of the R33 rating: free up to the budget, up to the stretch only for a car scoring 90+ before price, -20 otherwise, -40 above the stretch. |
+| `R33_FAR_OK_SCORE` | 95 | An R33 found in WA, SA, NT, Tasmania or QLD north of Gladstone loses 8-15 points unless it scores this much before price (sunroof and next to nothing wrong). |
 | `FIXER_MAX_PER_RUN` | 30 (unit pins 30) | CLI calls per fixer run (~20 min at the cap). Only the first runs hit it — the backlog. |
 | `FIXER_MAX_PHOTOS` | 10 | Photos per call. |
 | `FIXER_MAX_PRICE` | 6000 | Asking-price ceiling for fixer prospects. |
