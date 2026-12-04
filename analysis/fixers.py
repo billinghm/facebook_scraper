@@ -26,7 +26,7 @@ import html as _html
 import json
 import os
 import re
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from ..db_instance import db
 from ..logging_setup import logger
@@ -329,7 +329,10 @@ def _fixer_category() -> SearchCategory | None:
 
 
 def find_candidates() -> list[Listing]:
-    """Every unanalysed prospect, best pre-score first (callers apply the cap)."""
+    """Every unanalysed prospect, NEWEST first (when Facebook says it was
+    posted, else when we first saw it), so a car listed since the last run is
+    judged before it can sell while a backlog waits; pre-score breaks ties.
+    Callers apply the cap."""
     cat = _fixer_category()
     if cat is None:
         return []
@@ -354,6 +357,7 @@ def find_candidates() -> list[Listing]:
             and (needs_analysis(analyses.get(l.fb_id))
                  or price_since_changed(analyses.get(l.fb_id), l))]
     keep.sort(key=lambda l: (-pre_score(l, now), l.price_amount or 0))
+    keep.sort(key=lambda l: l.posted_at or l.first_seen_at or datetime.min, reverse=True)
     return keep
 
 
@@ -1287,11 +1291,17 @@ def notify_pending() -> dict:
                    if not resale_over_cap(r) and not bid_over_cap(r)]
     watch_new = (pending(WATCH_KIND).filter(_live_lot(), ListingAnalysis.notified_at.is_(None))
                  .order_by(Listing.auction_end.asc()).all())
+    # Check the Facebook cars are still for sale right before mailing them: one
+    # can sell between being found and the end of a long analysis run.
+    detail.confirm_live([r.listing for r in new])
+    new = [r for r in new if detail.still_for_sale(r.listing)]
     if not (new or auction_new or watch_new):
         return {"new": 0, "auction": 0, "watch": 0, "emailed": False, "paths": {}, "error": None}
     still = [r for r in live.filter(ListingAnalysis.notified_at.isnot(None))
              .order_by(ListingAnalysis.score.desc()).all()
              if not has_fake_price(r.listing)][:STILL_AVAILABLE_SHOWN]
+    detail.confirm_live([r.listing for r in still])
+    still = [r for r in still if detail.still_for_sale(r.listing)]
 
     subject, body_html, body_text = build_digest(new, still, auction_new, watch_new)
     outcome = mailer.send(subject, body_html, body_text)

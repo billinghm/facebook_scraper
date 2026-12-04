@@ -164,13 +164,14 @@ class Shape(Base):
         self.assertEqual({l.fb_id for l in fixers.find_candidates()}, {"member"})
 
     def test_pre_score_ordering(self):
+        same = utcnow()          # same age, so the pre-score decides
         rich = self.add("rich", description="x" * 200, price_amount=500.0,
-                        seller_join_time=utcnow() - timedelta(days=1500))
+                        seller_join_time=utcnow() - timedelta(days=1500), first_seen_at=same)
         for i in range(3):
             db.session.add(__import__("facebook_scraper.models", fromlist=["ListingPhoto"])
                            .ListingPhoto(listing_id="rich", idx=i, remote_url="u"))
         db.session.commit()
-        bare = self.add("bare", description=None, price_amount=5900.0)
+        bare = self.add("bare", description=None, price_amount=5900.0, first_seen_at=same)
         self.assertGreater(fixers.pre_score(rich), 95)
         self.assertLess(fixers.pre_score(bare), 5)
         self.assertEqual([l.fb_id for l in fixers.find_candidates()], ["rich", "bare"])
@@ -337,10 +338,22 @@ class Job(Base):
                                              "FIXER_AUCTION_OVERFLOW_MAX_PER_RUN": "0"}):
             return fixers.main(), calls
 
+    def test_newest_first_then_pre_score(self):
+        now = utcnow()
+        self.add("old_cheap", "2005 Toyota Camry", price_amount=500.0,
+                 first_seen_at=now - timedelta(days=2))
+        self.add("new_dear", "2005 Toyota Camry", price_amount=5500.0, first_seen_at=now)
+        self.add("posted_yesterday", "2005 Toyota Camry", price_amount=500.0,
+                 first_seen_at=now, posted_at=now - timedelta(days=1))
+        self.add("new_cheap", "2005 Toyota Camry", price_amount=900.0, first_seen_at=now)
+        self.assertEqual([l.fb_id for l in fixers.find_candidates()],
+                         ["new_cheap", "new_dear", "posted_yesterday", "old_cheap"])
+
     def test_cap_ranking_email_and_second_run(self):
-        self.add("cheap", "2005 Toyota Camry cheap", price_amount=500.0)
-        self.add("mid", "2005 Toyota Camry mid", price_amount=3000.0)
-        self.add("dear", "2005 Toyota Camry dear", price_amount=5500.0)
+        same = utcnow()          # same age, so the pre-score decides
+        self.add("cheap", "2005 Toyota Camry cheap", price_amount=500.0, first_seen_at=same)
+        self.add("mid", "2005 Toyota Camry mid", price_amount=3000.0, first_seen_at=same)
+        self.add("dear", "2005 Toyota Camry dear", price_amount=5500.0, first_seen_at=same)
         stats, calls = self.run_job([analysis(), analysis(verdict="pass")],
                                     est={"n": 5, "median": 6000, "confidence": "medium",
                                          "p25": 5000, "p75": 7000})
@@ -410,6 +423,32 @@ class Job(Base):
             self.assertEqual(fixers.recheck_shortlist()["gone"], 0)
         self.assertTrue(db.session.get(Listing, "live").is_active)
 
+    def test_a_car_that_sold_during_the_run_is_not_emailed(self):
+        day_ago = utcnow() - timedelta(days=1)
+        for fb, checked, notified in (("111", day_ago, None),        # sold since: dropped
+                                      ("222", day_ago, None),        # still for sale
+                                      ("333", utcnow(), None),       # checked just now: no fetch
+                                      ("444", day_ago, utcnow())):   # emailed before, now gone
+            self.add(fb, f"2005 Toyota Camry {fb}", detail_fetched_at=checked)
+            db.session.add(ListingAnalysis(listing_id=fb, kind=fixers.KIND, status="ok",
+                                           is_match=True, score=50.0, notified_at=notified,
+                                           result_json=json.dumps(analysis()["data"])))
+        db.session.commit()
+        pages = {"111": ({"is_sold": True}, False), "222": ({"is_sold": False}, False),
+                 "444": (None, True)}
+        fetch = mock.Mock(side_effect=lambda fb: pages[fb])
+        with mock.patch.object(fixers.detail, "fetch_detail", fetch),                 mock.patch.dict(os.environ, {"FB_CONFIRM_MAX_AGE_HOURS": "2"}):
+            mail = fixers.notify_pending()
+        self.assertEqual(sorted(c.args[0] for c in fetch.call_args_list), ["111", "222", "444"])
+        self.assertEqual((mail["new"], mail["still"]), (2, 0))
+        self.assertTrue(db.session.get(Listing, "111").is_sold)
+        self.assertFalse(db.session.get(Listing, "444").is_active)
+        self.assertIsNone(ListingAnalysis.query.filter_by(listing_id="111").one().notified_at)
+        text = next(open(os.path.join(self.outbox, f), encoding="utf-8").read()
+                    for f in os.listdir(self.outbox) if f.endswith(".txt"))
+        self.assertNotIn("Camry 111", text)
+        self.assertNotIn("Camry 444", text)
+
     def test_a_price_changed_to_a_fake_one_leaves_the_email(self):
         for fb, notified in (("old", utcnow()), ("unsent", None), ("real", utcnow())):
             self.add(fb, f"2005 Toyota Camry {fb}", price_amount=1500.0)
@@ -451,8 +490,9 @@ class Job(Base):
             self.assertEqual(fixers.notify_pending()["new"], 1)
 
     def test_the_model_judges_dummy_prices_and_unsure_is_included(self):
+        same = utcnow()          # same age, so the pre-score sets the call order
         for fb, price in (("dummy", 999.0), ("unsure", 1000.0)):
-            self.add(fb, f"2005 Toyota Camry {fb}", price_amount=price)
+            self.add(fb, f"2005 Toyota Camry {fb}", price_amount=price, first_seen_at=same)
         stats, calls = self.run_job([analysis(dummy_price="dummy", dummy_price_reason="swap ad"),
                                      analysis(dummy_price="unsure", dummy_price_reason="odd and low")])
         self.assertIn("dummy_price", calls[0])

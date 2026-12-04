@@ -4,6 +4,7 @@ the CLI, the photos and the geocoder are stubbed."""
 import os
 import sys
 import unittest
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest import mock
 
@@ -184,7 +185,8 @@ class RunAndEmail(ReportBase):
         self.r33("notr33", "1994 Nissan Skyline", year=1994)
         self.r33("parts", "1995 Nissan Skyline R33 bonnet and guards", year=1995)
         stats, calls = self.run_report({
-            "GT-R": self.ok(ideal(summary="Clean.")),
+            "GT-R": self.ok(ideal(summary="Clean.", modification_level="mild",
+                                  modifications=["fuel pump", "ECU", "exhaust"])),
             "GTS25t": self.ok(ideal(transmission="automatic", summary="Auto.")),
             "1994": self.ok(ideal(is_r33="no", summary="It's an R32.")),
         }, screen_no=("bonnet",))
@@ -200,9 +202,10 @@ class RunAndEmail(ReportBase):
                          ("ok", False, "claude-haiku-5-5"))
         text = self.outbox_text()
         self.assertIn("R33 Skylines, rated", text)
-        self.assertIn("100/100 · Worth a look", text)
+        self.assertIn("95/100 · Worth a look", text)
+        self.assertIn("fuel pump, ECU, exhaust", text)
         self.assertIn("No: automatic", text)
-        self.assertLess(text.index("100/100"), text.index("No: automatic"))
+        self.assertLess(text.index("95/100"), text.index("No: automatic"))
         # Not an R33, or not a car: not emailed at all.
         self.assertNotIn("item/notr33/", text)
         self.assertNotIn("item/parts/", text)
@@ -223,6 +226,17 @@ class RunAndEmail(ReportBase):
             stats = mx5_parts.main()
         self.assertIs(claude_cli.analyse, real)
         self.assertEqual((stats["r33_analysed"], stats["emailed_r33"]), (1, 1))
+
+    def test_a_sold_r33_is_not_emailed(self):
+        self.r33("777", detail_fetched_at=utcnow() - timedelta(days=1))
+        self.r33("888", "1995 Nissan Skyline GTS-T", year=1995,
+                 detail_fetched_at=utcnow() - timedelta(days=1))
+        pages = {"777": ({"is_sold": True}, False), "888": ({"is_sold": False}, False)}
+        with mock.patch.object(mx5_parts.detail, "fetch_detail", lambda fb: pages[fb]),                 mock.patch.dict(os.environ, {"FB_CONFIRM_MAX_AGE_HOURS": "2"}):
+            stats, _ = self.run_report([self.ok(ideal()), self.ok(ideal())])
+        self.assertEqual(stats["emailed_r33"], 1)
+        self.assertNotIn("item/777/", self.outbox_text())
+        self.assertIsNone(ListingAnalysis.query.filter_by(listing_id="777").one().notified_at)
 
     def test_failed_analyses_retry_then_stop(self):
         self.r33("flaky")

@@ -34,6 +34,7 @@ from ..logging_setup import logger
 from ..models import (SOURCE_FACEBOOK, VEHICLE_CATEGORY_ID, CarModel, CategoryTerm, Listing,
                       ListingAnalysis, SearchCategory, SearchLocation, place_key, utcnow)
 from ..notify import mailer
+from ..scrapers import detail
 from . import claude_cli, claude_pause, galleries, skyline_r33
 
 KIND = "mx5_parts"
@@ -796,6 +797,10 @@ def notify_pending() -> dict:
     live = [r for r in pending if not r.listing.is_auction or auction_is_live(r.listing, now)]
     ended = len(pending) - len(live)
     r33 = skyline_r33.pending_rated()
+    # Right before mailing: are the Facebook ones still for sale?
+    detail.confirm_live([r.listing for r in (*live, *r33)])
+    live = [r for r in live if r.listing.is_auction or detail.still_for_sale(r.listing)]
+    r33 = [r for r in r33 if detail.still_for_sale(r.listing)]
     if not (live or r33):
         return {"matches": 0, "r33": 0, "emailed": False, "paths": {},
                 "error": None, "ended": ended}

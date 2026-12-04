@@ -268,6 +268,7 @@ table says so.
 | `FB_CATEGORY_BUDGET` | 24 | Category pairs per run, only when `FB_SEARCHES_PER_DAY=0`. 0 disables the category axis either way. |
 | `FB_DETAIL_BUDGET` | 40 | Listings enriched per run. One request each. |
 | `FB_RECHECK_BUDGET` | 20 | Classified listings whose item page is re-fetched per run: still for sale, current price. One request each. 0 disables. |
+| `FB_CONFIRM_MAX_AGE_HOURS` | 2 | Right before the fixer or MX-5/R33 email, each Facebook listing in it not checked within this many hours has its item page fetched again; sold or gone ones are left out. 0 disables. |
 | `FB_MIN_INTERVAL` | 1.5 | Seconds between requests. |
 | `FB_LOOKBACK_PAGES` | 0 | 0 = stop at the first page with nothing new. N forces N pages, for a backfill. |
 | `FB_MAX_PAGES` | 10 | Hard ceiling per search. |
