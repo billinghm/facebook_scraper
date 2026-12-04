@@ -55,6 +55,12 @@ def recheck_budget() -> int:
     return _env_int("FB_RECHECK_BUDGET", 20)
 
 
+def confirm_max_age_hours() -> int:
+    """Before an email, a Facebook listing in it whose item page was last
+    checked longer ago than this is checked again. 0 disables it."""
+    return _env_int("FB_CONFIRM_MAX_AGE_HOURS", 2)
+
+
 def max_gallery() -> int:
     return _env_int("FB_MAX_GALLERY", 12)
 
@@ -296,6 +302,64 @@ def main() -> dict:
 
     logger.info("Enrichment complete: %s", stats)
     return stats
+
+
+def confirm_live(listings) -> dict:
+    """Just before an email: re-fetch the item page of each Facebook listing
+    about to go in it unless it was checked in the last
+    FB_CONFIRM_MAX_AGE_HOURS, so a car that sold since it was found (or since
+    the last recheck) is left out instead of emailed. The caller drops any
+    listing this marks sold or gone. Same rules as :func:`recheck`: a 404 or
+    "isn't available" is gone, a sold flag is sold, and a fetch that fails
+    changes nothing. Needs the scrape lock (every caller holds it)."""
+    stats = {"checked": 0, "sold": 0, "gone": 0, "missed": 0}
+    hours = confirm_max_age_hours()
+    if hours <= 0:
+        return stats
+    from datetime import timedelta
+    cutoff = utcnow() - timedelta(hours=hours)
+    seen = set()
+    for listing in listings:
+        if (listing.fb_id in seen or listing.source != SOURCE_FACEBOOK
+                or not str(listing.fb_id).isdigit()
+                or not listing.is_active or listing.is_sold):
+            continue
+        seen.add(listing.fb_id)
+        last = listing.last_checked_at or listing.detail_fetched_at
+        if last is not None and last >= cutoff:
+            continue
+        parsed, gone = fetch_detail(listing.fb_id)
+        now = utcnow()
+        listing.last_checked_at = now
+        stats["checked"] += 1
+        if gone:
+            listing.is_active = False
+            stats["gone"] += 1
+        elif parsed:
+            listing.last_seen_at = now
+            if parsed.get("is_sold"):
+                listing.is_sold = True
+                stats["sold"] += 1
+            price = parsed.get("price_amount")
+            if price is not None and price != listing.price_amount:
+                logger.info("Price change on %s (pre-email check): %s -> %s",
+                            listing.fb_id, listing.price_amount, price)
+                listing.price_amount = price
+                if parsed.get("formatted_price"):
+                    listing.formatted_price = parsed["formatted_price"]
+                db.session.add(PriceHistory(listing_id=listing.fb_id, seen_at=now,
+                                            price_amount=price))
+        else:
+            stats["missed"] += 1
+        db.session.commit()
+    if stats["checked"]:
+        logger.info("Pre-email check: %d listing(s), %d sold, %d gone, %d unreadable",
+                    stats["checked"], stats["sold"], stats["gone"], stats["missed"])
+    return stats
+
+
+def still_for_sale(listing: Listing) -> bool:
+    return bool(listing.is_active) and not listing.is_sold
 
 
 def recheck() -> dict:

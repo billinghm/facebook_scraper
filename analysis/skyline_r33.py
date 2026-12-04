@@ -475,7 +475,7 @@ def item(row: ListingAnalysis, scored: dict) -> tuple[str, str]:
               + f", {data.get('transmission', 'unknown')}"),
              ("Sunroof", _yn(data.get("sunroof"))),
              ("Modifications", (data.get("modification_level") or "unknown")
-              + (": " + ", ".join(map(str, data.get("modifications") or [])[:8])
+              + (": " + ", ".join(list(map(str, data.get("modifications") or []))[:8])
                  if data.get("modifications") else "")
               + (f" ({data['power_claim']})" if data.get("power_claim") else "")),
              ("Engine", {"none_mentioned": "no problems mentioned", "suspected": "possible problem",
