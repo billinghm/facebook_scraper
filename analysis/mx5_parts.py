@@ -41,16 +41,11 @@ KIND = "mx5_parts"
 # different prompt and email section, and no chance of a Facebook row and an
 # auction row ever being confused (retries, notified_at, the digest).
 AUCTION_KIND = "mx5_auction"
-# Skylines on Marketplace, folded into this email: every new one in these states,
-# listed for the owner to see. No CLI call; a row exists only to email it once.
-SKYLINE_KIND = "skyline"
-SKYLINE_STATES = ("QLD", "NSW", "VIC")
+# Skylines go in this email only as rated R33s (skyline_r33). The old plain
+# list of every new Skyline (kind "skyline") is gone; its rows stay, unused.
 SKYLINE_RE = re.compile(r"\bskyline|\b(?:gts?-?t?)?r3[1-4](?:\b|gt)", re.I)
-# The first run finds every Skyline already in the database. Those first seen
-# longer ago than this are old news: recorded as sent, not emailed.
-SKYLINE_FIRST_RUN_DAYS = 3
-# Anchors searched for Skylines before each report. At 500 km these cover
-# SKYLINE_STATES (Canberra falls inside Sydney's and Melbourne's circles).
+# Anchors searched for Skylines before each report. At 500 km these cover the
+# east coast (Canberra falls inside Sydney's and Melbourne's circles).
 SKYLINE_ANCHORS = ("Brisbane", "Sydney", "Melbourne", "Townsville", "Cairns")
 CATEGORY_NAME = "MX-5 Parts"
 ANCHOR_NAME = "Brisbane"
@@ -622,58 +617,6 @@ def is_skyline(listing: Listing) -> bool:
     return not (NOT_A_CAR_RE.search(title) or WRECKING_RE.search(title))
 
 
-def record_skylines(now=None) -> int:
-    """A SKYLINE_KIND row for every Marketplace Skyline on sale in
-    SKYLINE_STATES that has none yet. The sweep's R33 searches bring in every
-    generation, so this needs no search of its own. Returns how many are to be
-    emailed."""
-    now = now or utcnow()
-    known = {a.listing_id for a in ListingAnalysis.query.filter_by(kind=SKYLINE_KIND).all()}
-    first_run = not known
-    rows = (Listing.query
-            .filter(Listing.source == SOURCE_FACEBOOK,
-                    Listing.fb_category_id == VEHICLE_CATEGORY_ID,
-                    Listing.is_active.is_(True), Listing.is_sold.is_(False),
-                    Listing.is_part.is_(False),
-                    Listing.location_state.in_(SKYLINE_STATES),
-                    Listing.last_seen_at >= now - timedelta(days=FRESH_DAYS))
-            .all())
-    returned = skyline_r33.returned_ids()
-    added = 0
-    for listing in rows:
-        if listing.fb_id in known or not is_skyline(listing):
-            continue
-        # A possible R33 is emailed with its rating (skyline_r33), not here,
-        # unless the model said it isn't one or it could not be analysed.
-        if skyline_r33.looks_r33(listing) and listing.fb_id not in returned:
-            continue
-        old_news = first_run and (listing.first_seen_at or now) < now - timedelta(
-            days=SKYLINE_FIRST_RUN_DAYS)
-        db.session.add(ListingAnalysis(
-            listing_id=listing.fb_id, kind=SKYLINE_KIND, status="ok", is_match=True,
-            attempts=0, analysed_at=now, notified_at=now if old_news else None,
-            result_json="{}"))
-        added += int(not old_news)
-    db.session.commit()
-    return added
-
-
-def _skyline_item(row: ListingAnalysis) -> tuple[str, str]:
-    esc = _html.escape
-    listing = row.listing
-    price = ("price on enquiry" if listing.price_is_placeholder else listing.formatted_price
-             or (f"${listing.price_amount:,.0f}" if listing.price_amount is not None else "price n/a"))
-    bits = [price, listing.location_text or "unknown location"]
-    if listing.odometer_km:
-        bits.append(f"{listing.odometer_km:,} km")
-    if listing.transmission:
-        bits.append(str(listing.transmission).lower())
-    url, title = listing_url(listing), listing.title or "(untitled)"
-    html = (f"<li><a href='{esc(url, quote=True)}'>{esc(title)}</a>"
-            f" &middot; {esc(' · '.join(bits))}</li>")
-    return html, f"  {title} - {' - '.join(bits)}\n    {url}\n"
-
-
 # ── Part D.6: the email ───────────────────────────────────────────────────────
 def listing_url(listing: Listing) -> str:
     if listing.is_auction:
@@ -757,14 +700,11 @@ def _item(row: ListingAnalysis) -> tuple[str, str]:
 
 
 def build_digest(rows: list[ListingAnalysis],
-                 skylines: list[ListingAnalysis] | None = None,
                  r33: list[ListingAnalysis] | None = None,
                  locate=None) -> tuple[str, str, str]:
     """(subject, html, text) for a digest of matching analyses: Facebook
     listings, then a separate "At auction" section for auction lots (soonest
-    ending first), then the rated R33s (skyline_r33), then other new Skylines
-    by state."""
-    skylines = skylines or []
+    ending first), then the rated R33s (skyline_r33)."""
     r33 = r33 or []
     esc = _html.escape
     facebook = [r for r in rows if not r.listing.is_auction]
@@ -779,17 +719,11 @@ def build_digest(rows: list[ListingAnalysis],
                    f"plus {a} at auction")
     else:
         subject = f"MX-5 parts: {n} new listing{plural(n)} with what you want"
-    s = len(skylines)
-    if s and not rows:
-        subject = f"Skylines: {s} new in {', '.join(SKYLINE_STATES)}"
-    elif s:
-        subject += f", and {s} new Skyline{plural(s)}"
     r33_html, r33_text = skyline_r33.section(r33, locate)
     if r33:
         best = max(skyline_r33.score(r.result, r.listing, locate)["rating"] for r in r33)
         r33_part = f"{len(r33)} R33{plural(len(r33))} rated (best {best}/100)"
-        subject = (f"R33 Skylines: {r33_part}" + (f", {s} other Skyline{plural(s)}" if s else "")
-                   if not rows else f"{subject}, {r33_part}")
+        subject = f"R33 Skylines: {r33_part}" if not rows else f"{subject}, {r33_part}"
 
     html_parts, text_parts = [], []
     for title, group in (("Facebook Marketplace", facebook), ("At auction", auctions)):
@@ -809,17 +743,9 @@ def build_digest(rows: list[ListingAnalysis],
     if r33_html:
         html_parts.append(r33_html)
         text_parts.append(r33_text)
-    for state in SKYLINE_STATES:
-        items = [_skyline_item(r) for r in skylines if r.listing.location_state == state]
-        if items:
-            html_parts.append(f"<h3 style='margin:18px 0 6px'>New Skylines: {state}</h3><ul>"
-                              + "".join(h for h, _ in items) + "</ul>")
-            text_parts.append(f"== New Skylines: {state} ==\n" + "".join(t for _, t in items))
 
     judged = ("Judged from the listing photos and text by an AI model, so check the photos "
               "yourself before you drive anywhere." if rows else "")
-    if skylines:
-        judged = f"{judged} Other Skylines are listed as found, not judged.".strip()
     html = ("<html><body style='font-family:Arial,Helvetica,sans-serif;max-width:640px'>"
             f"<h2 style='margin:0 0 4px'>{esc(subject)}</h2>"
             f"<p style='color:#666;margin:0 0 14px'>{judged}</p>"
@@ -858,8 +784,8 @@ def notify_pending() -> dict:
     dry-run write, so a failed SMTP attempt leaves the matches queued for the
     next run. No matches means no email at all. An auction lot whose auction
     has ended since it was analysed is NOT emailed (and stays queued: it is
-    simply never worth sending), and counts in ``ended``. New Skylines go in the
-    same email, newest first, and are enough to send one on their own.
+    simply never worth sending), and counts in ``ended``. Rated R33s go in the
+    same email and are enough to send one on their own.
     """
     pending = (ListingAnalysis.query
                .filter(ListingAnalysis.kind.in_([KIND, AUCTION_KIND]),
@@ -869,24 +795,19 @@ def notify_pending() -> dict:
     now = utcnow()
     live = [r for r in pending if not r.listing.is_auction or auction_is_live(r.listing, now)]
     ended = len(pending) - len(live)
-    skylines = (ListingAnalysis.query.join(Listing, Listing.fb_id == ListingAnalysis.listing_id)
-                .filter(ListingAnalysis.kind == SKYLINE_KIND,
-                        ListingAnalysis.notified_at.is_(None),
-                        Listing.is_active.is_(True), Listing.is_sold.is_(False))
-                .order_by(Listing.first_seen_at.desc()).all())
     r33 = skyline_r33.pending_rated()
-    if not (live or skylines or r33):
-        return {"matches": 0, "skylines": 0, "r33": 0, "emailed": False, "paths": {},
+    if not (live or r33):
+        return {"matches": 0, "r33": 0, "emailed": False, "paths": {},
                 "error": None, "ended": ended}
 
-    subject, body_html, body_text = build_digest(live, skylines, r33)
+    subject, body_html, body_text = build_digest(live, r33)
     outcome = mailer.send(subject, body_html, body_text)
     delivered = outcome["sent"] or outcome["dry_run"]
     if delivered:
-        for row in (*live, *skylines, *r33):
+        for row in (*live, *r33):
             row.notified_at = now
         db.session.commit()
-    return {"matches": len(live), "skylines": len(skylines), "r33": len(r33),
+    return {"matches": len(live), "r33": len(r33),
             "emailed": delivered, "dry_run": outcome["dry_run"],
             "paths": outcome["paths"], "error": outcome["error"], "ended": ended}
 
@@ -965,19 +886,17 @@ def main() -> dict:
     rescored = rescore_stored()
     stats["new_matches"] += rescored
     stats["rescored_matches"] = rescored
-    stats["skylines_new"] = record_skylines()
     mail = notify_pending()
     stats["emailed_matches"] = mail["matches"] if mail["emailed"] else 0
-    stats["emailed_skylines"] = mail["skylines"] if mail["emailed"] else 0
     stats["emailed_r33"] = mail.get("r33", 0) if mail["emailed"] else 0
     stats["email_paths"] = mail["paths"]
     stats["ended_not_emailed"] = mail["ended"]
     if mail["error"]:
         stats["email_error"] = mail["error"]
     logger.info("MX-5 report: %d candidate(s) (%d at auction), %d analysed, %d error(s), "
-                "%d skipped, %d new match(es), %d emailed, %d Skyline(s) emailed, $%.2f",
+                "%d skipped, %d new match(es), %d emailed, %d R33(s) rated, %d emailed, $%.2f",
                 stats["candidates"],
                 stats["auction_candidates"], stats["analysed"], stats["errors"],
                 stats["skipped"], stats["new_matches"], stats["emailed_matches"],
-                stats["emailed_skylines"], stats["cost_usd"])
+                stats["r33_analysed"], stats["emailed_r33"], stats["cost_usd"])
     return stats
