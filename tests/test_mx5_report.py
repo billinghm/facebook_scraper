@@ -426,9 +426,10 @@ class Reanalysis(ReportBase):
 
 
 class Skylines(ReportBase):
-    def sky(self, fb_id, title="1996 Nissan Skyline GTS-T", **kw):
+    # An R32-era car: possible R33s wait for their rating (test_skyline_r33).
+    def sky(self, fb_id, title="1990 Nissan Skyline GTS-T", **kw):
         defaults = dict(fb_category_id=VEHICLE_CATEGORY_ID, location_state="NSW",
-                        location_text="Sydney, NSW", year=1996, is_part=False,
+                        location_text="Sydney, NSW", year=1990, is_part=False,
                         first_seen_at=utcnow(), price_amount=20000.0)
         defaults.update(kw)
         return self.add(fb_id, title, **defaults)
@@ -452,8 +453,9 @@ class Skylines(ReportBase):
         self.sky("van", "Skyline caravan", year=1990)
         self.sky("notnissan", "Yamaha R34", year=2000)
         self.sky("sold", is_sold=True)
-        self.assertEqual(mx5_parts.record_skylines(), 6)
-        self.assertEqual(self.names(), {"qld", "nsw", "vic", "r33", "gtr32", "noyear"})
+        # "r33" and "noyear" could be R33s: they are emailed with a rating instead.
+        self.assertEqual(mx5_parts.record_skylines(), 4)
+        self.assertEqual(self.names(), {"qld", "nsw", "vic", "gtr32"})
         self.assertEqual(mx5_parts.record_skylines(), 0)
 
     def test_first_run_skips_old_news_later_runs_do_not(self):
@@ -467,7 +469,7 @@ class Skylines(ReportBase):
         self.assertEqual(self.names(), {"new", "late"})
 
     def test_emailed_once_and_alone(self):
-        self.sky("a", "1996 Nissan Skyline R33", odometer_km=150000)
+        self.sky("a", "1990 Nissan Skyline", odometer_km=150000)
         self.sky("b", "1989 Nissan Skyline", price_amount=1234.0, price_is_placeholder=True,
                  location_state="VIC", location_text="Geelong, VIC", year=1989)
         mx5_parts.record_skylines()

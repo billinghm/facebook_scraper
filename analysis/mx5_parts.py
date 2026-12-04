@@ -34,7 +34,7 @@ from ..logging_setup import logger
 from ..models import (SOURCE_FACEBOOK, VEHICLE_CATEGORY_ID, CarModel, CategoryTerm, Listing,
                       ListingAnalysis, SearchCategory, SearchLocation, place_key, utcnow)
 from ..notify import mailer
-from . import claude_cli, claude_pause, galleries
+from . import claude_cli, claude_pause, galleries, skyline_r33
 
 KIND = "mx5_parts"
 # Auction lots are analysed under their own kind: the same schema and verdict, a
@@ -638,9 +638,14 @@ def record_skylines(now=None) -> int:
                     Listing.location_state.in_(SKYLINE_STATES),
                     Listing.last_seen_at >= now - timedelta(days=FRESH_DAYS))
             .all())
+    returned = skyline_r33.returned_ids()
     added = 0
     for listing in rows:
         if listing.fb_id in known or not is_skyline(listing):
+            continue
+        # A possible R33 is emailed with its rating (skyline_r33), not here,
+        # unless the model said it isn't one or it could not be analysed.
+        if skyline_r33.looks_r33(listing) and listing.fb_id not in returned:
             continue
         old_news = first_run and (listing.first_seen_at or now) < now - timedelta(
             days=SKYLINE_FIRST_RUN_DAYS)
@@ -752,11 +757,15 @@ def _item(row: ListingAnalysis) -> tuple[str, str]:
 
 
 def build_digest(rows: list[ListingAnalysis],
-                 skylines: list[ListingAnalysis] | None = None) -> tuple[str, str, str]:
+                 skylines: list[ListingAnalysis] | None = None,
+                 r33: list[ListingAnalysis] | None = None,
+                 locate=None) -> tuple[str, str, str]:
     """(subject, html, text) for a digest of matching analyses: Facebook
     listings, then a separate "At auction" section for auction lots (soonest
-    ending first), then new Skylines by state."""
+    ending first), then the rated R33s (skyline_r33), then other new Skylines
+    by state."""
     skylines = skylines or []
+    r33 = r33 or []
     esc = _html.escape
     facebook = [r for r in rows if not r.listing.is_auction]
     auctions = sorted((r for r in rows if r.listing.is_auction),
@@ -775,6 +784,12 @@ def build_digest(rows: list[ListingAnalysis],
         subject = f"Skylines: {s} new in {', '.join(SKYLINE_STATES)}"
     elif s:
         subject += f", and {s} new Skyline{plural(s)}"
+    r33_html, r33_text = skyline_r33.section(r33, locate)
+    if r33:
+        best = max(skyline_r33.score(r.result, r.listing, locate)["rating"] for r in r33)
+        r33_part = f"{len(r33)} R33{plural(len(r33))} rated (best {best}/100)"
+        subject = (f"R33 Skylines: {r33_part}" + (f", {s} other Skyline{plural(s)}" if s else "")
+                   if not rows else f"{subject}, {r33_part}")
 
     html_parts, text_parts = [], []
     for title, group in (("Facebook Marketplace", facebook), ("At auction", auctions)):
@@ -791,6 +806,9 @@ def build_digest(rows: list[ListingAnalysis],
             text_parts.append(f"== {title} ==\n" + (note.strip() + "\n" if note else ""))
         html_parts += [h for h, _ in items]
         text_parts.append("\n".join(t for _, t in items))
+    if r33_html:
+        html_parts.append(r33_html)
+        text_parts.append(r33_text)
     for state in SKYLINE_STATES:
         items = [_skyline_item(r) for r in skylines if r.listing.location_state == state]
         if items:
@@ -801,7 +819,7 @@ def build_digest(rows: list[ListingAnalysis],
     judged = ("Judged from the listing photos and text by an AI model, so check the photos "
               "yourself before you drive anywhere." if rows else "")
     if skylines:
-        judged = f"{judged} Skylines are listed as found, not judged.".strip()
+        judged = f"{judged} Other Skylines are listed as found, not judged.".strip()
     html = ("<html><body style='font-family:Arial,Helvetica,sans-serif;max-width:640px'>"
             f"<h2 style='margin:0 0 4px'>{esc(subject)}</h2>"
             f"<p style='color:#666;margin:0 0 14px'>{judged}</p>"
@@ -856,18 +874,20 @@ def notify_pending() -> dict:
                         ListingAnalysis.notified_at.is_(None),
                         Listing.is_active.is_(True), Listing.is_sold.is_(False))
                 .order_by(Listing.first_seen_at.desc()).all())
-    if not (live or skylines):
-        return {"matches": 0, "skylines": 0, "emailed": False, "paths": {}, "error": None,
-                "ended": ended}
+    r33 = skyline_r33.pending_rated()
+    if not (live or skylines or r33):
+        return {"matches": 0, "skylines": 0, "r33": 0, "emailed": False, "paths": {},
+                "error": None, "ended": ended}
 
-    subject, body_html, body_text = build_digest(live, skylines)
+    subject, body_html, body_text = build_digest(live, skylines, r33)
     outcome = mailer.send(subject, body_html, body_text)
     delivered = outcome["sent"] or outcome["dry_run"]
     if delivered:
-        for row in (*live, *skylines):
+        for row in (*live, *skylines, *r33):
             row.notified_at = now
         db.session.commit()
-    return {"matches": len(live), "skylines": len(skylines), "emailed": delivered, "dry_run": outcome["dry_run"],
+    return {"matches": len(live), "skylines": len(skylines), "r33": len(r33),
+            "emailed": delivered, "dry_run": outcome["dry_run"],
             "paths": outcome["paths"], "error": outcome["error"], "ended": ended}
 
 
@@ -917,6 +937,7 @@ def main() -> dict:
     stats["candidates"] = len(candidates)
     stats["auction_candidates"] = sum(1 for l in candidates if l.is_auction)
 
+    stopped = False
     for listing in candidates:
         photos = prepare_photos(listing)
         if not listing.is_active:         # turned out to be gone on enrichment
@@ -928,6 +949,7 @@ def main() -> dict:
         # A usage limit / logged-out CLI / overload is not this listing's fault:
         # leave its row untouched (no attempt, no error) and stop the run.
         if claude_pause.handle_outcome(outcome, stats):
+            stopped = True
             break
         row = record_analysis(listing, outcome, len(photos))
         if row.status == "ok":
@@ -938,6 +960,8 @@ def main() -> dict:
             logger.warning("MX-5 analysis failed for %s (attempt %d): %s",
                            listing.fb_id, row.attempts, row.error)
 
+    # R33 Skylines: rate the ones not rated yet (their own per-run cap).
+    skyline_r33.analyse_pending(stats, paused or stopped)
     rescored = rescore_stored()
     stats["new_matches"] += rescored
     stats["rescored_matches"] = rescored
@@ -945,6 +969,7 @@ def main() -> dict:
     mail = notify_pending()
     stats["emailed_matches"] = mail["matches"] if mail["emailed"] else 0
     stats["emailed_skylines"] = mail["skylines"] if mail["emailed"] else 0
+    stats["emailed_r33"] = mail.get("r33", 0) if mail["emailed"] else 0
     stats["email_paths"] = mail["paths"]
     stats["ended_not_emailed"] = mail["ended"]
     if mail["error"]:

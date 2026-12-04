@@ -112,6 +112,56 @@ def nominatim_fetch(town: str, state: str) -> list[dict]:
     return resp.json()
 
 
+_last_lookup = 0.0
+
+
+def locate(label: str | None, *, now=None, fetch=None) -> tuple[float, float] | None:
+    """Coordinates for one "Town, STATE" label: the stored gazetteer first, then
+    the auction-yard table, then ONE Nominatim lookup, whose answer (including
+    "not found") is stored like geocode_pending's. Never raises; None when the
+    town can't be placed or the geocoder is unavailable. Paced to Nominatim's
+    one request a second across calls."""
+    global _last_lookup
+    hit = coords_for(label)
+    if hit:
+        return hit
+    key = place_key(label)
+    parts = split_label(label)
+    if not key or parts is None:
+        return None
+    now = now or utcnow()
+    row = db.session.get(PlaceCoord, key)
+    if row is not None and (row.status == "not_found" or (
+            row.status == "error" and row.looked_up_at
+            and now - row.looked_up_at < ERROR_RETRY_AFTER)):
+        return None
+    town, state = parts
+    try:
+        hit = _from_yards(town, state)
+        if hit:
+            _store(label, "ok", hit, now)
+            return hit
+        wait = MIN_INTERVAL_S - (time.monotonic() - _last_lookup)
+        if wait > 0:
+            time.sleep(wait)
+        _last_lookup = time.monotonic()
+        results = (fetch or nominatim_fetch)(town, state)
+        first = results[0] if results else None
+        coords = (float(first["lat"]), float(first["lon"])) if first else None
+        _store(label, "ok" if coords else "not_found", coords, now)
+        return coords
+    except GeocoderUnavailable as exc:
+        logger.warning("Geocoder unavailable for %r: %s", label, exc)
+        return None
+    except Exception as exc:
+        logger.warning("Geocoding %r failed: %s: %s", label, type(exc).__name__, exc)
+        try:
+            _store(label, "error", None, now)
+        except Exception:
+            db.session.rollback()
+        return None
+
+
 def _pending_labels(now) -> list[str]:
     """Distinct category-place labels with no usable gazetteer entry, most
     seen first (the towns that matter get answered first)."""
