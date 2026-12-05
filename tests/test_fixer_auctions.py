@@ -133,10 +133,13 @@ class BidCeiling(unittest.TestCase):
         with mock.patch.dict(os.environ, {"AUCTION_BUYER_PREMIUM_PCT": "0.1",
                                           "FIXER_AUCTION_TARGET_PROFIT": "1500"}):
             c = fixers.bid_ceiling(data)
-        # expected net 7000 - 1000 = 6000; minus 1500 profit = 4500; / 1.1 = 4090.9
-        self.assertEqual(c["max_bid"], 4090)
-        # worst 6000 - 1500 = 4500 / 1.1 = 4090.9 -> 4090 (rounded to $10)
-        self.assertEqual(c["break_even_worst"], 4090)
+            # The lot doesn't say it has rego, so 6 months' rego ($450-550) is a cost.
+            # expected net 7000 - 1000 - 500 = 5500; minus 1500 profit = 4000; / 1.1 = 3636
+            self.assertEqual(c["max_bid"], 3640)
+            # worst 6000 - 1500 - 550 = 3950 / 1.1 = 3590.9 -> 3590 (rounded to $10)
+            self.assertEqual(c["break_even_worst"], 3590)
+            data["summary"] = "Registered until 03/2027"
+            self.assertEqual(fixers.bid_ceiling(data)["max_bid"], 4090)   # no rego to pay
 
     def test_missing_figures_and_floor(self):
         self.assertIsNone(fixers.bid_ceiling({"resale_low": 1})["max_bid"])
@@ -148,7 +151,7 @@ class BidCeiling(unittest.TestCase):
         data = analysis()["data"]
         ceiling = {"max_bid": 4000}
         free = fixers.compute_auction_score(data, ceiling, None)
-        bid_up = fixers.compute_auction_score(data, ceiling, 3500.0)
+        bid_up = fixers.compute_auction_score(data, ceiling, 2500.0)
         past = fixers.compute_auction_score(data, ceiling, 9000.0)
         # A $0 or low bid is priced at the max bid: a lot won't sell for $0.
         self.assertEqual(free, bid_up)
