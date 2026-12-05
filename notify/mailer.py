@@ -62,7 +62,7 @@ def _slug(subject: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", subject.lower()).strip("-")[:50] or "mail"
 
 
-def _write_outbox(subject: str, html: str, text: str) -> dict:
+def _write_outbox(subject: str, html: str, text: str, images: dict | None = None) -> dict:
     os.makedirs(OUTBOX_DIR, exist_ok=True)
     stem = f"{utcnow().strftime('%Y%m%d-%H%M%S')}_{_slug(subject)}"
     # Two digests with the same subject in the same second must not overwrite
@@ -72,6 +72,12 @@ def _write_outbox(subject: str, html: str, text: str) -> dict:
         n += 1
         stem = f"{base}-{n}"
     paths = {}
+    # Inline photos become files next to the .html, so the preview shows them.
+    for i, (cid, data) in enumerate((images or {}).items()):
+        name = f"{stem}_img{i}.jpg"
+        with open(os.path.join(OUTBOX_DIR, name), "wb") as fh:
+            fh.write(data)
+        html = html.replace(f"cid:{cid}", name)
     for ext, body in (("html", html), ("txt", f"Subject: {subject}\n\n{text}")):
         path = os.path.join(OUTBOX_DIR, f"{stem}.{ext}")
         with open(path, "w", encoding="utf-8") as fh:
@@ -81,16 +87,17 @@ def _write_outbox(subject: str, html: str, text: str) -> dict:
     return {"sent": False, "dry_run": True, "paths": paths, "error": None}
 
 
-def send(subject: str, html: str, text: str) -> dict:
+def send(subject: str, html: str, text: str, images: dict | None = None) -> dict:
     """Send one multipart (text + HTML) email, or dry-run it to the outbox.
 
     Returns ``{"sent": bool, "dry_run": bool, "paths": {...}, "error": str|None}``.
     ``sent`` is True only for a real SMTP delivery; a dry run is
     ``dry_run=True, sent=False``. A real failure returns ``error`` rather than
     raising, so the caller leaves its notified flags unset and retries next run.
+    ``images`` ({cid: JPEG bytes}) are attached inline for ``<img src="cid:...">``.
     """
     if not is_configured():
-        return _write_outbox(subject, html, text)
+        return _write_outbox(subject, html, text, images)
 
     msg = EmailMessage()
     msg["Subject"] = subject
@@ -100,6 +107,10 @@ def send(subject: str, html: str, text: str) -> dict:
     msg["Message-ID"] = make_msgid()
     msg.set_content(text)
     msg.add_alternative(html, subtype="html")
+    if images:
+        html_part = msg.get_payload()[-1]
+        for cid, data in images.items():
+            html_part.add_related(data, maintype="image", subtype="jpeg", cid=f"<{cid}>")
 
     host, port = os.environ["SMTP_HOST"], _port()
     user, password = os.environ.get("SMTP_USER"), os.environ.get("SMTP_PASSWORD")

@@ -21,6 +21,7 @@ import os
 import time
 from datetime import datetime, timezone
 
+from .analysis.fixers import backfill_and_rescore as run_fixer_rescore
 from .analysis.fixers import main as run_fixers_report
 from .analysis.mx5_parts import main as run_mx5_report, refresh_searches as run_mx5_refresh
 from .geo import main as run_geocode_places
@@ -86,6 +87,9 @@ STEPS = {
     # daily search allowance.
     "mx5_refresh": ("MX-5 / Skyline search refresh", run_mx5_refresh),
     "fixers_report": ("Fixer prospect report", run_fixers_report),
+    # One-off after a scoring change: the cheap model fills in the job type for
+    # stored analyses that predate it, then every stored score is recomputed.
+    "fixer_rescore": ("Fixer re-score", run_fixer_rescore),
     # Auction sources (Pickles, Manheim, Grays, Slattery): lots become Listing
     # rows with source != 'facebook'. Writes the DB, hence the lock.
     "auctions": ("Auction sources", run_auctions),
@@ -126,6 +130,7 @@ JOBS = {
     # report-fixers: recheck the shortlist, analyse new Brisbane fixer prospects
     # with the Claude CLI, email them. Not in "all" for the same reason.
     "report-fixers": ["fixers_report"],
+    "fixer-rescore": ["fixer_rescore"],
     # auctions: fetch lots from the auction sites, classify them, then download
     # thumbnails for the ones that matched. Deliberately NOT part of "all": it
     # has its own six-hourly timer and its own budget (FB_AUCTION_BUDGET), and

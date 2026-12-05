@@ -592,6 +592,9 @@ not money, it is **usage against the weekly limit**, so the caps matter:
 | `FIXER_MAX_PHOTOS` | 10 | Photos per call. |
 | `FIXER_MAX_PRICE` | 6000 | Asking-price ceiling for fixer prospects. |
 | `FIXER_MIN_SCORE` | 45 | Marketplace cars and auction lots scoring below this are never emailed (the Skyline/MX-5 watch list is not scored). |
+| `FIXER_FULL_RATE` | 200 | The score (`analysis/fixer_rules.py`) is mostly cautious profit per hour of work, selling included; this $/hour earns the full 75 points. |
+| `FIXER_OTHER_BRAND_PENALTY` | 20 | Points off a car that isn't Japanese or a BMW from 2009 on. A penalty, not a filter: a big enough deal still gets through. |
+| `FIXER_BACKFILL_MODEL` | claude-haiku-5-5 | Model for `tasks.py fixer-rescore`, which fills in the job type of analyses stored before it was asked (text only), then re-scores every stored analysis. `tasks.py fixer-preview [N]` writes what the report would send to the outbox without sending. |
 | `FIXER_RECHECK_MAX` | 20 | Shortlisted cars re-fetched per run to confirm they are still for sale. |
 | `CLAUDE_ANALYSIS_MODEL` | `claude-opus-5-5` | Model for both reports. A smaller model uses less of the allowance. |
 
