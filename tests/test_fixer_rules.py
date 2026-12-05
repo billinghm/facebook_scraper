@@ -62,6 +62,11 @@ class Brand(unittest.TestCase):
                              profit=5000)
         self.assertGreaterEqual(great_deal, 60)            # a real deal still gets through
 
+    def test_the_default_cut_is_55(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("FIXER_MIN_SCORE", None)
+            self.assertEqual(fixers.min_score(), 55.0)
+
     def test_a_better_rate_always_ranks_higher(self):
         scores = [rate(data(), profit=p)[0] for p in (1500, 3000, 6000, 12000)]
         self.assertEqual(scores, sorted(set(scores)))      # no cap where they all tie
