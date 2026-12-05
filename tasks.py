@@ -280,6 +280,20 @@ def main(argv=None) -> int:
               "  [wholesale; not in the estimate]")
         return 0
 
+    # What the fixer report would send now, written to the outbox, never sent.
+    if cmd == "fixer-preview":
+        from facebook_scraper.analysis import fixers
+        from facebook_scraper.app import app
+        limit = int(argv[1]) if len(argv) > 1 and argv[1].isdigit() else 30
+        with app.app_context():
+            out = fixers.preview(limit)
+        for new, old, title, price, line in out["rows"]:
+            old_txt = f"{old:.0f}" if isinstance(old, (int, float)) else "-"
+            print(f"{new:5.0f} (was {old_txt:>3})  {title}  ${price or 0:,.0f}")
+            print(f"        {line}")
+        print(f"{out['facebook']} Facebook, {out['auction']} auction -> {out['paths'].get('html')}")
+        return 0
+
     # wait-idle deliberately does NOT build the Flask app or touch the DB.
     if cmd == "wait-idle":
         from facebook_scraper.runner import wait_until_idle

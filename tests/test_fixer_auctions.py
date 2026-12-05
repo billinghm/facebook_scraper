@@ -152,7 +152,7 @@ class BidCeiling(unittest.TestCase):
         past = fixers.compute_auction_score(data, ceiling, 9000.0)
         self.assertGreater(free, bid_up)
         self.assertGreater(bid_up, past)
-        self.assertEqual(past, 60.0)               # judgement only: 45 + 15
+        self.assertEqual(past, 25.0)               # no profit: low risk 15 + comparables 10
 
 
 class Prompts(Base):

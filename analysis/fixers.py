@@ -33,9 +33,9 @@ from ..logging_setup import logger
 from ..matcher import is_placeholder_price
 from ..models import (SOURCE_FACEBOOK, VEHICLE_CATEGORY_ID, Listing, ListingAnalysis,
                       PriceHistory, SearchCategory, is_token_auction_price, utcnow)
-from ..notify import mailer
+from ..notify import mailer, photos
 from ..scrapers import detail
-from . import claude_cli, claude_pause, galleries
+from . import claude_cli, claude_pause, fixer_rules, galleries
 from .mx5_parts import brisbane_time
 
 KIND = "fixer"
@@ -120,11 +120,13 @@ SCHEMA = {
         "verdict": {"type": "string", "enum": VERDICTS},
         "summary": _STR,
         "confidence": {"type": "string", "enum": CONFIDENCE},
+        "job_type": {"type": "string", "enum": fixer_rules.JOB_TYPES},
+        "job_count": _NUM, "work_hours_low": _NUM, "work_hours_high": _NUM,
     },
     "required": ["fault_summary", "repairs", "repair_cost_low", "repair_cost_high",
                  "resale_low", "resale_high", "resale_basis", "margin_low", "margin_high",
                  "hidden_damage_risk", "trust_flags", "red_flags", "verdict", "summary",
-                 "confidence"],
+                 "confidence", "job_type", "job_count", "work_hours_low", "work_hours_high"],
     "additionalProperties": False,
 }
 # A Facebook car has an asking price that may not be real; an auction lot has none.
@@ -354,6 +356,7 @@ def find_candidates() -> list[Listing]:
     analyses = {a.listing_id: a for a in ListingAnalysis.query.filter_by(kind=KIND).all()}
     now = utcnow()
     keep = [l for l in rows if not has_fake_price(l) and is_prospect_shape(l)
+            and not fixer_rules.is_rotary(l)          # always out: don't pay to analyse
             and (needs_analysis(analyses.get(l.fb_id))
                  or price_since_changed(analyses.get(l.fb_id), l))]
     keep.sort(key=lambda l: (-pre_score(l, now), l.price_amount or 0))
@@ -717,6 +720,10 @@ REPAIR_RULES = """2. List ONLY the repairs this car is SHOWN to need. Every item
    - Costs: diy and needs_tools items are parts (plus tool hire); workshop items are parts PLUS labour at Brisbane workshop rates (about $150-180 an hour), with the hours in priced_as.
    - difficulty: diy (hand tools, driveway), needs_tools (specialist tools, a hoist, or a few weekends) or workshop (should be done by a professional).
    repair_cost_low and repair_cost_high are the SUMS of the items' parts_cost_low and parts_cost_high, nothing more: the code adds the items up itself and uses its own total."""
+JOB_RULES = """THE WORK. The buyer weighs profit against work: a car that needs a battery for $1,000 profit beats one that needs ten things for $1,500. He can do anything that doesn't mean opening up the engine: bolt-on parts, a clutch, basic engine work. Never work inside the engine or gearbox, never an engine replacement, a head gasket only on a simple engine, and only simple jobs on a car from 2019 on. Describe the work honestly; the code applies his limits.
+- job_type: the HARDEST job this car needs. none; paperwork (rego, roadworthy, a service, battery, tyres); cosmetic (panels, paint, interior); bolt_on (parts outside the engine internals: sensors, coils, pumps, alternator, starter, radiator, hoses, a turbo, CV joints, brakes, suspension); electrical (a wiring or module fault whose cause is known); clutch; engine_top_end (head gasket, timing belt or chain, injectors); transmission_replacement (swapping in a used gearbox); unknown_cause (a symptom such as "won't start sometimes", "lost power" or "runs rough" whose cause the ad doesn't reveal); engine_internal (anything inside the bottom end: a rebuild, bearings, rings, pistons, low compression, a knock); engine_replacement; transmission_internal (rebuilding an auto, CVT or manual gearbox).
+- job_count: how many SEPARATE jobs, not counting the routine safety certificate (0 if none).
+- work_hours_low / work_hours_high: DIY hours for a competent home mechanic with hand tools and a jack, for all of it, not counting selling."""
 FB_ROUTINE = "a QLD safety certificate, needed to sell it registered or to register it"
 AUCTION_ROUTINE = ("a QLD safety certificate and registration; for a REPAIRABLE write-off, "
                    "the written-off vehicle inspection and its cost")
@@ -758,8 +765,10 @@ WHAT TO DO:
 4. Estimate the resale value of the car once repaired and registered, then compute the margin: margin_low = resale_low - price - repair_cost_high, margin_high = resale_high - price - repair_cost_low.
 5. Look for too-good-to-be-true signals and put them in trust_flags: a new seller account with no ratings and a price well below comparables; placeholder odometer readings (1,234 / 99,999 / 123,456 and the like); "more description in the last photo" or other attempts to move details off the text; a car that looks parked long-term outside (weathering, moss, flat tyres); stock or mismatched photos; a seller asking you to move off Facebook or pay first.
 6. Note any write-off or WOVI (written-off vehicle register) implications if mentioned; a statutory write-off can never be re-registered. Put other concerns in red_flags.
-7. Give a verdict: strong_buy (clear profit with manageable risk), consider (possible, with caveats) or pass. Keep "summary" to two sentences for the buyer.
+7. Give a verdict: strong_buy (clear profit for the work, with manageable risk), consider (possible, with caveats) or pass. Keep "summary" to two sentences for the buyer.
 8. Judge whether the asking price is a DUMMY: a token typed to mean "make an offer", a swap ad's filler, a deposit or weekly figure, or a number the ad contradicts. Weigh it against what this car is worth in its ACTUAL condition and what the ad says. Cheap is NOT dummy: a faulty, unregistered or urgent car really can be cheap, and $999 can be a genuine price. Set dummy_price to "dummy" only when you are confident, "genuine" when the price fits, and "unsure" for anything between (an unsure car is still shown to the buyer, so do not guess "dummy"). Give the reason in one sentence in dummy_price_reason.
+
+{JOB_RULES}
 
 {comps_block(est, listing)}
 {auction_block(auction, last_bids)}
@@ -806,6 +815,8 @@ WHAT TO DO:
 5. trust_flags: stock or mismatched photos, a lot that is really a different car, odometer or VIN notes, anything the auction house's wording hedges on.
 6. A STATUTORY write-off can never be re-registered: that is always a pass. Put other concerns in red_flags.
 7. Give a verdict: strong_buy (clearly worth bidding on), consider (worth bidding with caveats) or pass. Keep "summary" to two sentences for the buyer.
+
+{JOB_RULES}
 
 {comps_block(est, listing)}
 {auction_block(auction, last_bids)}
@@ -862,53 +873,37 @@ def compute_is_match(data: dict) -> bool:
             and not is_dummy_price(data))
 
 
-def compute_score(data: dict, price: float | None = None) -> float:
-    """0-100 ranking score, computed here rather than asked of the model.
-
-        margin   0-40   EXPECTED margin (midpoint of the range), clamped to
-                        $0-$3,000 and scaled linearly
-        verdict  0-45   strong_buy 45, consider 20, pass 0
-        risk     0-15   hidden-damage risk low 15, medium 7, high 0
-        flags    -2 per red flag, at most -10
-
-    Calibrated against the first real runs, where the original formula scored
-    every prospect 0-7 and so ranked nothing. Two of its terms were saturated on
-    every car: it scored the WORST-case margin, and a non-runner's worst case is
-    nearly always a loss, so margin was 0 every time; and the model lists six to
-    eight red flags as a matter of thoroughness, so a -5-each penalty hit its
-    -20 floor every time. What was left was verdict + risk, and a $1,500 Jazz
-    (-$460 to +$1,920) tied a Civic (-$1,800 to +$4,830) on exactly 7.
-
-    The midpoint keeps the upside that a worst case throws away; downside is
-    still priced in, through the verdict and the hidden-damage risk, both of
-    which the model sets having already weighed its red flags. That is also why
-    flags now cost little: counting them heavily would charge the same problem
-    twice. An expected-value loss still earns nothing for margin. Recalibrate
-    once a few weeks of real runs exist.
-
-    Trust flags are not counted separately: the model is asked to put anything
-    serious in red_flags as well. Never raises; the sum is clamped to 0-100.
-    """
+def score_with_parts(data: dict, price: float | None = None,
+                     listing: Listing | None = None) -> tuple[float, dict]:
+    """(score, parts) for a Facebook car: cautious profit at the asking price
+    for the work, plus the owner's rules (analysis/fixer_rules.py)."""
     if not isinstance(data, dict):
-        return 0.0
-    margin_low, margin_high = computed_margin(data, price)
-    if margin_low is None and margin_high is None:
-        expected = 0.0
-    elif margin_low is None or margin_high is None:
-        expected = margin_low if margin_high is None else margin_high
-    else:
-        expected = (margin_low + margin_high) / 2
-    margin = 40 * max(0.0, min(3000.0, expected)) / 3000.0
-    return round(max(0.0, min(100.0, margin + _judgement_points(data))), 1)
+        return 0.0, {}
+    return fixer_rules.score(data, fixer_rules.cautious(*computed_margin(data, price)), listing)
 
 
-def _judgement_points(data: dict) -> float:
-    """verdict (0-45) + hidden-damage risk (0-15) - red flags (-2 each, max -10)."""
-    verdict = {"strong_buy": 45, "consider": 20}.get(data.get("verdict"), 0)
-    risk = {"low": 15, "medium": 7}.get(data.get("hidden_damage_risk"), 0)
-    flags = data.get("red_flags")
-    penalty = min(10, 2 * len(flags)) if isinstance(flags, list) else 0
-    return verdict + risk - penalty
+def auction_profit(data: dict, ref_price: float | None) -> float | None:
+    """Cautious profit if the lot were bought at the public price (current or
+    starting bid, else $0), fees included."""
+    resale_lo, resale_hi = _num(data.get("resale_low")), _num(data.get("resale_high"))
+    rep_lo, rep_hi = repair_totals(data)
+    if None in (resale_lo, resale_hi, rep_lo, rep_hi):
+        return None
+    cost = (ref_price or 0.0) * (1 + buyer_premium())
+    return fixer_rules.cautious(resale_lo - rep_hi - cost, resale_hi - rep_lo - cost)
+
+
+def auction_score_with_parts(data: dict, ref_price: float | None,
+                             listing: Listing | None = None) -> tuple[float, dict]:
+    if not isinstance(data, dict):
+        return 0.0, {}
+    return fixer_rules.score(data, auction_profit(data, ref_price), listing)
+
+
+def compute_score(data: dict, price: float | None = None,
+                  listing: Listing | None = None) -> float:
+    """0-100 ranking score for a Facebook car (:func:`score_with_parts`)."""
+    return score_with_parts(data, price, listing)[0]
 
 
 def bid_ceiling(data: dict) -> dict:
@@ -938,17 +933,11 @@ def bid_ceiling(data: dict) -> dict:
     return out
 
 
-def compute_auction_score(data: dict, ceiling: dict, ref_price: float | None) -> float:
-    """0-100 like :func:`compute_score`, with the margin term replaced by the
-    HEADROOM: suggested max bid minus the public price (current or starting bid
-    when the house shows one, else $0), clamped to $0-$3,000. So a lot already
-    bid past what it is worth scores on judgement alone. Never raises."""
-    if not isinstance(data, dict):
-        return 0.0
-    max_bid = (ceiling or {}).get("max_bid")
-    headroom = (max_bid - (ref_price or 0.0)) if max_bid is not None else 0.0
-    margin = 40 * max(0.0, min(3000.0, headroom)) / 3000.0
-    return round(max(0.0, min(100.0, margin + _judgement_points(data))), 1)
+def compute_auction_score(data: dict, ceiling: dict | None, ref_price: float | None,
+                          listing: Listing | None = None) -> float:
+    """0-100 like :func:`compute_score`, on the cautious profit at the public
+    price (:func:`auction_profit`). ``ceiling`` is unused; kept for callers."""
+    return auction_score_with_parts(data, ref_price, listing)[0]
 
 
 def record_analysis(listing: Listing, outcome: dict, photos_used: int,
@@ -998,10 +987,11 @@ def record_analysis(listing: Listing, outcome: dict, photos_used: int,
             ceiling = bid_ceiling(data)
             data["_computed"].update(ceiling)
             data["_computed"]["ref_price"], data["_computed"]["ref_kind"] = ref_price, ref_kind
-            row.score = compute_auction_score(data, ceiling, ref_price)
+            row.score, parts = auction_score_with_parts(data, ref_price, listing)
         else:
             data["_computed"]["price"] = listing.price_amount
-            row.score = compute_score(data, listing.price_amount)
+            row.score, parts = score_with_parts(data, listing.price_amount, listing)
+        data["_computed"]["score_parts"] = parts
         row.status = "ok"
         row.result_json = json.dumps(data, separators=(",", ":"))
         row.is_match = compute_is_match(data)
@@ -1114,8 +1104,32 @@ def _repair_line(r: dict) -> str:
     return line
 
 
-def _prospect_item(row: ListingAnalysis) -> tuple[str, str]:
-    """(html, text) for one analysed prospect, Facebook or auction."""
+def score_line(row: ListingAnalysis) -> str:
+    """"78/100: ~$210 an hour (about $1,500 cautious profit for ~7 h with
+    selling); bolt-on parts, 2 jobs" plus any penalty, from the stored parts."""
+    d = row.result
+    parts = (d.get("_computed") or {}).get("score_parts") or {}
+    line = f"{(row.score or 0):.0f}/100"
+    if parts.get("out"):
+        return f"{line}: ruled out, {parts['out']}"
+    if parts.get("rate") is not None and parts.get("profit") is not None:
+        hours = (parts.get("hours") or 0) + fixer_rules.SELL_HOURS
+        line += (f": ~{_money(parts['rate'])} an hour (about {_money(parts['profit'])} "
+                 f"cautious profit for ~{hours:.0f} h with selling)")
+    job = d.get("job_type")
+    if job:
+        jobs = d.get("job_count")
+        line += f"; {fixer_rules.JOB_LABEL.get(job, job)}"
+        if isinstance(jobs, (int, float)) and jobs > 1:
+            line += f", {int(jobs)} jobs"
+    if parts.get("notes"):
+        line += "; " + "; ".join(parts["notes"])
+    return line
+
+
+def _prospect_item(row: ListingAnalysis, images: dict | None = None) -> tuple[str, str]:
+    """(html, text) for one analysed prospect, Facebook or auction. With an
+    ``images`` dict, the cover photo is added to it and shown inline."""
     esc = _html.escape
     listing, d = row.listing, row.result
     comp = d.get("_computed") or {}
@@ -1128,7 +1142,7 @@ def _prospect_item(row: ListingAnalysis) -> tuple[str, str]:
                       else (d.get("repair_cost_low"), d.get("repair_cost_high")))
     flags = [str(f) for f in (d.get("red_flags") or []) + (d.get("trust_flags") or [])]
     url = listing_url(listing)
-    facts = [("Score", f"{(row.score or 0):.0f}/100 ({d.get('verdict', '').replace('_', ' ')})")]
+    facts = [("Score", score_line(row))]
     if is_auction:
         ends = brisbane_time(listing.auction_end) if listing.auction_end else "unknown"
         if listing.auction_end and listing.auction_ends_in:
@@ -1163,8 +1177,12 @@ def _prospect_item(row: ListingAnalysis) -> tuple[str, str]:
     where = listing.location_text or ("unknown yard" if is_auction else "unknown location")
     headline = (_ref_text(comp.get("ref_price"), comp.get("ref_kind"), listing) if is_auction
                 else _money(listing.price_amount))
+    cid = photos.attach(images, listing)
+    photo = (f"<a href='{esc(url, quote=True)}'><img src='cid:{cid}' alt='' width='480' "
+             "style='display:block;max-width:100%;height:auto;border-radius:4px;margin:0 0 8px'>"
+             "</a>") if cid else ""
     html = ("<div style='border:1px solid #ddd;border-radius:6px;padding:12px;margin:0 0 14px'>"
-            f"<div style='font-size:16px;font-weight:bold'><a href='{esc(url, quote=True)}'>{esc(listing.title or '(untitled)')}</a></div>"
+            f"{photo}<div style='font-size:16px;font-weight:bold'><a href='{esc(url, quote=True)}'>{esc(listing.title or '(untitled)')}</a></div>"
             f"<div style='color:#444;margin:2px 0 8px'>{esc(headline)} &middot; {esc(where)}</div>"
             f"<table style='font-size:14px;border-collapse:collapse'>{facts_html}</table>"
             f"<p style='margin:8px 0 0'>{esc(d.get('summary') or '')}</p>{flags_html}</div>")
@@ -1194,7 +1212,8 @@ def _watch_item(row: ListingAnalysis) -> tuple[str, str]:
 
 def build_digest(new: list[ListingAnalysis], still: list[ListingAnalysis],
                  auction_new: list[ListingAnalysis] | None = None,
-                 watch_new: list[ListingAnalysis] | None = None) -> tuple[str, str, str]:
+                 watch_new: list[ListingAnalysis] | None = None,
+                 images: dict | None = None) -> tuple[str, str, str]:
     """(subject, html, text): new Facebook prospects ranked, new auction
     prospects ranked, every new Skyline/MX-5 at auction, then a short
     still-available list."""
@@ -1213,7 +1232,7 @@ def build_digest(new: list[ListingAnalysis], still: list[ListingAnalysis],
 
     html_parts, text_parts = [], []
     if new:
-        items = [_prospect_item(r) for r in new]
+        items = [_prospect_item(r, images) for r in new]
         if a or w:
             html_parts.append("<h3 style='margin:18px 0 6px'>Facebook Marketplace</h3>")
             text_parts.append("== Facebook Marketplace ==\n")
@@ -1222,7 +1241,7 @@ def build_digest(new: list[ListingAnalysis], still: list[ListingAnalysis],
     if auction_new:
         note = ("QLD auction lots, salvage and clean. No asking price: the max bid is worked out "
                 "from resale minus repairs, with fees on top. Pickles never shows bids publicly.")
-        items = [_prospect_item(r) for r in auction_new]
+        items = [_prospect_item(r, images) for r in auction_new]
         html_parts.append("<h3 style='margin:18px 0 6px'>At auction</h3>"
                           f"<p style='color:#666;margin:0 0 10px'>{esc(note)}</p>")
         html_parts += [h for h, _ in items]
@@ -1248,8 +1267,9 @@ def build_digest(new: list[ListingAnalysis], still: list[ListingAnalysis],
 
     body = ("<html><body style='font-family:Arial,Helvetica,sans-serif;max-width:680px'>"
             f"<h2 style='margin:0 0 4px'>{esc(subject)}</h2>"
-            "<p style='color:#666;margin:0 0 14px'>Ranked best first. Judged from photos and text "
-            "by an AI model; resale uses real comparable listings where any exist. Inspect "
+            "<p style='color:#666;margin:0 0 14px'>Ranked by profit for the work: cautious profit "
+            "per hour, with Japanese makes (and BMWs from 2009) preferred. Judged from photos and "
+            "text by an AI model; resale uses real comparable listings where any exist. Inspect "
             "before you buy.</p>" + "".join(html_parts) + still_html + "</body></html>")
     text = (subject + "\n\n" + "\n".join(text_parts) + still_text
             + "\nJudged by an AI model; inspect before you buy.\n")
@@ -1307,8 +1327,9 @@ def notify_pending(watch_only: bool = False) -> dict:
     detail.confirm_live([r.listing for r in still])
     still = [r for r in still if detail.still_for_sale(r.listing)]
 
-    subject, body_html, body_text = build_digest(new, still, auction_new, watch_new)
-    outcome = mailer.send(subject, body_html, body_text)
+    images: dict = {}
+    subject, body_html, body_text = build_digest(new, still, auction_new, watch_new, images)
+    outcome = mailer.send(subject, body_html, body_text, images)
     delivered = outcome["sent"] or outcome["dry_run"]
     if delivered:
         now = utcnow()
@@ -1318,6 +1339,121 @@ def notify_pending(watch_only: bool = False) -> dict:
     return {"new": len(new), "auction": len(auction_new), "watch": len(watch_new),
             "still": len(still), "emailed": delivered, "dry_run": outcome["dry_run"],
             "paths": outcome["paths"], "error": outcome["error"]}
+
+
+# ── Re-scoring stored analyses ────────────────────────────────────────────────
+BACKFILL_SCHEMA = {
+    "type": "object",
+    "properties": {"job_type": {"type": "string", "enum": fixer_rules.JOB_TYPES},
+                   "job_count": _NUM, "work_hours_low": _NUM, "work_hours_high": _NUM},
+    "required": ["job_type", "job_count", "work_hours_low", "work_hours_high"],
+    "additionalProperties": False,
+}
+
+
+def backfill_model() -> str:
+    return os.environ.get("FIXER_BACKFILL_MODEL") or "claude-haiku-5-5"
+
+
+def build_backfill_prompt(row: ListingAnalysis) -> str:
+    """Text only: the stored analysis of a car, for the job questions it was
+    analysed before being asked."""
+    d, listing = row.result, row.listing
+    repairs = "\n".join(_repair_line(r) for r in d.get("repairs") or []
+                        if isinstance(r, dict))
+    return f"""An earlier analysis of a car for sale is below. Classify the work it needs.
+
+{JOB_RULES}
+
+THE CAR: {listing.year or ""} {make_of(listing) or ""} {listing.model or ""} ({listing.title or "untitled"}), transmission {listing.transmission or "not stated"}
+Fault: {d.get("fault_summary") or "not stated"}
+Repairs:
+{repairs or "none listed"}
+Summary: {d.get("summary") or ""}"""
+
+
+def _stored_score(row: ListingAnalysis) -> tuple[float, dict]:
+    data, listing = row.result, row.listing
+    if row.kind == AUCTION_KIND:
+        return auction_score_with_parts(data, (data.get("_computed") or {}).get("ref_price"),
+                                        listing)
+    return score_with_parts(data, listing.price_amount, listing)
+
+
+def rescore_row(row: ListingAnalysis) -> None:
+    data = row.result
+    computed = data.setdefault("_computed", {})
+    if "score_parts" not in computed:          # first time under these rules
+        computed["score_before_rules"] = row.score
+    row.score, parts = _stored_score(row)
+    data.setdefault("_computed", {})["score_parts"] = parts
+    row.result_json = json.dumps(data, separators=(",", ":"))
+
+
+def backfill_and_rescore(limit: int | None = None) -> dict:
+    """Ask the cheap model the job questions for stored matches that predate
+    them (live listings only, text only, no photos), then re-score every stored
+    fixer analysis with the current rules. No new photo analysis. Needs the
+    scrape lock (runner job 'fixer-rescore'); stops at a usage limit."""
+    stats = {"backfilled": 0, "backfill_errors": 0, "rescored": 0, "cost_usd": 0.0}
+    rows = (ListingAnalysis.query.join(Listing, Listing.fb_id == ListingAnalysis.listing_id)
+            .filter(ListingAnalysis.kind.in_([KIND, AUCTION_KIND]),
+                    ListingAnalysis.status == "ok")
+            .all())
+    todo = [r for r in rows if r.is_match and r.listing.is_active and not r.listing.is_sold
+            and not (r.result or {}).get("job_type")]
+    if limit is not None:
+        todo = todo[:limit]
+    stats["to_backfill"] = len(todo)
+    if not claude_pause.start_of_run(stats):
+        for i, row in enumerate(todo, 1):
+            outcome = claude_cli.analyse(build_backfill_prompt(row), [], BACKFILL_SCHEMA,
+                                         model=backfill_model())
+            stats["cost_usd"] += outcome.get("cost_usd") or 0.0
+            if claude_pause.handle_outcome(outcome, stats):
+                break
+            if outcome.get("ok"):
+                data = row.result
+                data.update(outcome["data"])
+                data["_job_backfilled"] = True
+                row.result_json = json.dumps(data, separators=(",", ":"))
+                stats["backfilled"] += 1
+            else:
+                stats["backfill_errors"] += 1
+            if i % 25 == 0:
+                db.session.commit()
+                logger.info("Job backfill: %d of %d", i, len(todo))
+        db.session.commit()
+    for row in rows:
+        rescore_row(row)
+        stats["rescored"] += 1
+    db.session.commit()
+    logger.info("Fixer re-score: %s", stats)
+    return stats
+
+
+def preview(limit: int = 30) -> dict:
+    """What the report WOULD send if every live prospect were new: the best
+    ``limit`` Facebook cars and auction lots at or above FIXER_MIN_SCORE, as a
+    dry-run email in the outbox (never sent), plus the ranked rows with their
+    score before these rules. For judging a scoring change."""
+    def live(kind, cond):
+        return (ListingAnalysis.query.join(Listing, Listing.fb_id == ListingAnalysis.listing_id)
+                .filter(ListingAnalysis.kind == kind, ListingAnalysis.status == "ok",
+                        ListingAnalysis.is_match.is_(True), cond,
+                        ListingAnalysis.score >= min_score())
+                .order_by(ListingAnalysis.score.desc()))
+    new = [r for r in live(KIND, db.and_(Listing.is_active.is_(True),
+                                         Listing.is_sold.is_(False))).all()
+           if not has_fake_price(r.listing)][:limit]
+    lots = [r for r in live(AUCTION_KIND, _live_lot()).all()
+            if not resale_over_cap(r) and not bid_over_cap(r)][:limit]
+    images: dict = {}
+    subject, body_html, body_text = build_digest(new, [], lots, [], images)
+    paths = mailer._write_outbox("PREVIEW " + subject, body_html, body_text, images)["paths"]
+    rows = [(r.score, (r.result.get("_computed") or {}).get("score_before_rules"),
+             r.listing.title, r.listing.price_amount, score_line(r)) for r in (*new, *lots)]
+    return {"facebook": len(new), "auction": len(lots), "paths": paths, "rows": rows}
 
 
 # ── The job ───────────────────────────────────────────────────────────────────
