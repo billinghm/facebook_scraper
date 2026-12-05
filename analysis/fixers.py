@@ -1263,7 +1263,7 @@ def _live_lot():
                    db.or_(Listing.auction_end.is_(None), Listing.auction_end > now))
 
 
-def notify_pending() -> dict:
+def notify_pending(watch_only: bool = False) -> dict:
     """Email new prospects (Facebook and auction, ranked), new Skylines/MX-5s
     at auction, plus the earlier Facebook prospects still on the market.
 
@@ -1273,7 +1273,8 @@ def notify_pending() -> dict:
     that closed before it could be emailed is simply never sent. A Facebook car
     whose price is now a fake one is left out of both lists, unsent, until the
     seller shows a real price. Nor is a car or lot scoring under
-    FIXER_MIN_SCORE, nor a lot past the resale or max-bid caps.
+    FIXER_MIN_SCORE, nor a lot past the resale or max-bid caps. ``watch_only``
+    (the fixer report switched off): just the new Skylines/MX-5s at auction.
     """
     def pending(kind):
         return (ListingAnalysis.query.join(Listing, Listing.fb_id == ListingAnalysis.listing_id)
@@ -1291,15 +1292,18 @@ def notify_pending() -> dict:
                    if not resale_over_cap(r) and not bid_over_cap(r)]
     watch_new = (pending(WATCH_KIND).filter(_live_lot(), ListingAnalysis.notified_at.is_(None))
                  .order_by(Listing.auction_end.asc()).all())
+    if watch_only:
+        new, auction_new = [], []
     # Check the Facebook cars are still for sale right before mailing them: one
     # can sell between being found and the end of a long analysis run.
     detail.confirm_live([r.listing for r in new])
     new = [r for r in new if detail.still_for_sale(r.listing)]
     if not (new or auction_new or watch_new):
         return {"new": 0, "auction": 0, "watch": 0, "emailed": False, "paths": {}, "error": None}
-    still = [r for r in live.filter(ListingAnalysis.notified_at.isnot(None))
-             .order_by(ListingAnalysis.score.desc()).all()
-             if not has_fake_price(r.listing)][:STILL_AVAILABLE_SHOWN]
+    still = [] if watch_only else [
+        r for r in live.filter(ListingAnalysis.notified_at.isnot(None))
+        .order_by(ListingAnalysis.score.desc()).all()
+        if not has_fake_price(r.listing)][:STILL_AVAILABLE_SHOWN]
     detail.confirm_live([r.listing for r in still])
     still = [r for r in still if detail.still_for_sale(r.listing)]
 
@@ -1420,6 +1424,19 @@ def main() -> dict:
              "overflow_analysed": 0, "cost_usd": 0.0,
              "auction": {"candidates": 0, "analysed": 0, "errors": 0, "skipped": 0,
                          "new_matches": 0, "overflow_analysed": 0}}
+    from .. import report_toggles
+    if not report_toggles.enabled("fixers"):
+        # Switched off: only the Skyline/MX-5 auction watch list (no CLI calls).
+        stats["switched_off"] = True
+        stats["watch_added"] = record_watch_lots()
+        mail = notify_pending(watch_only=True)
+        stats["emailed_watch"] = mail.get("watch", 0) if mail["emailed"] else 0
+        stats["email_paths"] = mail["paths"]
+        if mail["error"]:
+            stats["email_error"] = mail["error"]
+        logger.info("Fixer report switched off: watch list only, +%d, %d emailed",
+                    stats["watch_added"], stats["emailed_watch"])
+        return stats
     stats["recheck"] = recheck_shortlist()
 
     # Paused (usage limit, logged out, overloaded): no CLI calls at all this

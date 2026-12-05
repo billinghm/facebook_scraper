@@ -523,6 +523,16 @@ by a cheap model (`R33_SCREEN_MODEL`, Haiku: text and two photos, "is this a who
 R33 for sale?"), so parts, wanted ads and other generations never reach the rating
 model (`R33_MODEL`, Sonnet). There is no plain list of other Skylines any more.
 
+### Switching reports off
+
+The **Reports** page (`/facebook/reports`) switches each report on or off, kept in
+`instance/report_toggles.json`; the next scheduled run follows it, no deploy or
+restart. From a shell: `python tasks.py reports` (show), `python tasks.py reports off
+fixers`, `... on fixers`. Switches: `fixers` (with it off the fixer job only sends the
+Skyline/MX-5 auction watch list, no Claude calls), `mx5` (MX-5 parts) and `r33` (R33
+ratings); the 07:00 job is skipped when both of those are off. Whatever a switched-off
+report would have sent waits, unsent, until it is switched back on.
+
 ### When Claude runs out of usage (or is logged out)
 
 The reports classify each failed CLI call (`analysis/claude_cli.py`). A **usage

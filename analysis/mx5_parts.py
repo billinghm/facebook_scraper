@@ -796,7 +796,11 @@ def notify_pending() -> dict:
     now = utcnow()
     live = [r for r in pending if not r.listing.is_auction or auction_is_live(r.listing, now)]
     ended = len(pending) - len(live)
-    r33 = skyline_r33.pending_rated()
+    # A switched-off part stays queued, unsent, until it is switched back on.
+    from .. import report_toggles
+    if not report_toggles.enabled("mx5"):
+        live, ended = [], 0
+    r33 = skyline_r33.pending_rated() if report_toggles.enabled("r33") else []
     # Right before mailing: are the Facebook ones still for sale?
     detail.confirm_live([r.listing for r in (*live, *r33)])
     live = [r for r in live if r.listing.is_auction or detail.still_for_sale(r.listing)]
@@ -830,20 +834,23 @@ def refresh_searches() -> dict:
     blocked. Called by runner.py as the 'mx5_refresh' step."""
     from ..scrapers import search as fb_search
 
+    from .. import report_toggles
+    mx5_on, r33_on = report_toggles.enabled("mx5"), report_toggles.enabled("r33")
     locations = {loc.name.lower(): loc for loc in SearchLocation.query.all()}
     pairs = []
     brisbane = locations.get(ANCHOR_NAME.lower())
     for model in CarModel.query.filter_by(enabled=True).all():
         terms = " ".join(model.search_terms).lower()
-        if (model.name or "").lower() == "mx-5" and brisbane is not None:
-            pairs.append((model, brisbane))
-        elif "skyline" in terms or "skyline" in (model.name or "").lower():
+        if (model.name or "").lower() == "mx-5":
+            if mx5_on and brisbane is not None:
+                pairs.append((model, brisbane))
+        elif r33_on and ("skyline" in terms or "skyline" in (model.name or "").lower()):
             pairs += [(model, locations[n.lower()]) for n in SKYLINE_ANCHORS
                       if n.lower() in locations]
     triples = []
     cat = SearchCategory.query.filter(
         db.func.lower(SearchCategory.name) == CATEGORY_NAME.lower()).first()
-    if cat is not None and cat.enabled:
+    if mx5_on and cat is not None and cat.enabled:
         anchor = cat.location or brisbane
         if anchor is not None:
             triples = [(cat, term, anchor) for term in cat.searchable_terms]
@@ -859,7 +866,9 @@ def main() -> dict:
     # Paused (usage limit, logged out, overloaded): no CLI calls at all this
     # run. The digest of already-analysed matches below needs no CLI, so it runs.
     paused = claude_pause.start_of_run(stats)
-    candidates = [] if paused else find_candidates(limit=max_per_run())
+    from .. import report_toggles
+    mx5_on, r33_on = report_toggles.enabled("mx5"), report_toggles.enabled("r33")
+    candidates = [] if paused or not mx5_on else find_candidates(limit=max_per_run())
     stats["candidates"] = len(candidates)
     stats["auction_candidates"] = sum(1 for l in candidates if l.is_auction)
 
@@ -887,7 +896,7 @@ def main() -> dict:
                            listing.fb_id, row.attempts, row.error)
 
     # R33 Skylines: rate the ones not rated yet (their own per-run cap).
-    skyline_r33.analyse_pending(stats, paused or stopped)
+    skyline_r33.analyse_pending(stats, paused or stopped or not r33_on)
     rescored = rescore_stored()
     stats["new_matches"] += rescored
     stats["rescored_matches"] = rescored

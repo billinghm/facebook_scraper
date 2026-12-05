@@ -114,6 +114,22 @@ def main(argv=None) -> int:
         from facebook_scraper.config_check import test_email
         return test_email()
 
+    # Report on/off switches (report_toggles.py): `reports`, `reports off fixers`.
+    if cmd == "reports":
+        from facebook_scraper import report_toggles
+        if len(argv) >= 3 and argv[1] in ("on", "off"):
+            try:
+                report_toggles.set_enabled(argv[2], argv[1] == "on")
+            except ValueError as exc:
+                print(exc)
+                return 2
+        elif len(argv) > 1:
+            print("Usage: tasks.py reports [on|off <" + "|".join(report_toggles.REPORTS) + ">]")
+            return 2
+        for name, on in report_toggles.states().items():
+            print(f"{'ON ' if on else 'OFF'}  {name:7} {report_toggles.REPORTS[name]}")
+        return 0
+
     # Claude CLI pause (analysis/claude_pause.py). Status is read-only and needs
     # no app; resume also repairs retry counts, so it builds the app.
     if cmd == "claude-status":

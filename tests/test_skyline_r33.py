@@ -249,6 +249,27 @@ class RunAndEmail(ReportBase):
         stats, calls = self.run_report([])
         self.assertEqual((len(calls), stats["emailed_r33"]), (0, 0))
 
+    def _switch(self, name, on):
+        from facebook_scraper import report_toggles
+        report_toggles.set_enabled(name, on)
+        self.addCleanup(lambda: os.path.exists(report_toggles.PATH)
+                        and os.remove(report_toggles.PATH))
+
+    def test_r33_switched_off_rates_and_sends_nothing_then_catches_up(self):
+        self.r33("good")
+        self._switch("r33", False)
+        stats, calls = self.run_report([])
+        self.assertEqual((len(calls), len(self.screens), stats["emailed_r33"]), (0, 0, 0))
+        self._switch("r33", True)
+        stats, calls = self.run_report([self.ok(ideal())])
+        self.assertEqual((len(calls), stats["emailed_r33"]), (1, 1))
+
+    def test_mx5_switched_off_still_rates_r33s(self):
+        self.r33("good")
+        self._switch("mx5", False)
+        stats, calls = self.run_report([self.ok(ideal())])
+        self.assertEqual((stats["candidates"], stats["emailed_r33"]), (0, 1))
+
     def test_per_run_cap(self):
         for i in range(4):
             self.r33(f"c{i}")

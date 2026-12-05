@@ -1,0 +1,43 @@
+{% extends "facebook_scraper/base.html" %}
+{% block title %}Reports — Marketplace Scraper{% endblock %}
+
+{% block content %}
+<div class="page-header">
+    <h1>Reports</h1>
+    <p>
+        Switch the emailed reports on or off. A switched-off report makes no Claude calls and
+        sends nothing; the next scheduled run follows the switch, no restart needed. Anything it
+        would have sent waits, unsent, until it is switched back on.
+    </p>
+</div>
+
+<div class="fb-card" style="max-width:760px;">
+    <div class="table-responsive">
+        <table class="fb-table">
+            <tbody>
+            {% for name, label in reports.items() %}
+                {% set on = states[name] %}
+                <tr class="{{ '' if on else 'opacity-50' }}">
+                    <td>
+                        <strong>{{ label.split(':')[0] }}</strong>
+                        <div class="text-dim" style="font-size:.8rem;">{{ label.split(':', 1)[1] }}</div>
+                    </td>
+                    <td class="mono" style="width:70px;">{{ 'ON' if on else 'OFF' }}</td>
+                    <td class="text-end" style="width:140px;">
+                        <form method="post" action="{{ url_for('facebook.report_toggle', name=name) }}">
+                            <button class="btn btn-soft btn-sm" type="submit">
+                                {{ 'Switch off' if on else 'Switch on' }}
+                            </button>
+                        </form>
+                    </td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+<p class="text-faint mt-2" style="font-size:.8rem;">
+    With the fixer report off, its runs still send new Skylines and MX-5s at auction (no Claude
+    usage) while the MX-5 or R33 switch is on.
+</p>
+{% endblock %}
