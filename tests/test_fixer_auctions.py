@@ -150,7 +150,8 @@ class BidCeiling(unittest.TestCase):
         free = fixers.compute_auction_score(data, ceiling, None)
         bid_up = fixers.compute_auction_score(data, ceiling, 3500.0)
         past = fixers.compute_auction_score(data, ceiling, 9000.0)
-        self.assertGreater(free, bid_up)
+        # A $0 or low bid is priced at the max bid: a lot won't sell for $0.
+        self.assertEqual(free, bid_up)
         self.assertGreater(bid_up, past)
         self.assertEqual(past, 25.0)               # no profit: low risk 15 + comparables 10
 
@@ -268,7 +269,10 @@ class Job(Base):
         mid = {**analysis(), "data": dict(analysis()["data"], resale_low=11000, resale_high=13000)}
         stats, _ = self.run_job([big, analysis(), big, mid, big],
                                 env={"FIXER_AUCTION_MAX_PER_RUN": "5"})
-        self.assertEqual(stats["emailed_auction"], 3)
+        # The R33's resale guess ($68-95k) is so wide that at the max bid the
+        # cautious profit is a loss, so it scores under the cut: only the
+        # Camry and the salvage Hilux go out as prospects.
+        self.assertEqual(stats["emailed_auction"], 2)
         text = next(open(os.path.join(self.outbox, f), encoding="utf-8").read()
                     for f in os.listdir(self.outbox) if f.endswith(".txt"))
         self.assertNotIn("Landcruiser", text)

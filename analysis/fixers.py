@@ -266,7 +266,8 @@ def is_prospect_shape(listing: Listing) -> bool:
     if make_of(listing) is None:
         return False
     text = listing_text(listing)
-    return not (NOT_A_CAR_RE.search(text) or WRECKING_RE.search(text))
+    return not (NOT_A_CAR_RE.search(text) or WRECKING_RE.search(text)
+                or fixer_rules.is_motorbike(listing))
 
 
 def has_fake_price(listing: Listing) -> bool:
@@ -433,7 +434,8 @@ def is_auction_prospect(listing: Listing, now=None) -> bool:
     if listing.year is None or listing.year < MIN_YEAR or make_of(listing) is None:
         return False
     text = listing_text(listing)
-    if NOT_A_CAR_RE.search(text) or WRECKING_RE.search(text) or is_statutory(listing):
+    if (NOT_A_CAR_RE.search(text) or WRECKING_RE.search(text) or is_statutory(listing)
+            or fixer_rules.is_motorbike(listing)):
         return False
     if listing.auction_end is not None and listing.auction_end <= now + AUCTION_MIN_LEAD:
         return False
@@ -883,13 +885,15 @@ def score_with_parts(data: dict, price: float | None = None,
 
 
 def auction_profit(data: dict, ref_price: float | None) -> float | None:
-    """Cautious profit if the lot were bought at the public price (current or
-    starting bid, else $0), fees included."""
+    """Cautious profit, fees included, if the lot were won at the public price
+    (current or starting bid) or the max bid, whichever is higher. A lot open
+    at $0 won't sell for $0: winning it at the max bid is what to plan for."""
     resale_lo, resale_hi = _num(data.get("resale_low")), _num(data.get("resale_high"))
     rep_lo, rep_hi = repair_totals(data)
     if None in (resale_lo, resale_hi, rep_lo, rep_hi):
         return None
-    cost = (ref_price or 0.0) * (1 + buyer_premium())
+    hammer = max(ref_price or 0.0, bid_ceiling(data)["max_bid"] or 0.0)
+    cost = hammer * (1 + buyer_premium())
     return fixer_rules.cautious(resale_lo - rep_hi - cost, resale_hi - rep_lo - cost)
 
 
