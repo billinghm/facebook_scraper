@@ -155,9 +155,9 @@ def min_score() -> float:
     """Prospects scoring below this are never emailed: Marketplace cars and
     auction lots alike (Skylines and MX-5s in the watch list are not scored)."""
     try:
-        return float(os.environ.get("FIXER_MIN_SCORE", 45))
+        return float(os.environ.get("FIXER_MIN_SCORE", 55))
     except (TypeError, ValueError):
-        return 45.0
+        return 55.0
 
 
 def max_per_run() -> int:

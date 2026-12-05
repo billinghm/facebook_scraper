@@ -25,3 +25,6 @@ _toggles.PATH = f"{_DIR}/report_toggles.json"
 # turn it back on with their own stub.
 import os as _os
 _os.environ.setdefault("FB_CONFIRM_MAX_AGE_HOURS", "0")
+# The job tests' sample cars score about 50; they test the email, not the
+# cut, so they run with the old cut of 45 (test_fixer_rules checks the default).
+_os.environ.setdefault("FIXER_MIN_SCORE", "45")

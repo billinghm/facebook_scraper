@@ -591,7 +591,7 @@ not money, it is **usage against the weekly limit**, so the caps matter:
 | `FIXER_MAX_PER_RUN` | 30 (unit pins 30) | CLI calls per fixer run (~20 min at the cap). Only the first runs hit it — the backlog. |
 | `FIXER_MAX_PHOTOS` | 10 | Photos per call. |
 | `FIXER_MAX_PRICE` | 6000 | Asking-price ceiling for fixer prospects. |
-| `FIXER_MIN_SCORE` | 45 | Marketplace cars and auction lots scoring below this are never emailed (the Skyline/MX-5 watch list is not scored). |
+| `FIXER_MIN_SCORE` | 55 | Marketplace cars and auction lots scoring below this are never emailed (the Skyline/MX-5 watch list is not scored). |
 | `FIXER_HALF_RATE` | 200 | The score (`analysis/fixer_rules.py`) is mostly cautious profit per hour of work, selling included: 75 × rate ÷ (rate + this), so this $/hour earns half the 75 points and a better rate always ranks higher. |
 | `FIXER_OTHER_BRAND_PENALTY` | 20 | Points off a car that isn't Japanese or a BMW from 2009 on. A penalty, not a filter: a big enough deal still gets through. |
 | `FIXER_BACKFILL_MODEL` | claude-haiku-5-5 | Model for `tasks.py fixer-rescore`, which fills in the job type of analyses stored before it was asked (text only), then re-scores every stored analysis. `tasks.py fixer-preview [N]` writes what the report would send to the outbox without sending. |
