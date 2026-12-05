@@ -20,7 +20,7 @@ from facebook_scraper.tests import test_fixers
 
 def car(make="Toyota", model="Corolla", year=2012, transmission="Automatic", title=None):
     return SimpleNamespace(make=make, model=model, year=year, transmission=transmission,
-                           title=title or f"{year} {make} {model}")
+                           title=title or f"{year} {make} {model}", description="")
 
 
 def data(**kw):
@@ -227,6 +227,43 @@ class EmailAndRescore(test_fixers.Base):
         self.assertEqual(out["rows"][0][1], 10.0)            # the score before these rules
         self.assertTrue(os.path.basename(out["paths"]["html"]).split("_", 1)[1].startswith("preview"))
         self.assertIsNone(row.notified_at)                   # nothing marked as sent
+
+    def test_unregistered_car_pays_six_months_rego(self):
+        listing, row = self.analysed("ur", job_type="paperwork", job_count=1,
+                                     work_hours_low=1, work_hours_high=2)
+        fixers.rescore_row(row)
+        registered = (row.score, row.result["_computed"]["margin_low"])
+        self.assertIsNone(row.result["_computed"]["rego"])
+        listing.description = "Runs well, no rego, no RWC"
+        fixers.rescore_row(row)
+        comp = row.result["_computed"]
+        self.assertEqual(comp["rego"], [450.0, 550.0])
+        self.assertEqual(registered[1] - comp["margin_low"], 550)
+        self.assertLess(row.score, registered[0])
+        self.assertIn("unregistered: 6 months' rego counted", fixers.score_line(row))
+        html, text = fixers._prospect_item(row)
+        self.assertIn("Registration, 6 months' QLD rego with CTP: $450 to $550", text)
+        self.assertIn("incl. rego", text)
+
+    def test_rego_is_read_from_the_ad_or_the_analysis(self):
+        reg = car()
+        reg.description = "6 months rego, drives well"
+        self.assertFalse(fixers.is_unregistered({}, reg))
+        self.assertTrue(fixers.is_unregistered({"fault_summary": "The car has no rego"}, reg))
+        unreg = car()
+        unreg.description = "Unregistered, sold as is"
+        self.assertTrue(fixers.is_unregistered({}, unreg))
+        self.assertFalse(fixers.is_unregistered({}, car()))           # silent: assume registered
+        self.assertTrue(fixers.is_unregistered({}, car(), auction=True))
+        self.assertFalse(fixers.is_unregistered({"summary": "rego until June"}, car(),
+                                                auction=True))
+        # A repair item that already prices registration properly isn't doubled.
+        priced = {"repairs": [{"item": "Registration 6 months", "parts_cost_low": 460,
+                               "parts_cost_high": 560}]}
+        self.assertEqual(fixers.rego_cost(priced, unreg), (0.0, 0.0))
+        cheap = {"repairs": [{"item": "Safety cert and registration", "parts_cost_low": 150,
+                              "parts_cost_high": 700}]}
+        self.assertEqual(fixers.rego_cost(cheap, unreg), (450.0, 550.0))
 
     def test_no_photo_no_image(self):
         listing = self.add("np")

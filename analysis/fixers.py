@@ -726,9 +726,13 @@ JOB_RULES = """THE WORK. The buyer weighs profit against work: a car that needs 
 - job_type: the HARDEST job this car needs. none; paperwork (rego, roadworthy, a service, battery, tyres); cosmetic (panels, paint, interior); bolt_on (parts outside the engine internals: sensors, coils, pumps, alternator, starter, radiator, hoses, a turbo, CV joints, brakes, suspension); electrical (a wiring or module fault whose cause is known); clutch; engine_top_end (head gasket, timing belt or chain, injectors); transmission_replacement (swapping in a used gearbox); unknown_cause (a symptom such as "won't start sometimes", "lost power" or "runs rough" whose cause the ad doesn't reveal); engine_internal (anything inside the bottom end: a rebuild, bearings, rings, pistons, low compression, a knock); engine_replacement; transmission_internal (rebuilding an auto, CVT or manual gearbox).
 - job_count: how many SEPARATE jobs, not counting the routine safety certificate (0 if none).
 - work_hours_low / work_hours_high: DIY hours for a competent home mechanic with hand tools and a jack, for all of it, not counting selling."""
-FB_ROUTINE = "a QLD safety certificate, needed to sell it registered or to register it"
-AUCTION_ROUTINE = ("a QLD safety certificate and registration; for a REPAIRABLE write-off, "
-                   "the written-off vehicle inspection and its cost")
+# Registration itself is not a repair item: the code adds 6 months' rego to
+# an unregistered car (rego_cost), so the model must not price it too.
+FB_ROUTINE = ("a QLD safety certificate, needed to sell it registered or to register it; "
+              "do NOT add registration itself, the code adds 6 months' rego if the car is unregistered")
+AUCTION_ROUTINE = ("a QLD safety certificate; for a REPAIRABLE write-off, the written-off "
+                   "vehicle inspection and its cost; do NOT add registration itself, the code "
+                   "adds 6 months' rego")
 
 
 def seller_line(listing: Listing) -> str:
@@ -856,13 +860,77 @@ def repair_totals(data: dict) -> tuple[float | None, float | None]:
     return _num(data.get("repair_cost_low")), _num(data.get("repair_cost_high"))
 
 
-def computed_margin(data: dict, price: float | None) -> tuple[float | None, float | None]:
-    """Margin range recomputed from the model's resale figures, the itemised
-    repairs (:func:`repair_totals`) and the real asking price, so an arithmetic
-    slip can't inflate a score. Falls back to the model's margins if a figure
-    is missing."""
-    resale_lo, resale_hi = _num(data.get("resale_low")), _num(data.get("resale_high"))
+# An unregistered car. The resale comparables are registered cars, so one
+# without rego must be registered before it fetches their price.
+UNREG_RE = re.compile(
+    r"\b(unregistered|un-registered|unreg|unrego|no rego|no registration|not registered|"
+    r"without rego|off rego|no plates|(rego|registration) (has |is )?(expired|lapsed|cancelled)|"
+    r"(expired|lapsed|cancelled) (rego|registration))\b", re.I)
+# An auction lot is sold unregistered unless the lot says otherwise.
+REGISTERED_RE = re.compile(
+    r"\b(\d+ ?(months?|mths?) (of )?(rego|registration)|(rego|registration|registered) "
+    r"(till|until|to|expires|expiry|exp|due)|current (rego|registration)|full rego)\b", re.I)
+REGO_ITEM_RE = re.compile(r"\b(registration|rego)\b", re.I)
+REGO_LABEL = "6 months' QLD rego with CTP"
+
+
+def rego_cost_range() -> tuple[float, float]:
+    """What 6 months' QLD registration with CTP costs: what a car is usually
+    sold with. About half the 12-month $865-880 for a 4-cylinder, more for
+    a 6 or 8 (qld.gov.au fees, Oct 2026)."""
+    lo = max(0.0, fixer_rules._env_float("FIXER_REGO_COST_LOW", 450))
+    return lo, max(lo, fixer_rules._env_float("FIXER_REGO_COST_HIGH", 550))
+
+
+def _analysis_text(data: dict) -> str:
+    parts = [str(data.get("fault_summary") or ""), str(data.get("summary") or "")]
+    for r in data.get("repairs") or []:
+        if isinstance(r, dict):
+            parts += [str(r.get("item") or ""), str(r.get("evidence") or "")]
+    return " ".join(parts)
+
+
+def is_unregistered(data: dict, listing: Listing | None, auction: bool = False) -> bool:
+    """Unregistered by the ad or the model's reading of it; an auction lot
+    unless it says it has rego."""
+    text = (listing_text(listing) if listing is not None else "") + " " + (
+        _analysis_text(data) if isinstance(data, dict) else "")
+    if UNREG_RE.search(text):
+        return True
+    return auction and not REGISTERED_RE.search(text)
+
+
+def rego_cost(data: dict, listing: Listing | None, auction: bool = False) -> tuple[float, float]:
+    """(low, high) registration to add to the repairs: 0 for a registered car,
+    or when a repair item already prices registration at a real figure."""
+    if not is_unregistered(data, listing, auction):
+        return 0.0, 0.0
+    lo, hi = rego_cost_range()
+    for r in (data.get("repairs") or []) if isinstance(data, dict) else []:
+        if (isinstance(r, dict) and REGO_ITEM_RE.search(str(r.get("item") or ""))
+                and (_num(r.get("parts_cost_low")) or 0) >= lo):
+            return 0.0, 0.0
+    return lo, hi
+
+
+def total_costs(data: dict, listing: Listing | None = None,
+                auction: bool = False) -> tuple[float | None, float | None]:
+    """Repairs (:func:`repair_totals`) plus registration for an unregistered car."""
     rep_lo, rep_hi = repair_totals(data)
+    if rep_lo is None or rep_hi is None:
+        return rep_lo, rep_hi
+    reg_lo, reg_hi = rego_cost(data, listing, auction)
+    return rep_lo + reg_lo, rep_hi + reg_hi
+
+
+def computed_margin(data: dict, price: float | None, listing: Listing | None = None,
+                    auction: bool = False) -> tuple[float | None, float | None]:
+    """Margin range recomputed from the model's resale figures, the itemised
+    repairs plus rego for an unregistered car (:func:`total_costs`) and the
+    real asking price, so an arithmetic slip can't inflate a score. Falls back
+    to the model's margins if a figure is missing."""
+    resale_lo, resale_hi = _num(data.get("resale_low")), _num(data.get("resale_high"))
+    rep_lo, rep_hi = total_costs(data, listing, auction)
     if None not in (resale_lo, resale_hi, rep_lo, rep_hi, price):
         return resale_lo - price - rep_hi, resale_hi - price - rep_lo
     return _num(data.get("margin_low")), _num(data.get("margin_high"))
@@ -881,18 +949,29 @@ def score_with_parts(data: dict, price: float | None = None,
     for the work, plus the owner's rules (analysis/fixer_rules.py)."""
     if not isinstance(data, dict):
         return 0.0, {}
-    return fixer_rules.score(data, fixer_rules.cautious(*computed_margin(data, price)), listing)
+    return _with_rego_note(fixer_rules.score(
+        data, fixer_rules.cautious(*computed_margin(data, price, listing)), listing),
+        data, listing, False)
 
 
-def auction_profit(data: dict, ref_price: float | None) -> float | None:
+def _with_rego_note(result: tuple[float, dict], data: dict, listing: Listing | None,
+                    auction: bool) -> tuple[float, dict]:
+    score, parts = result
+    if listing is not None and not parts.get("out") and any(rego_cost(data, listing, auction)):
+        parts.setdefault("notes", []).append("unregistered: 6 months' rego counted")
+    return score, parts
+
+
+def auction_profit(data: dict, ref_price: float | None,
+                   listing: Listing | None = None) -> float | None:
     """Cautious profit, fees included, if the lot were won at the public price
     (current or starting bid) or the max bid, whichever is higher. A lot open
     at $0 won't sell for $0: winning it at the max bid is what to plan for."""
     resale_lo, resale_hi = _num(data.get("resale_low")), _num(data.get("resale_high"))
-    rep_lo, rep_hi = repair_totals(data)
+    rep_lo, rep_hi = total_costs(data, listing, auction=True)
     if None in (resale_lo, resale_hi, rep_lo, rep_hi):
         return None
-    hammer = max(ref_price or 0.0, bid_ceiling(data)["max_bid"] or 0.0)
+    hammer = max(ref_price or 0.0, bid_ceiling(data, listing)["max_bid"] or 0.0)
     cost = hammer * (1 + buyer_premium())
     return fixer_rules.cautious(resale_lo - rep_hi - cost, resale_hi - rep_lo - cost)
 
@@ -901,7 +980,8 @@ def auction_score_with_parts(data: dict, ref_price: float | None,
                              listing: Listing | None = None) -> tuple[float, dict]:
     if not isinstance(data, dict):
         return 0.0, {}
-    return fixer_rules.score(data, auction_profit(data, ref_price), listing)
+    return _with_rego_note(fixer_rules.score(data, auction_profit(data, ref_price, listing),
+                                             listing), data, listing, True)
 
 
 def compute_score(data: dict, price: float | None = None,
@@ -910,7 +990,7 @@ def compute_score(data: dict, price: float | None = None,
     return score_with_parts(data, price, listing)[0]
 
 
-def bid_ceiling(data: dict) -> dict:
+def bid_ceiling(data: dict, listing: Listing | None = None) -> dict:
     """The most to bid on an auction lot, from the model's resale and repair
     figures, worked out here so a slip in the model's arithmetic can't move it.
 
@@ -920,14 +1000,15 @@ def bid_ceiling(data: dict) -> dict:
                            bid loses nothing; above it, a bad outcome loses money
 
     Both are hammer prices: the buyer's premium and fees (AUCTION_BUYER_PREMIUM_PCT)
-    come on top, so they are divided out. Floored at $0; None if a figure is
-    missing. Never raises."""
+    come on top, so they are divided out. Repairs include 6 months' rego when
+    the lot is unregistered (:func:`total_costs`). Floored at $0; None if a
+    figure is missing. Never raises."""
     out = {"max_bid": None, "break_even_worst": None,
            "premium_pct": buyer_premium(), "target_profit": target_profit()}
     if not isinstance(data, dict):
         return out
     resale_lo, resale_hi = _num(data.get("resale_low")), _num(data.get("resale_high"))
-    rep_lo, rep_hi = repair_totals(data)
+    rep_lo, rep_hi = total_costs(data, listing, auction=True)
     if None in (resale_lo, resale_hi, rep_lo, rep_hi):
         return out
     k = 1 + out["premium_pct"]
@@ -942,6 +1023,27 @@ def compute_auction_score(data: dict, ceiling: dict | None, ref_price: float | N
     """0-100 like :func:`compute_score`, on the cautious profit at the public
     price (:func:`auction_profit`). ``ceiling`` is unused; kept for callers."""
     return auction_score_with_parts(data, ref_price, listing)[0]
+
+
+def _refresh_costs(data: dict, listing: Listing, is_auction: bool) -> None:
+    """Margins, repair totals (rego included for an unregistered car) and,
+    for an auction lot, the bid ceiling, into data['_computed']. An auction
+    lot has no asking price: its margins are BEFORE the purchase."""
+    comp = data.setdefault("_computed", {})
+    price = comp.get("ref_price") if is_auction else listing.price_amount
+    comp["margin_low"], comp["margin_high"] = computed_margin(data, price, listing, is_auction)
+    comp["repair_low"], comp["repair_high"] = total_costs(data, listing, is_auction)
+    reg = rego_cost(data, listing, is_auction)
+    comp["rego"] = list(reg) if any(reg) else None
+    if is_auction:
+        comp.update(bid_ceiling(data, listing))
+
+
+def _score(data: dict, listing: Listing, is_auction: bool) -> tuple[float, dict]:
+    if is_auction:
+        return auction_score_with_parts(data, (data.get("_computed") or {}).get("ref_price"),
+                                        listing)
+    return score_with_parts(data, listing.price_amount, listing)
 
 
 def record_analysis(listing: Listing, outcome: dict, photos_used: int,
@@ -963,14 +1065,9 @@ def record_analysis(listing: Listing, outcome: dict, photos_used: int,
     ref_price, ref_kind = reference_price(listing) if is_auction else (None, None)
     if outcome.get("ok"):
         data = dict(outcome["data"])
-        # An auction lot has no asking price: its margins are BEFORE the purchase.
-        lo, hi = computed_margin(data, ref_price if is_auction else listing.price_amount)
         # Keep what the code worked out, and the evidence it was anchored on,
         # next to the model's own answer.
-        rep_lo, rep_hi = repair_totals(data)
-        data["_computed"] = {"margin_low": lo, "margin_high": hi,
-                             "repair_low": rep_lo, "repair_high": rep_hi,
-                             "comps_n": (est or {}).get("n", 0),
+        data["_computed"] = {"comps_n": (est or {}).get("n", 0),
                              "comps_median": (est or {}).get("median"),
                              "comps_national_median": ((est or {}).get("national") or {}).get("median"),
                              "comps_scope": (est or {}).get("scope"),
@@ -988,13 +1085,11 @@ def record_analysis(listing: Listing, outcome: dict, photos_used: int,
                 "reserve_met": last_bids.get("reserve_met"),
                 "reserve_not_met": last_bids.get("reserve_not_met")}
         if is_auction:
-            ceiling = bid_ceiling(data)
-            data["_computed"].update(ceiling)
             data["_computed"]["ref_price"], data["_computed"]["ref_kind"] = ref_price, ref_kind
-            row.score, parts = auction_score_with_parts(data, ref_price, listing)
         else:
             data["_computed"]["price"] = listing.price_amount
-            row.score, parts = score_with_parts(data, listing.price_amount, listing)
+        _refresh_costs(data, listing, is_auction)
+        row.score, parts = _score(data, listing, is_auction)
         data["_computed"]["score_parts"] = parts
         row.status = "ok"
         row.result_json = json.dumps(data, separators=(",", ":"))
@@ -1142,6 +1237,9 @@ def _prospect_item(row: ListingAnalysis, images: dict | None = None) -> tuple[st
     basis_txt = (f"comparables, n={comp.get('comps_n', 0)}" if basis == "comparables"
                  else f"model estimate, no market data (n={comp.get('comps_n', 0)})")
     repairs = "\n".join(_repair_line(r) for r in d.get("repairs") or [] if isinstance(r, dict))
+    if comp.get("rego"):
+        repairs += (("\n" if repairs else "") + f"- Registration, {REGO_LABEL}: "
+                    f"{_range(*comp['rego'])} [unregistered; the resale comparables are registered]")
     rep_lo, rep_hi = ((comp["repair_low"], comp["repair_high"]) if "repair_low" in comp
                       else (d.get("repair_cost_low"), d.get("repair_cost_high")))
     flags = [str(f) for f in (d.get("red_flags") or []) + (d.get("trust_flags") or [])]
@@ -1161,7 +1259,7 @@ def _prospect_item(row: ListingAnalysis, images: dict | None = None) -> tuple[st
                   ("Write-off", listing.wovr or "not stated")]
     facts += [("Fault", d.get("fault_summary") or ""),
               ("Repairs", repairs or "none listed"),
-              ("Repair cost", _range(rep_lo, rep_hi)),
+              ("Repair cost", _range(rep_lo, rep_hi) + (" incl. rego" if comp.get("rego") else "")),
               ("Resale", f"{_range(d.get('resale_low'), d.get('resale_high'))} ({basis_txt})"),
               *_evidence_facts(comp)]
     if not is_auction and d.get("dummy_price") == "unsure":
@@ -1377,11 +1475,7 @@ Summary: {d.get("summary") or ""}"""
 
 
 def _stored_score(row: ListingAnalysis) -> tuple[float, dict]:
-    data, listing = row.result, row.listing
-    if row.kind == AUCTION_KIND:
-        return auction_score_with_parts(data, (data.get("_computed") or {}).get("ref_price"),
-                                        listing)
-    return score_with_parts(data, listing.price_amount, listing)
+    return _score(row.result, row.listing, row.kind == AUCTION_KIND)
 
 
 def rescore_row(row: ListingAnalysis) -> None:
@@ -1389,8 +1483,9 @@ def rescore_row(row: ListingAnalysis) -> None:
     computed = data.setdefault("_computed", {})
     if "score_parts" not in computed:          # first time under these rules
         computed["score_before_rules"] = row.score
-    row.score, parts = _stored_score(row)
-    data.setdefault("_computed", {})["score_parts"] = parts
+    _refresh_costs(data, row.listing, row.kind == AUCTION_KIND)
+    row.score, parts = _score(data, row.listing, row.kind == AUCTION_KIND)
+    data["_computed"]["score_parts"] = parts
     row.result_json = json.dumps(data, separators=(",", ":"))
 
 
