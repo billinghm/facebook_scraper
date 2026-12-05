@@ -41,7 +41,7 @@ class ProfitForWork(unittest.TestCase):
                        car(), profit=1000)
         lancer = rate(data(job_type="bolt_on", job_count=10, work_hours_low=10,
                            work_hours_high=20), car("Mitsubishi", "Lancer"), profit=1500)
-        self.assertGreater(corolla[0], lancer[0] + 30)
+        self.assertGreater(corolla[0], lancer[0] + 25)
         self.assertEqual(corolla[1]["rate"], 211)          # $1000 / (0.75 + 4) h
         self.assertEqual(lancer[1]["hours"], 33.0)         # 15 h + 2 h for each of 9 more jobs
 
@@ -60,7 +60,11 @@ class Brand(unittest.TestCase):
         self.assertIn("Holden: -20", parts["notes"])
         great_deal, _ = rate(data(hidden_damage_risk="low"), car("Holden", "Commodore"),
                              profit=5000)
-        self.assertGreaterEqual(great_deal, 75)            # a real deal still gets through
+        self.assertGreaterEqual(great_deal, 60)            # a real deal still gets through
+
+    def test_a_better_rate_always_ranks_higher(self):
+        scores = [rate(data(), profit=p)[0] for p in (1500, 3000, 6000, 12000)]
+        self.assertEqual(scores, sorted(set(scores)))      # no cap where they all tie
 
     def test_bmw_from_2009_counts_as_preferred(self):
         self.assertTrue(fixer_rules.is_preferred(car("BMW", "3 Series", 2010)))
@@ -91,6 +95,15 @@ class Limits(unittest.TestCase):
         self.assertIsNone(self.out(data(job_type="bolt_on"), car(year=2020)))
         self.assertIn("2020", self.out(data(job_type="clutch"), car(year=2020)))
         self.assertIsNone(self.out(data(job_type="clutch"), car(year=2018)))
+
+    def test_motorbikes_are_out(self):
+        bike = car("Honda", "cbr1100xx", 1999, title="1999 Honda cbr1100xx super blackbird")
+        self.assertIn("motorbike", self.out(data(), bike))
+        self.assertIn("motorbike", self.out(data(), car("Suzuki", "GSX-R750", 2008)))
+        self.assertIn("motorbike", self.out(data(), car("BMW", "R1200GS", 2012)))
+        for ok in (car("Honda", "CR-V"), car("Honda", "Civic"), car("Suzuki", "Swift"),
+                   car("BMW", "X5", 2012), car("Honda", "HR-V")):
+            self.assertIsNone(self.out(data(), ok), ok.model)
 
     def test_rotaries_are_always_out(self):
         self.assertIn("rotary", self.out(data(job_type="paperwork"), car("Mazda", "RX-8", 2006)))

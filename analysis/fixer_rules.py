@@ -75,6 +75,12 @@ WEAK_SPOTS = [
      "BMW N47/N20 timing chain: on the N47 it is at the back of the engine"),
 ]
 ROTARY_RE = re.compile(r"\brx-?[78]\b|\brotary\b|\brenesis\b|\b13b\b", re.I)
+# Motorbikes from makes that also build cars (Honda, Suzuki, BMW): the make
+# whitelist lets them through, so catch them by model name.
+MOTORBIKE_RE = re.compile(
+    r"\b(cbr\w*|cbf\w*|cb ?\d{3,4}\w*|vfr\w*|vtr\w*|crf\w*|xr ?\d{3}\w*|blackbird|goldwing|"
+    r"gold wing|africa twin|gsx\w*|hayabusa|bandit|v-?strom|drz\w*|dr-z\w*|s ?1000 ?rr|"
+    r"r ?1[12]\d0 ?gs\w*|f ?[78]\d0 ?gs|k ?1[236]00\w*|gs adventure)\b", re.I)
 
 
 def _env_float(name: str, default: float) -> float:
@@ -84,9 +90,10 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
-def full_rate() -> float:
-    """Cautious profit per hour that earns the full profit points."""
-    return _env_float("FIXER_FULL_RATE", 200)
+def half_rate() -> float:
+    """Cautious profit per hour that earns half the profit points. The curve
+    keeps rising past it, so a better hourly rate always ranks higher."""
+    return max(1.0, _env_float("FIXER_HALF_RATE", 200))
 
 
 def other_brand_penalty() -> float:
@@ -103,6 +110,10 @@ def is_preferred(listing) -> bool:
     if make in PREFERRED_MAKES:
         return True
     return make == "bmw" and (listing.year or 0) >= BMW_MIN_YEAR
+
+
+def is_motorbike(listing) -> bool:
+    return bool(MOTORBIKE_RE.search(f"{listing.title or ''} {listing.model or ''}"))
 
 
 def is_rotary(listing) -> bool:
@@ -146,6 +157,8 @@ def ruled_out(data: dict, listing) -> str | None:
         return None
     if is_rotary(listing):
         return "rotary engine: worn apex seals mean a rebuild worth more than the car"
+    if is_motorbike(listing):
+        return "a motorbike, not a car"
     make = _make(listing)
     if HEAD_GASKET_RE.search(fault_text(data)) and make not in HEAD_GASKET_MAKES:
         return "head gasket on a " + (make.title() or "car") + " (only Toyota or Honda)"
@@ -167,8 +180,9 @@ def score(data: dict, profit: float | None, listing=None) -> tuple[float, dict]:
     """(0-100 score, parts). ``profit`` is the cautious profit in dollars at
     the asking price (or the current bid for an auction lot).
 
-        profit per hour  0-75   cautious profit / (work + selling hours),
-                                full marks at FIXER_FULL_RATE ($200/h), scaled
+        profit per hour  0-75   cautious profit / (work + selling hours):
+                                75 * rate / (rate + FIXER_HALF_RATE), so $200/h
+                                earns 37.5 and more always ranks higher; scaled
                                 down under $800 (too little to be worth selling)
         risk             0-15   hidden-damage risk low 15, medium 8, high 0
         grounded resale  0-10   resale from real comparables 10, a guess 0
@@ -184,7 +198,8 @@ def score(data: dict, profit: float | None, listing=None) -> tuple[float, dict]:
     p = profit if profit is not None else 0.0
     rate = p / (hours + SELL_HOURS)
     parts["rate"] = round(rate)
-    pts = 75 * max(0.0, min(1.0, rate / full_rate())) * max(0.0, min(1.0, p / 800))
+    curve = rate / (rate + half_rate()) if rate > 0 else 0.0
+    pts = 75 * curve * max(0.0, min(1.0, p / 800))
     pts += {"low": 15, "medium": 8}.get(data.get("hidden_damage_risk"), 0)
     pts += 10 if data.get("resale_basis") == "comparables" else 0
     if data.get("job_type") == "unknown_cause":

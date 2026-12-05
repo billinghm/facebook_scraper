@@ -191,19 +191,20 @@ class Scoring(unittest.TestCase):
 
     def test_score_formula(self):
         # margins 3000..4500, cautious 3500, default 6 h + 4 selling -> $350/h:
-        # full 75 for profit, low risk 15, no comparables 0
-        self.assertEqual(fixers.compute_score(self.data(), 2000), 90.0)
-        self.assertEqual(fixers.compute_score(self.data(resale_basis="comparables"), 2000), 100.0)
+        # 75 * 350 / (350 + 200) = 47.7 for profit, low risk 15, no comparables 0
+        self.assertEqual(fixers.compute_score(self.data(), 2000), 62.7)
+        self.assertEqual(fixers.compute_score(self.data(resale_basis="comparables"), 2000), 72.7)
         # red flags and the verdict no longer move the score
-        self.assertEqual(fixers.compute_score(self.data(red_flags=list("abcdefgh")), 2000), 90.0)
-        self.assertEqual(fixers.compute_score(self.data(hidden_damage_risk="high"), 2000), 75.0)
+        self.assertEqual(fixers.compute_score(self.data(red_flags=list("abcdefgh")), 2000), 62.7)
+        self.assertEqual(fixers.compute_score(self.data(hidden_damage_risk="high"), 2000), 47.7)
         # a cautious loss earns nothing for profit
         self.assertEqual(fixers.compute_score(self.data(resale_low=1000, resale_high=1500), 2000), 15.0)
-        # $1,367 cautious for 3 h + 4 selling = $195/h -> 73.2 + 15
+        # $1,367 cautious for 3 h + 4 selling = $195/h -> 37.0 + 15
         self.assertEqual(fixers.compute_score(self.data(resale_low=4000, resale_high=4600,
                                                         work_hours_low=2, work_hours_high=4),
-                                              2000), 88.2)
-        self.assertEqual(fixers.compute_score(self.data(job_type="unknown_cause"), 2000), 75.0)
+                                              2000), 52.0)
+        # unknown cause: 8 h by default ($292/h -> 44.5) + 15 - 15
+        self.assertEqual(fixers.compute_score(self.data(job_type="unknown_cause"), 2000), 44.5)
 
     def test_real_runs_are_no_longer_tied(self):
         # The four real analyses that all scored 0-7 under the first formula.
@@ -216,9 +217,9 @@ class Scoring(unittest.TestCase):
         self.assertNotEqual(fixers.compute_score(jazz), 7.0)
 
     def test_missing_figures_fall_back_and_never_raise(self):
-        # only margin_low known -> it is the profit: $2000 / 10 h = $200/h -> 75
+        # only margin_low known -> it is the profit: $2000 / 10 h = $200/h -> half of 75
         d = {"verdict": "consider", "margin_low": 2000}
-        self.assertEqual(fixers.compute_score(d), 75.0)
+        self.assertEqual(fixers.compute_score(d), 37.5)
         self.assertEqual(fixers.compute_score({}), 0.0)
         self.assertEqual(fixers.compute_score(None), 0.0)
 
