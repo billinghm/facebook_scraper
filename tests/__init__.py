@@ -18,6 +18,9 @@ _pause.PAUSE_PATH = f"{_DIR}/claude_pause.json"
 from facebook_scraper.scrapers import search as _search
 _search.BUDGET_PATH = f"{_DIR}/search_budget.json"
 
+from facebook_scraper import report_toggles as _toggles
+_toggles.PATH = f"{_DIR}/report_toggles.json"
+
 # No test fetches a real item page before "emailing"; the tests of that check
 # turn it back on with their own stub.
 import os as _os

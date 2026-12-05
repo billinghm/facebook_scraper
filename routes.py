@@ -971,6 +971,26 @@ def review_dismiss(fb_id):
     return render_template("facebook_scraper/_review_items.html", **_review_context(current))
 
 
+# ── Report switches ───────────────────────────────────────────────────────────
+@facebook_bp.route("/reports")
+def reports():
+    from . import report_toggles
+    return render_template("facebook_scraper/reports.html",
+                           reports=report_toggles.REPORTS, states=report_toggles.states())
+
+
+@facebook_bp.route("/reports/<name>/toggle", methods=["POST"])
+def report_toggle(name):
+    from . import report_toggles
+    if name in report_toggles.REPORTS:
+        on = not report_toggles.enabled(name)
+        report_toggles.set_enabled(name, on)
+        label = report_toggles.REPORTS[name].split(":")[0]
+        flash(f"{label} switched {'on' if on else 'off'}. The next scheduled run follows it.",
+              "success")
+    return redirect(url_for("facebook.reports"))
+
+
 # ── Coverage anchors ──────────────────────────────────────────────────────────
 @facebook_bp.route("/locations")
 def locations():

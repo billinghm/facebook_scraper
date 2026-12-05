@@ -225,6 +225,15 @@ def run_job(job_name: str, source: str = "scheduled") -> dict:
     result = {"success": True, "new_listings": 0, "error": None,
               "warnings": [], "job": job_name, "steps": {}}
 
+    from . import report_toggles
+    if not report_toggles.job_enabled(job_name):
+        # Switched off on the Reports page: not an error, nothing to wait for.
+        logger.info("Job '%s' skipped: its report is switched off", job_name)
+        result["skipped"] = "switched off"
+        if source == "manual":
+            clear_manual_marker()
+        return result
+
     if not _HAVE_FILELOCK:
         result["success"] = False
         result["error"] = ("filelock is not installed — refusing to scrape to avoid "
