@@ -164,7 +164,7 @@ def comps_research_days() -> int:
 
 def comps_max_searches_per_run() -> int:
     """Searches one process may make, however many cars it prices."""
-    return _env_int("COMPS_MAX_SEARCHES_PER_RUN", 5)
+    return _env_int("COMPS_MAX_SEARCHES_PER_RUN", 20)
 
 
 def comps_sold_days() -> int:

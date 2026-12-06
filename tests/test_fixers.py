@@ -230,6 +230,18 @@ class Scoring(unittest.TestCase):
         self.assertFalse(fixers.compute_is_match({}))
 
 
+from facebook_scraper import pricing as _real_pricing   # noqa: E402
+# The real title parsing, for the fake pricing modules below.
+IDENTITY = {n: getattr(_real_pricing, n) for n in
+            ("listing_identity", "model_tokens", "canonical_model_key")}
+
+# What the job tests price their cars against by default: a car with no
+# comparables is never a prospect (fixer_rules.unpriced), so without these
+# every sample car would be ruled out before the email.
+PRICED = {"n": 7, "median": 7500.0, "p25": 6800.0, "p75": 8200.0, "est_sold_median": 7000.0,
+          "confidence": "medium", "year_window": 2, "method": "m", "comparable_ids": ["c"]}
+
+
 class Comps(Base):
     EST = {"n": 7, "median": 7500.0, "p25": 6800.0, "p75": 8200.0, "est_sold_median": 7000.0,
            "confidence": "medium", "year_window": 2, "method": "m", "comparable_ids": ["1"],
@@ -237,7 +249,7 @@ class Comps(Base):
 
     def pricing(self, est):
         return SimpleNamespace(ensure_comps=mock.Mock(), ensure_sold_comps=mock.Mock(),
-                               estimate_resale=mock.Mock(return_value=est))
+                               estimate_resale=mock.Mock(return_value=est), **IDENTITY)
 
     def test_comps_reach_the_prompt(self):
         row = self.add("1")
@@ -247,8 +259,8 @@ class Comps(Base):
         # The year must be passed: without it ensure_comps judges "enough
         # comparables" across every year of the model, and skips searching for a
         # car whose own year has none.
-        pricing.ensure_sold_comps.assert_called_once_with("Toyota", "Camry")
-        pricing.ensure_comps.assert_called_once_with("Toyota", "Camry", row.year,
+        pricing.ensure_sold_comps.assert_called_once_with("Toyota", "camry")
+        pricing.ensure_comps.assert_called_once_with("Toyota", "camry", row.year,
                                                      state="QLD")
         self.assertEqual(pricing.estimate_resale.call_args.kwargs,
                          {"state": "QLD", "exclude_fb_id": "1"})
@@ -291,7 +303,7 @@ class Comps(Base):
         for pricing in (None, self.pricing({"n": 0, "confidence": "none"}),
                         self.pricing(dict(self.EST, n=0)),
                         SimpleNamespace(ensure_comps=mock.Mock(side_effect=RuntimeError("boom")),
-                                        estimate_resale=mock.Mock())):
+                                        estimate_resale=mock.Mock(), **IDENTITY)):
             with mock.patch.object(fixers, "_load_pricing", return_value=pricing):
                 self.assertIsNone(fixers.get_comps(row))
         prompt = fixers.build_prompt(row, None)
@@ -323,7 +335,7 @@ def analysis(**kw):
 
 
 class Job(Base):
-    def run_job(self, outcomes, est=None, fetch=None):
+    def run_job(self, outcomes, est=PRICED, fetch=None):
         calls = []
 
         def fake(prompt, photos, schema, **kw):
@@ -340,6 +352,16 @@ class Job(Base):
                                              "FIXER_OVERFLOW_MAX_PER_RUN": "0",
                                              "FIXER_AUCTION_OVERFLOW_MAX_PER_RUN": "0"}):
             return fixers.main(), calls
+
+    def test_a_car_with_no_real_prices_waits_unanalysed(self):
+        self.add("unpriced", "2005 Toyota Camry", price_amount=2000.0)
+        stats, calls = self.run_job([], est=None)
+        self.assertEqual(calls, [])                          # no model call, no guess
+        self.assertEqual((stats["analysed"], stats["no_prices"]), (0, 1))
+        self.assertEqual(ListingAnalysis.query.count(), 0)
+        self.assertIn("unpriced", [l.fb_id for l in fixers.find_candidates()])
+        stats, calls = self.run_job([analysis()])            # its prices turned up
+        self.assertEqual((stats["analysed"], len(calls)), (1, 1))
 
     def test_newest_first_then_pre_score(self):
         now = utcnow()

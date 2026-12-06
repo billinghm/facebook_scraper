@@ -484,7 +484,7 @@ def _resale_lookup():
         return None
 
     def lookup(listing: Listing):
-        make_key, model_key = pricing.normalise_query(make_of(listing), listing.model)
+        make_key, model_key = pricing.normalise_query(*comps_identity(listing))
         if not make_key or not model_key or not listing.year:
             return None
         try:
@@ -584,6 +584,30 @@ def _load_pricing():
         return None
 
 
+def comps_identity(listing: Listing) -> tuple[str | None, str | None]:
+    """(make, model) to price this car against, keyed the way the comparables
+    pool keys every listing (pricing.listing_identity): Facebook's own model
+    when the item page has been fetched, else the title, cut to the model's
+    name ("rx330 auto" -> "rx330", "tribeca 4x4 luxury..." -> "tribeca",
+    "5 series" -> "5series"). Most listings are search results with a title
+    and no model field, so using the raw field left them with no comparables
+    and the model guessing the price."""
+    make = make_of(listing)
+    pricing = _load_pricing()
+    if pricing is None or not make:
+        return make, None
+    _, toks = pricing.listing_identity(listing)
+    if not toks and listing.model:
+        toks = pricing.model_tokens(listing.model, make)
+    key = pricing.canonical_model_key(toks) if toks else None
+    if key is None:
+        return make, None
+    # Readable for the Facebook search ("5 series", not "5series"); it
+    # normalises to the same key for matching.
+    two = len(toks) > 1 and toks[0] + toks[1] == key
+    return make, (f"{toks[0]} {toks[1]}" if two else toks[0])
+
+
 def get_comps(listing: Listing) -> dict | None:
     """Real-market comparables for this car, or None if there are none.
 
@@ -592,7 +616,7 @@ def get_comps(listing: Listing) -> dict | None:
     rather than failing the analysis.
     """
     pricing = _load_pricing()
-    make, model = make_of(listing), listing.model
+    make, model = comps_identity(listing)
     if pricing is None or not make or not model:
         return None
     try:
@@ -622,7 +646,7 @@ def get_auction_sold(listing: Listing) -> dict | None:
     prices), or None. REPORT-ONLY context: wholesale hammer prices that never
     feed the resale estimate. Read-only; any failure counts as "none"."""
     pricing = _load_pricing()
-    make, model = make_of(listing), listing.model
+    make, model = comps_identity(listing)
     if pricing is None or not make or not model:
         return None
     try:
@@ -638,7 +662,7 @@ def get_last_bids(listing: Listing) -> dict | None:
     that show bids but not sale prices (Grays), or None. LOWER BOUNDS, report-
     only like :func:`get_auction_sold`. Read-only; any failure counts as "none"."""
     pricing = _load_pricing()
-    make, model = make_of(listing), listing.model
+    make, model = comps_identity(listing)
     if pricing is None or not make or not model:
         return None
     try:
@@ -1561,6 +1585,11 @@ def _log_failure(listing: Listing, row: ListingAnalysis, what: str) -> None:
                    what, listing.fb_id, row.attempts, row.error)
 
 
+# How many candidates without real prices a run walks past, per analysis it
+# may make, before giving up: each costs a pricing lookup (and maybe a search).
+NO_PRICES_FACTOR = 5
+
+
 def _analyse_facebook(candidates: list[Listing], stats: dict) -> bool:
     """Facebook prospects, best pre-score first: the first FIXER_MAX_PER_RUN on
     the primary model, then up to FIXER_OVERFLOW_MAX_PER_RUN more on the
@@ -1574,8 +1603,15 @@ def _analyse_facebook(candidates: list[Listing], stats: dict) -> bool:
     attempts_left = cap * 3
     for listing in candidates:
         done = stats["analysed"] + stats["errors"]
-        if done >= cap or attempts_left <= 0:
+        if done >= cap or attempts_left <= 0 or stats["no_prices"] >= cap * NO_PRICES_FACTOR:
             break
+        # No real prices, no analysis: the resale would be the model's guess and
+        # the car is never a prospect (fixer_rules.unpriced). It stays a
+        # candidate, for a later run once its model has been searched.
+        est = get_comps(listing)
+        if est is None:
+            stats["no_prices"] += 1
+            continue
         attempts_left -= 1
         # Enrich first and re-check the shape: a make or description only known
         # after the page fetch can show this isn't a car, before we pay to
@@ -1587,7 +1623,6 @@ def _analyse_facebook(candidates: list[Listing], stats: dict) -> bool:
         if not listing.is_active:
             stats["skipped"] += 1
             continue
-        est = get_comps(listing)
         auction = get_auction_sold(listing)
         last_bids = get_last_bids(listing)
         model = model_for(done, primary)
@@ -1625,7 +1660,12 @@ def _analyse_auctions(candidates: list[Listing], stats: dict) -> bool:
         # Comparables searched for just now can show a lot is out of reach that
         # the candidate filter had no data on: find out before paying for a call.
         est = get_comps(listing)
-        if _too_valuable(listing, lambda _: (est or {}).get("median")):
+        if est is None:                      # no real prices: see _analyse_facebook
+            a["no_prices"] += 1
+            if a["no_prices"] >= cap * NO_PRICES_FACTOR:
+                break
+            continue
+        if _too_valuable(listing, lambda _: est.get("median")):
             a["skipped"] += 1
             continue
         photos = galleries.prepare_photos(listing, max_photos())
@@ -1655,9 +1695,10 @@ def _analyse_auctions(candidates: list[Listing], stats: dict) -> bool:
 def main() -> dict:
     """One report run. Called by runner.py as the 'fixers_report' step, so it
     holds the scrape lock for every Facebook request it makes."""
-    stats = {"candidates": 0, "analysed": 0, "errors": 0, "skipped": 0, "new_matches": 0,
+    stats = {"candidates": 0, "analysed": 0, "errors": 0, "skipped": 0, "no_prices": 0,
+             "new_matches": 0,
              "overflow_analysed": 0, "cost_usd": 0.0,
-             "auction": {"candidates": 0, "analysed": 0, "errors": 0, "skipped": 0,
+             "auction": {"candidates": 0, "analysed": 0, "errors": 0, "skipped": 0, "no_prices": 0,
                          "new_matches": 0, "overflow_analysed": 0}}
     from .. import report_toggles
     if not report_toggles.enabled("fixers"):
