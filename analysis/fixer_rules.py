@@ -209,11 +209,26 @@ def score(data: dict, profit: float | None, listing=None) -> tuple[float, dict]:
         pen = other_brand_penalty()
         pts -= pen
         parts["notes"].append(f"{(_make(listing) or 'unknown make').title()}: -{pen:.0f}")
-    out = ruled_out(data, listing)
+    out = ruled_out(data, listing) or unpriced(data)
     if out:
         parts["out"] = out
         pts = 0.0
     return round(max(0.0, min(100.0, pts)), 1), parts
+
+
+NO_PRICES = "no real asking prices to compare it against, so its resale would be a guess"
+
+
+def unpriced(data: dict) -> str | None:
+    """A car with no comparable listings: its resale (so its profit) would
+    come from the model's memory, not today's market. The owner doesn't trust
+    that, so it isn't a prospect. Judged on the comparables the code actually
+    found (``_computed.comps_n``, set when the analysis is recorded) as well as
+    the model's own ``resale_basis``."""
+    comp = data.get("_computed") if isinstance(data.get("_computed"), dict) else {}
+    if data.get("resale_basis") == "model_estimate" or ("comps_n" in comp and not comp["comps_n"]):
+        return NO_PRICES
+    return None
 
 
 def cautious(lo: float | None, hi: float | None) -> float | None:

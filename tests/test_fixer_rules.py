@@ -121,6 +121,34 @@ class Limits(unittest.TestCase):
         self.assertIn("cause unknown: -15", parts["notes"])
 
 
+class MarketPrices(unittest.TestCase):
+    def test_no_comparables_is_not_a_prospect(self):
+        self.assertIsNone(rate(data())[1]["out"])
+        guess = rate(data(resale_basis="model_estimate"))
+        self.assertEqual(guess[0], 0.0)
+        self.assertIn("guess", guess[1]["out"])
+        # The code's own count wins over the model saying "comparables".
+        none_found = rate(data(_computed={"comps_n": 0}))
+        self.assertIn("guess", none_found[1]["out"])
+        self.assertIsNone(rate(data(_computed={"comps_n": 9}))[1]["out"])
+
+    def test_comparables_are_looked_up_by_the_title_model(self):
+        def ident(title, make=None, model=None):
+            return fixers.comps_identity(SimpleNamespace(title=title, make=make, model=model,
+                                                         description=""))
+        # A search result: a title and no model field (most listings).
+        self.assertEqual(ident("2001 BMW 5 Series"), ("BMW", "5 series"))
+        self.assertEqual(ident("2005 Holden Crewman"), ("Holden", "crewman"))
+        self.assertEqual(ident("WRECKING 2011 SUBARU TRIBECA FOR PARTS", "Subaru"),
+                         ("Subaru", "tribeca"))
+        # Facebook's model field, cut to the model's name.
+        self.assertEqual(ident("2005 Lexus RX330 Auto", "Lexus", "rx330 auto"), ("Lexus", "rx330"))
+        self.assertEqual(ident("x", "Subaru", "tribeca 4x4 luxury model (top of the range)"),
+                         ("Subaru", "tribeca"))
+        self.assertEqual(ident("2012 Hyundai Santa Fe Elite"), ("Hyundai", "santa fe"))
+        self.assertEqual(ident("2010 Mazda Mazda2", "Mazda", "Mazda2"), ("Mazda", "2"))
+
+
 class WeakSpots(unittest.TestCase):
     def out(self, fault, listing):
         return rate(data(fault_summary=fault), listing)[1]["out"]

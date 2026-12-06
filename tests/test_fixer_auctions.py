@@ -21,7 +21,7 @@ from facebook_scraper.db_instance import db
 from facebook_scraper.models import (AuctionSale, CarBrand, CarModel, Listing,
                                      ListingAnalysis, utcnow)
 from facebook_scraper.scrapers.auctions import ingest, last_bids, manheim, pickles
-from facebook_scraper.tests.test_fixers import Base, analysis
+from facebook_scraper.tests.test_fixers import PRICED, Base, analysis
 
 
 def lot(base, fb_id, title="2012 Toyota Camry", source="grays", **kw):
@@ -183,7 +183,7 @@ class Prompts(Base):
 
 
 class Job(Base):
-    def run_job(self, outcomes, env=None, est=None):
+    def run_job(self, outcomes, env=None, est=PRICED):
         calls = []
 
         def fake(prompt, photos, schema, **kw):
