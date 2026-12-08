@@ -31,6 +31,7 @@ from ..models import (SOURCE_FACEBOOK, CarModel, CategoryPlace, CategoryScanStat
                       Listing, PriceHistory, ScanState, SearchCategory,
                       SearchLocation, listing_categories, place_key, utcnow)
 from . import images, public_search
+from .bootstrap import SessionExpired
 from .gql_client import GraphQLError, search as gql_search
 from .parse import parse_search_payload
 
@@ -312,7 +313,7 @@ def _scan_term(term: str, location: SearchLocation, *, price_min: int | None = N
                radius_km: int | None = None,
                category_ids: list[str] | None = None,
                sold: bool = False, pages: int | None = None,
-               public: bool | None = None) -> tuple[int, int]:
+               public: bool | None = None, fallback: bool = True) -> tuple[int, int]:
     """Page through one search term at one location.
 
     Takes the price bounds directly rather than a CarModel, because both axes
@@ -331,12 +332,15 @@ def _scan_term(term: str, location: SearchLocation, *, price_min: int | None = N
 
     ``public`` searches logged out (scrapers.public_search): the first page
     only, from the anchors Facebook has a public city page for. ``None`` (the
-    default) means logged out exactly while health's fb_search_throttled alert
-    is up, i.e. while the account's own search is blocked.
+    default) means logged out exactly while health's fb_search_throttled or
+    fb_session_expired alert is up: the account's search is blocked, or its
+    login is dead. A logged-in search that finds the login dead raises that
+    alert and, with ``fallback`` (the default), repeats this term logged out,
+    so the run carries on instead of failing.
     """
+    from .. import health
     if public is None:
-        from .. import health
-        public = health.search_throttled()
+        public = health.search_throttled() or health.session_dead()
     # Towns this local category already knows, keyed for comparison, so a page
     # of 24 listings costs no queries to learn from.
     known_places = ({place_key(p.label): p for p in category.places}
@@ -369,6 +373,18 @@ def _scan_term(term: str, location: SearchLocation, *, price_min: int | None = N
         except GraphQLError as exc:
             logger.warning("Search failed for %r (%s) @ %s (page %d): %s",
                            term, label, location.name, page, exc)
+            break
+        except SessionExpired as exc:
+            health.session_failed(str(exc))
+            if not fallback:
+                raise
+            logger.warning("Facebook login is dead (%s); searching logged out from now on",
+                           str(exc)[:160])
+            if page == 1:
+                return _scan_term_public(term, location, price_min=price_min,
+                                         price_max=price_max, label=label, category=category,
+                                         radius_km=radius_km, sold=sold,
+                                         known_places=known_places)
             break
 
         listings, page_info = parse_search_payload(payload)
@@ -698,16 +714,27 @@ def sweep_rotation(allowance: float) -> dict:
             "spent": _requests - start}
 
 
+# What a logged-in probe searches for: common enough that an empty page means
+# search is blocked, not that nobody is selling. (The stalest pair it used to
+# take could be an R33 near Kalgoorlie, empty on any day, which kept a block
+# that had lifted looking like it hadn't.)
+PROBE_TERM = "toyota"
+
+
+def _probe_location() -> SearchLocation | None:
+    locations = SearchLocation.query.all()
+    return next((l for l in locations if "brisbane" in (l.name or "").lower()),
+                locations[0] if locations else None)
+
+
 def _probe() -> int:
-    """One page of the stalest model pair: does search answer at all?"""
-    pairs = select_pairs(1)
-    if not pairs:
+    """One logged-in page of a common search: does search answer at all?
+    Raises SessionExpired if the login is dead."""
+    location = _probe_location()
+    if location is None:
         return 0
-    model, location = pairs[0]
-    term = model.search_terms[0] if model.search_terms else model.display_name
-    seen, _ = _scan_term(term, location, price_min=model.min_price,
-                         price_max=model.max_price, label=f"probe/{model.display_name}",
-                         pages=1, public=False)
+    seen, _ = _scan_term(PROBE_TERM, location, label="probe", pages=1, public=False,
+                         fallback=False)
     return seen
 
 
@@ -769,10 +796,28 @@ def main() -> dict:
                     allowance, rate)
         return done({**empty, "models": empty, "categories": empty, "budget": True})
 
+    if health.session_dead() and health.should_retry_login():
+        try:
+            probe_seen = _probe()
+        except SessionExpired as exc:
+            logger.warning("Facebook login still dead (%s); sweeping logged out",
+                           str(exc)[:160])
+        else:
+            if probe_seen:
+                logger.info("Logged-in probe saw %d listings: the Facebook login works "
+                            "again", probe_seen)
+                health.session_recovered()
+
     throttled = False
-    if health.search_throttled():
-        probe_seen = _probe()
-        if not probe_seen:
+    if health.search_throttled() and not health.session_dead():
+        try:
+            probe_seen = _probe()
+        except SessionExpired as exc:        # the login died too: logged out below
+            logger.warning("Facebook login is dead (%s); sweeping logged out", str(exc)[:160])
+            probe_seen = None
+        if probe_seen is None:
+            pass
+        elif not probe_seen:
             # _scan_term goes logged out while the alert is up, so the rotation
             # below still finds listings (first pages, big-city anchors).
             throttled = True
@@ -793,6 +838,8 @@ def main() -> dict:
         categories = sweep_categories()
 
     flag = {"throttled": True} if throttled else {}
+    if health.session_dead():
+        flag["logged_out"] = True
     if not models["pairs"] and not categories["pairs"]:
         logger.warning("Nothing to sweep — check that models, categories and "
                        "locations are enabled.")

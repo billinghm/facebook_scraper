@@ -559,10 +559,15 @@ automatically at the start of every report).
 
 `instance/alerts.json` lists what is wrong right now (removed when it resolves):
 `claude_usage_limit`, `claude_logged_out`, `claude_overloaded` (above);
-`fb_session_expired` (credential capture failed, or two runs in a row swept 10+
-searches and saw nothing while listing pages also failed: copy a fresh
-`storage_state.json` + `gql_session.json` from a machine where `init_session.py`
-was run, or use `import_cookies.py`); `fb_search_throttled` (20 searches in a row saw
+`fb_session_expired` (the login is dead: a logged-in search hit a login or
+checkpoint redirect or a logged-out page, credential capture failed, or 20
+searches in a row saw nothing while listing pages also failed. The run does NOT
+fail: from that search on, every search runs LOGGED OUT as below, and a run
+retries the login when `storage_state.json` has changed or every 6 hours,
+clearing the alert when a logged-in probe for "toyota" in Brisbane sees listings.
+To fix: log in to the account in a browser and clear any checkpoint, then run
+`init_session.py` and copy `storage_state.json` to the server, or use
+`import_cookies.py`); `fb_search_throttled` (20 searches in a row saw
 nothing while listing pages still loaded: Facebook is blocking search for the
 account. While it is up every search runs LOGGED OUT instead
 (`scrapers/public_search.py`: no cookies, first page of 24 only, location by

@@ -858,3 +858,12 @@ class PoolCache(unittest.TestCase):
             pricing._pool_bundle(); pricing._pool_bundle()    # outside a run: no cache
             self.assertEqual(len(calls), 4)
 
+
+class CompsLoggedOut(unittest.TestCase):
+    def test_comps_searches_go_logged_out_unless_asked(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("COMPS_LOGGED_IN", None)
+            self.assertIs(pricing.comps_public(), True)
+            os.environ["COMPS_LOGGED_IN"] = "1"
+            self.assertIsNone(pricing.comps_public())      # logged in unless blocked
+
