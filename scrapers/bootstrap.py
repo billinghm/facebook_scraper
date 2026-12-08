@@ -105,6 +105,12 @@ def _parse_form_body(post_data: str) -> dict:
     return {k: v[0] for k, v in urllib.parse.parse_qs(post_data, keep_blank_values=True).items()}
 
 
+class SessionExpired(RuntimeError):
+    """The saved login no longer works: no cookies, a login or checkpoint
+    redirect, or a logged-out page. Search falls back to logging out
+    (scrapers.search) rather than failing the run."""
+
+
 def capture(headless: bool = True) -> dict:
     """Drive a browser through one search and record the request it makes.
 
@@ -120,7 +126,7 @@ def capture(headless: bool = True) -> dict:
         ) from exc
 
     if not has_storage_state():
-        raise RuntimeError(
+        raise SessionExpired(
             f"No saved Facebook session at {STORAGE_STATE_PATH}. "
             "Run `python init_session.py` first and log in by hand."
         )
@@ -192,7 +198,7 @@ def capture(headless: bool = True) -> dict:
 
             if "login" in page.url or "checkpoint" in page.url:
                 browser.close()
-                raise RuntimeError(
+                raise SessionExpired(
                     f"Facebook redirected to {page.url} — the saved session has expired. "
                     "Re-run `python init_session.py`."
                 )
@@ -205,7 +211,7 @@ def capture(headless: bool = True) -> dict:
             # API when the real answer is that the session died.
             if _looks_logged_out(page):
                 browser.close()
-                raise RuntimeError(
+                raise SessionExpired(
                     f"Facebook served a logged-out page ({page.url}). The saved session "
                     "has expired — cookie expiry dates are not a reliable guide, since "
                     "Facebook invalidates server-side. Re-run `python init_session.py` "

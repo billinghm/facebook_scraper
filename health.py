@@ -6,6 +6,7 @@ The Claude CLI pause raises its own alerts, in analysis/claude_pause.py.
 """
 from __future__ import annotations
 
+import os
 from datetime import datetime, timedelta, timezone
 
 from . import alerts
@@ -35,6 +36,56 @@ THROTTLE_FIX = ("Facebook is still logged in (listing pages load) but returns no
                 "copy instance/storage_state.json and instance/gql_session.json to the "
                 "server. Lowering FB_SWEEP_BUDGET / FB_CATEGORY_BUDGET makes a repeat "
                 "less likely.")
+
+
+# While the login is dead, how often a run tries it again (a fresh login file
+# is tried at once). Every half hour would keep showing Facebook dead cookies.
+LOGIN_RETRY_HOURS = 6
+
+
+def session_dead() -> bool:
+    """True while the fb_session_expired alert is up: search runs logged out."""
+    try:
+        return any(a.get("key") == SESSION_KEY for a in alerts.active())
+    except Exception:
+        return False
+
+
+def session_failed(reason: str) -> None:
+    """A logged-in search found the login dead (expired, checkpoint). Search
+    carries on logged out; the alert says what to do."""
+    try:
+        _raise_session(f"Logged-in search failed, so search is running logged out "
+                       f"(first page only): {reason[:300]}")
+    except Exception as exc:
+        logger.warning("session alert failed: %s", exc)
+
+
+def session_recovered() -> None:
+    alerts.clear_alert(SESSION_KEY)
+    alerts.reset_counter("fb_empty_runs")
+
+
+def should_retry_login(now: datetime | None = None) -> bool:
+    """Whether this run should try the dead login again: at once when the
+    login file has changed since the last try (a fresh init_session.py copy),
+    else every LOGIN_RETRY_HOURS. Records the try."""
+    from .scrapers.session import STORAGE_STATE_PATH
+    now = now or datetime.now(timezone.utc).replace(tzinfo=None)
+    try:
+        mtime = os.path.getmtime(STORAGE_STATE_PATH)
+    except OSError:
+        mtime = None
+
+    def mutate(state):
+        last = state.get("login_retry") or {}
+        at = last.get("at")
+        due = (mtime is not None and mtime != last.get("mtime")) or at is None or (
+            now - datetime.fromisoformat(at) >= timedelta(hours=LOGIN_RETRY_HOURS))
+        if due:
+            state["login_retry"] = {"at": now.isoformat(), "mtime": mtime}
+        return due
+    return bool(alerts._update_state(mutate))
 
 
 def search_throttled() -> bool:
@@ -72,9 +123,9 @@ def check_session(steps: dict) -> None:
         search = steps.get("search")
         if not isinstance(search, dict):
             return
-        if search.get("throttled"):
-            # A run that swept logged out while the account is blocked: what it
-            # saw says nothing about the account. The logged-in probe decides.
+        if search.get("throttled") or search.get("logged_out"):
+            # A run that swept logged out (account blocked, or login dead):
+            # what it saw says nothing about the account. Its probe decides.
             return
         if (search.get("seen") or 0) > 0:
             alerts.reset_counter("fb_empty_runs")

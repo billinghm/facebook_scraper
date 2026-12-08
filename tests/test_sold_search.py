@@ -247,6 +247,81 @@ class SoldSearch(unittest.TestCase):
         self.assertFalse(health.search_throttled())
 
 
+class DeadLogin(unittest.TestCase):
+    """A dead login (expired, checkpoint) falls back to searching logged out
+    instead of failing the run, and is retried now and then."""
+
+    def setUp(self):                     # SoldSearch's fixtures, not its tests
+        SoldSearch.setUp(self)
+        alerts.clear_alert(health.SESSION_KEY)
+
+    def tearDown(self):
+        alerts.clear_alert(health.SESSION_KEY)
+        SoldSearch.tearDown(self)
+
+    def test_a_dead_login_repeats_the_term_logged_out_and_stays_logged_out(self):
+        dead = search.SessionExpired("Facebook redirected to /checkpoint/123")
+        with mock.patch.object(search, "gql_search", side_effect=dead) as gql,                 mock.patch.object(search, "_scan_term_public", return_value=(24, 3)) as public:
+            self.assertEqual(search._scan_term("subaru impreza", self.brisbane), (24, 3))
+            self.assertTrue(health.session_dead())
+            self.assertIn("checkpoint", alerts.active()[0]["detail"])
+            # The rest of the run goes straight to logged out: no more login tries.
+            search._scan_term("subaru impreza", self.sydney)
+        self.assertEqual(gql.call_count, 1)
+        self.assertEqual(public.call_count, 2)
+
+    def test_the_probe_does_not_fall_back(self):
+        dead = search.SessionExpired("logged-out page")
+        with mock.patch.object(search, "gql_search", side_effect=dead),                 mock.patch.object(search, "_scan_term_public") as public:
+            with self.assertRaises(search.SessionExpired):
+                search._probe()
+        public.assert_not_called()
+
+    def run_main(self, probe):
+        busy = {"pairs": 3, "seen": 40, "new": 2}
+        none = {"pairs": 0, "seen": 0, "new": 0}
+        rotated = {**busy, "models": busy, "categories": none, "spent": 3}
+        with mock.patch.object(search, "_probe", **probe) as p,                 mock.patch.object(search, "sweep_rotation", return_value=rotated),                 mock.patch.object(search, "deactivate_stale"):
+            return search.main(), p
+
+    def test_a_logged_out_run_is_flagged_and_does_not_clear_the_alert(self):
+        health.session_failed("checkpoint")
+        with mock.patch.object(health, "should_retry_login", return_value=False):
+            out, probe = self.run_main({"return_value": 24})
+        probe.assert_not_called()                        # not due: no login try
+        self.assertTrue(out["logged_out"])
+        self.assertEqual(out["seen"], 40)
+        health.check_session({"search": out})
+        self.assertTrue(health.session_dead())
+
+    def test_a_due_retry_that_works_resumes_logged_in(self):
+        health.session_failed("checkpoint")
+        with mock.patch.object(health, "should_retry_login", return_value=True):
+            out, probe = self.run_main({"return_value": 24})
+        probe.assert_called_once()
+        self.assertFalse(health.session_dead())
+        self.assertNotIn("logged_out", out)
+
+    def test_a_due_retry_that_fails_stays_logged_out(self):
+        health.session_failed("checkpoint")
+        with mock.patch.object(health, "should_retry_login", return_value=True):
+            out, _ = self.run_main({"side_effect": search.SessionExpired("still dead")})
+        self.assertTrue(health.session_dead())
+        self.assertTrue(out["logged_out"])
+
+    def test_the_login_is_retried_on_a_new_login_file_or_every_six_hours(self):
+        login = os.path.join(self.tmp, "storage_state.json")
+        open(login, "w").close()
+        now = utcnow()
+        with mock.patch("facebook_scraper.scrapers.session.STORAGE_STATE_PATH", login):
+            self.assertTrue(health.should_retry_login(now))
+            self.assertFalse(health.should_retry_login(now + timedelta(hours=1)))
+            self.assertTrue(health.should_retry_login(now + timedelta(hours=6)))
+            os.utime(login, (1, 1))                      # a fresh copy from init_session.py
+            self.assertTrue(health.should_retry_login(now + timedelta(hours=6, minutes=30)))
+            self.assertFalse(health.should_retry_login(now + timedelta(hours=7)))
+
+
 class DailyAllowance(unittest.TestCase):
     """The token bucket and the combined rotation that spends it."""
 

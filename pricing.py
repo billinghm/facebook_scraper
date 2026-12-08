@@ -162,6 +162,16 @@ def comps_research_days() -> int:
     return _env_int("COMPS_RESEARCH_DAYS", 14)
 
 
+def comps_public() -> bool | None:
+    """Comparables and sold searches run LOGGED OUT (first page of 24) unless
+    COMPS_LOGGED_IN is on. Pricing needs prices, not every page, and these
+    searches were most of the account's search volume (up to 20 a report,
+    four reports a day) when Facebook blocked and then checkpointed it.
+    None (logged in unless the account is blocked) when COMPS_LOGGED_IN=1."""
+    on = os.environ.get("COMPS_LOGGED_IN", "0").strip().lower() in ("1", "true", "yes", "on")
+    return None if on else True
+
+
 def comps_max_searches_per_run() -> int:
     """Searches one process may make, however many cars it prices."""
     return _env_int("COMPS_MAX_SEARCHES_PER_RUN", 20)
@@ -1545,7 +1555,7 @@ def ensure_comps(make, model, year=None, *, state="QLD", max_pages: int | None =
         with _page_limit(pages):
             seen, new = fb_search._scan_term(
                 term, anchor, radius_km=COMPS_RADIUS_KM, label=f"comps/{term}",
-                category_ids=None)
+                category_ids=None, public=comps_public())
     except Exception as exc:
         db.session.rollback()
         logger.exception("Comparables search failed for %r", term)
@@ -1606,7 +1616,8 @@ def ensure_sold_comps(make, model, *, now: datetime | None = None) -> dict:
     try:
         seen, new = fb_search._scan_term(term, anchor, radius_km=COMPS_RADIUS_KM,
                                          label=f"comps-sold/{term}", category_ids=None,
-                                         sold=True, pages=comps_sold_pages())
+                                         sold=True, pages=comps_sold_pages(),
+                                         public=comps_public())
     except Exception as exc:
         db.session.rollback()
         logger.exception("Sold comparables search failed for %r", term)
