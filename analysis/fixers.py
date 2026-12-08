@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import html as _html
 import json
+import contextlib
 import os
 import re
 from datetime import datetime, timedelta
@@ -624,15 +625,22 @@ def get_comps(listing: Listing) -> dict | None:
         # as comparables, so eight 2018 Jazzes would read as "enough" and skip
         # the search — leaving a 2009 Jazz with nothing to be priced against.
         pricing.ensure_comps(make, model, listing.year, state=STATE)
-        # What cars like this actually sold for (Facebook's Sold filter), so
-        # the estimate's sold proxy has more than item-page rechecks to go on.
-        # Its failure costs only the sold data, never the estimate.
-        try:
-            pricing.ensure_sold_comps(make, model)
-        except Exception:
-            logger.exception("Sold comparables search failed for %s", listing.fb_id)
         est = pricing.estimate_resale(make, model, listing.year, listing.odometer_km,
                                       state=STATE, exclude_fb_id=listing.fb_id)
+        if not est or not est.get("n") or est.get("confidence") == "none":
+            return None              # not analysed, so no sold search either
+        # What cars like this actually sold for (Facebook's Sold filter), so
+        # the estimate's sold proxy has more than item-page rechecks to go on.
+        # Only for a car that will be analysed: each search takes a minute or
+        # two. Its failure costs only the sold data, never the estimate.
+        try:
+            sold = pricing.ensure_sold_comps(make, model)
+        except Exception:
+            logger.exception("Sold comparables search failed for %s", listing.fb_id)
+            sold = None
+        if (sold or {}).get("new"):
+            est = pricing.estimate_resale(make, model, listing.year, listing.odometer_km,
+                                          state=STATE, exclude_fb_id=listing.fb_id) or est
     except Exception:
         logger.exception("Pricing lookup failed for %s", listing.fb_id)
         return None
@@ -1589,6 +1597,27 @@ def _log_failure(listing: Listing, row: ListingAnalysis, what: str) -> None:
 # may make, before giving up: each costs a pricing lookup (and maybe a search).
 NO_PRICES_FACTOR = 5
 
+# When this run stops starting analyses (set by main). systemd kills the report
+# at 2 hours (TimeoutStartSec) and a killed run emails nothing; the 07:00 MX-5
+# report also gives up after waiting an hour for the lock.
+_deadline: datetime | None = None
+
+
+def run_minutes() -> float:
+    """FIXER_RUN_MINUTES (75): after this many minutes the report starts no new
+    analysis and sends what it has. The rest wait for the next run."""
+    try:
+        return max(1.0, float(os.environ.get("FIXER_RUN_MINUTES", 75)))
+    except (TypeError, ValueError):
+        return 75.0
+
+
+def _out_of_time(stats: dict) -> bool:
+    if _deadline is not None and utcnow() >= _deadline:
+        stats["out_of_time"] = True
+        return True
+    return False
+
 
 def _analyse_facebook(candidates: list[Listing], stats: dict) -> bool:
     """Facebook prospects, best pre-score first: the first FIXER_MAX_PER_RUN on
@@ -1603,7 +1632,8 @@ def _analyse_facebook(candidates: list[Listing], stats: dict) -> bool:
     attempts_left = cap * 3
     for listing in candidates:
         done = stats["analysed"] + stats["errors"]
-        if done >= cap or attempts_left <= 0 or stats["no_prices"] >= cap * NO_PRICES_FACTOR:
+        if (done >= cap or attempts_left <= 0 or stats["no_prices"] >= cap * NO_PRICES_FACTOR
+                or _out_of_time(stats)):
             break
         # No real prices, no analysis: the resale would be the model's guess and
         # the car is never a prospect (fixer_rules.unpriced). It stays a
@@ -1655,7 +1685,7 @@ def _analyse_auctions(candidates: list[Listing], stats: dict) -> bool:
     a["cap"] = cap
     for listing in candidates:
         done = a["analysed"] + a["errors"]
-        if done >= cap:
+        if done >= cap or _out_of_time(stats):
             break
         # Comparables searched for just now can show a lot is out of reach that
         # the candidate filter had no data on: find out before paying for a call.
@@ -1713,6 +1743,7 @@ def main() -> dict:
         logger.info("Fixer report switched off: watch list only, +%d, %d emailed",
                     stats["watch_added"], stats["emailed_watch"])
         return stats
+    started = utcnow()
     stats["recheck"] = recheck_shortlist()
 
     # Paused (usage limit, logged out, overloaded): no CLI calls at all this
@@ -1720,17 +1751,29 @@ def main() -> dict:
     # CLI, so they run.
     paused = claude_pause.start_of_run(stats)
 
-    candidates = [] if paused else find_candidates()
-    stats["candidates"] = len(candidates)
-    stopped = paused or _analyse_facebook(candidates, stats)
+    global _deadline
+    _deadline = started + timedelta(minutes=run_minutes())
+    pricing = _load_pricing()
+    try:
+        # One comparables pool for the whole run, reloaded only after a search
+        # adds listings: loading it takes seconds and every car needs it.
+        with (pricing.cached_pool() if pricing is not None else contextlib.nullcontext()):
+            candidates = [] if paused else find_candidates()
+            stats["candidates"] = len(candidates)
+            stopped = paused or _analyse_facebook(candidates, stats)
 
-    auction_candidates = [] if stopped else find_auction_candidates()
-    stats["auction"]["candidates"] = len(auction_candidates)
-    if not stopped:
-        _analyse_auctions(auction_candidates, stats)
-        a = stats["auction"]
-        a["left_waiting"] = max(0, len(auction_candidates) - a["analysed"] - a["errors"]
-                                - a["skipped"])
+            auction_candidates = [] if stopped else find_auction_candidates()
+            stats["auction"]["candidates"] = len(auction_candidates)
+            if not stopped:
+                _analyse_auctions(auction_candidates, stats)
+                a = stats["auction"]
+                a["left_waiting"] = max(0, len(auction_candidates) - a["analysed"] - a["errors"]
+                                        - a["skipped"])
+    finally:
+        _deadline = None
+    if stats.get("out_of_time"):
+        logger.warning("Fixer report: stopped analysing after %.0f minutes; the rest wait "
+                       "for the next run", run_minutes())
 
     stats["watch_added"] = record_watch_lots()
 

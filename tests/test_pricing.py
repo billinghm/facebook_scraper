@@ -843,3 +843,18 @@ class Snapshots(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PoolCache(unittest.TestCase):
+    def test_one_load_per_run_until_a_search_adds_listings(self):
+        calls = []
+        with mock.patch.object(pricing, "load_pool", side_effect=lambda *a, **k: calls.append(1) or []),                 mock.patch.object(pricing, "home_places", return_value=frozenset()),                 mock.patch.object(pricing, "regional_factor", return_value={}):
+            with pricing.cached_pool():
+                pricing._pool_bundle(); pricing._pool_bundle()
+                self.assertEqual(len(calls), 1)
+                pricing.invalidate_pool()
+                pricing._pool_bundle()
+                self.assertEqual(len(calls), 2)
+            pricing._pool_bundle(); pricing._pool_bundle()    # outside a run: no cache
+            self.assertEqual(len(calls), 4)
+
