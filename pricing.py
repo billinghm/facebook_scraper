@@ -1136,6 +1136,41 @@ def sold_proxy(comps: list[Comp], fences: tuple[float, float] | None = None) -> 
             "unconfirmed": unconfirmed}
 
 
+# ── A run's pool cache ────────────────────────────────────────────────────────
+# Loading the pool reads and filters every recent listing: seconds each time.
+# A report prices dozens of cars in a row, and each pricing used to load it two
+# or three times. Inside ``with cached_pool():`` it is loaded once, and again
+# only after a comparables search has added listings (invalidate_pool).
+_pool_cache: dict | None = None
+
+
+@contextlib.contextmanager
+def cached_pool():
+    global _pool_cache
+    outer, _pool_cache = _pool_cache, {}
+    try:
+        yield
+    finally:
+        _pool_cache = outer
+
+
+def invalidate_pool() -> None:
+    if _pool_cache is not None:
+        _pool_cache.clear()
+
+
+def _pool_bundle():
+    """(pool, home places, regional factor), from the run's cache when there is one."""
+    if _pool_cache:
+        return _pool_cache["pool"], _pool_cache["home"], _pool_cache["regional"]
+    pool = load_pool()
+    home = home_places()
+    regional = regional_factor(pool, home)
+    if _pool_cache is not None:
+        _pool_cache.update(pool=pool, home=home, regional=regional)
+    return pool, home, regional
+
+
 def estimate_resale(make, model, year, odometer_km=None, *, state="QLD", exclude_fb_id=None) -> dict:
     """Market value of a CLEAN, RUNNING example of this car, from Facebook
     asking prices. Never raises; a failure comes back as confidence "none" with
@@ -1185,11 +1220,10 @@ def estimate_resale(make, model, year, odometer_km=None, *, state="QLD", exclude
         if not make_key or not model_key or year_i is None:
             return _empty(make_key, model_key, year_i,
                           method="cannot estimate: make, model and year are all required")
-        pool = load_pool()
-        home = home_places()
+        pool, home, regional = _pool_bundle()
         result, comps, fences = estimate_from_comps(
             pool, make_key, model_key, year_i, odometer_km, state=state,
-            exclude_fb_id=exclude_fb_id, home=home, regional=regional_factor(pool, home))
+            exclude_fb_id=exclude_fb_id, home=home, regional=regional)
         if "sold_proxy" not in result:
             result["sold_proxy"] = sold_proxy(comps, fences)
         return result
@@ -1428,7 +1462,7 @@ def _local_comps(make, model, make_key, model_key, year, state, now) -> tuple[in
         tiers = estimate_resale(make, model, year, state=state).get("tiers") or {}
         return tiers.get("home", 0) + tiers.get("state", 0), tiers.get("home", 0)
     home, st = home_places(), (state or "").upper()
-    tiers = [tier_of(c, home, st) for c in _match(load_pool(now), make_key, model_key)]
+    tiers = [tier_of(c, home, st) for c in _match(_pool_bundle()[0], make_key, model_key)]
     return tiers.count("home") + tiers.count("state"), tiers.count("home")
 
 
@@ -1524,6 +1558,8 @@ def ensure_comps(make, model, year=None, *, state="QLD", max_pages: int | None =
     db.session.add(CompSearch(make=make_key, model=model_key, term=term, searched_at=now,
                               found=seen, new=new, requests=requests))
     db.session.commit()
+    if new:
+        invalidate_pool()
     after = _local_comps(make, model, make_key, model_key, year, state, now)[0]
     logger.info("Comparables for %r: %d seen, %d new, %d request(s); n %d -> %d",
                 term, seen, new, requests, have, after)
@@ -1579,6 +1615,8 @@ def ensure_sold_comps(make, model, *, now: datetime | None = None) -> dict:
     db.session.add(CompSearch(make=make_key, model=model_key, term=term, searched_at=now,
                               found=seen, new=new, requests=requests, kind="sold"))
     db.session.commit()
+    if new:
+        invalidate_pool()
     logger.info("Sold comparables for %r: %d sold listing(s), %d new", term, seen, new)
     return {"searched": True, "term": term, "seen": seen, "new": new, "requests": requests}
 

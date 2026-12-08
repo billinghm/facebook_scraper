@@ -298,6 +298,18 @@ class Comps(Base):
         self.assertIn("Brisbane $7,500, national $6,900 (Brisbane 3 + QLD 4 (x0.96))", text)
         self.assertIn("Market price", html)
 
+    def test_no_sold_search_for_a_car_without_prices(self):
+        row = self.add("1")
+        pricing = self.pricing({"n": 0, "confidence": "none"})
+        with mock.patch.object(fixers, "_load_pricing", return_value=pricing):
+            self.assertIsNone(fixers.get_comps(row))
+        pricing.ensure_sold_comps.assert_not_called()
+        pricing = self.pricing(dict(self.EST))
+        pricing.ensure_sold_comps.return_value = {"searched": True, "new": 3}
+        with mock.patch.object(fixers, "_load_pricing", return_value=pricing):
+            self.assertIsNotNone(fixers.get_comps(row))
+        self.assertEqual(pricing.estimate_resale.call_count, 2)   # re-priced with the sold data
+
     def test_no_comps_demands_a_wide_range(self):
         row = self.add("1")
         for pricing in (None, self.pricing({"n": 0, "confidence": "none"}),
@@ -352,6 +364,26 @@ class Job(Base):
                                              "FIXER_OVERFLOW_MAX_PER_RUN": "0",
                                              "FIXER_AUCTION_OVERFLOW_MAX_PER_RUN": "0"}):
             return fixers.main(), calls
+
+    def test_out_of_time_stops_analysing_but_still_emails(self):
+        self.add("first", "2005 Toyota Camry", price_amount=2000.0)
+        self.add("second", "2006 Toyota Camry", price_amount=2000.0)
+        with mock.patch.dict(os.environ, {"FIXER_RUN_MINUTES": "1"}),                 mock.patch.object(fixers, "_out_of_time",
+                                  side_effect=[False, True, True, True, True]):
+            stats, calls = self.run_job([analysis(), analysis()])
+        self.assertEqual(len(calls), 1)                      # the second waits
+        self.assertEqual(stats["emailed_new"], 1)            # the first still goes out
+        self.assertIsNone(fixers._deadline)                  # cleared after the run
+
+    def test_the_deadline_is_counted_from_the_start(self):
+        stats = {}
+        fixers._deadline = fixers.utcnow() - timedelta(seconds=1)
+        try:
+            self.assertTrue(fixers._out_of_time(stats))
+        finally:
+            fixers._deadline = None
+        self.assertTrue(stats["out_of_time"])
+        self.assertFalse(fixers._out_of_time({}))            # no run, no deadline
 
     def test_a_car_with_no_real_prices_waits_unanalysed(self):
         self.add("unpriced", "2005 Toyota Camry", price_amount=2000.0)

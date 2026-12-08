@@ -592,6 +592,7 @@ not money, it is **usage against the weekly limit**, so the caps matter:
 | `FIXER_MAX_PHOTOS` | 10 | Photos per call. |
 | `FIXER_MAX_PRICE` | 6000 | Asking-price ceiling for fixer prospects. |
 | `FIXER_MIN_SCORE` | 55 | Marketplace cars and auction lots scoring below this are never emailed (the Skyline/MX-5 watch list is not scored). |
+| `FIXER_RUN_MINUTES` | 75 | After this many minutes the fixer report starts no new analysis and emails what it has; the rest wait for the next run. systemd kills the report at 2 hours (a killed run emails nothing), and the 07:00 MX-5 report gives up after waiting an hour for the lock. |
 | `FIXER_HALF_RATE` | 200 | The score (`analysis/fixer_rules.py`) is mostly cautious profit per hour of work, selling included: 75 × rate ÷ (rate + this), so this $/hour earns half the 75 points and a better rate always ranks higher. |
 | `FIXER_REGO_COST_LOW` / `FIXER_REGO_COST_HIGH` | 450 / 550 | 6 months' QLD registration with CTP (what a car is usually sold with), added to the repair costs of an unregistered car (the ad or the analysis says so; an auction lot unless it says it has rego), because the resale comparables are registered cars. |
 | `FIXER_OTHER_BRAND_PENALTY` | 20 | Points off a car that isn't Japanese or a BMW from 2009 on. A penalty, not a filter: a big enough deal still gets through. |
