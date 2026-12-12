@@ -297,6 +297,10 @@ def search(*, query: str, latitude: float, longitude: float, radius_km: int,
     so a genuine Facebook outage fails the step instead of spawning browsers in
     a loop.
     """
+    from ..login_mode import logged_out_only
+    if logged_out_only():
+        # Backstop: every caller should already have searched logged out.
+        raise GraphQLError("Logged-out-only mode is on: no logged-in search.")
     session = load_gql_session()
     if session is None:
         if not allow_bootstrap:

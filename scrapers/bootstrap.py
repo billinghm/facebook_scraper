@@ -117,6 +117,10 @@ def capture(headless: bool = True) -> dict:
     Returns the session dict (also persisted). Raises RuntimeError with an
     actionable message on any failure — callers surface it rather than retrying.
     """
+    from ..login_mode import LoggedOutOnly, logged_out_only
+    if logged_out_only():
+        raise LoggedOutOnly("Logged-out-only mode is on: the Facebook login is not used "
+                            "(turn it off to capture credentials).")
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
