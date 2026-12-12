@@ -86,6 +86,9 @@ def _throttle() -> None:
 
 
 def _cookies() -> dict:
+    from ..login_mode import logged_out_only
+    if logged_out_only():
+        return {}       # item pages carry the same data logged out
     session = load_gql_session()
     return (session or {}).get("cookies") or {}
 

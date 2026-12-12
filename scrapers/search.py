@@ -339,7 +339,10 @@ def _scan_term(term: str, location: SearchLocation, *, price_min: int | None = N
     so the run carries on instead of failing.
     """
     from .. import health
-    if public is None:
+    from ..login_mode import logged_out_only
+    if logged_out_only():
+        public = True
+    elif public is None:
         public = health.search_throttled() or health.session_dead()
     # Towns this local category already knows, keyed for comparison, so a page
     # of 24 listings costs no queries to learn from.
@@ -796,7 +799,19 @@ def main() -> dict:
                     allowance, rate)
         return done({**empty, "models": empty, "categories": empty, "budget": True})
 
-    if health.session_dead() and health.should_retry_login():
+    from ..login_mode import logged_out_only
+    logged_out = logged_out_only()
+    if logged_out:
+        # The account isn't used, so alerts about it don't apply: no probe,
+        # no login retry, and every search below runs logged out.
+        from .. import alerts
+        alerts.clear_alert(health.SESSION_KEY)
+        alerts.clear_alert(health.THROTTLE_KEY)
+        alerts.reset_counter("fb_empty_runs")
+        alerts.reset_counter("fb_search_empty_runs")
+        logger.info("Logged-out-only mode: sweeping without the Facebook login")
+
+    if not logged_out and health.session_dead() and health.should_retry_login():
         try:
             probe_seen = _probe()
         except SessionExpired as exc:
@@ -809,7 +824,7 @@ def main() -> dict:
                 health.session_recovered()
 
     throttled = False
-    if health.search_throttled() and not health.session_dead():
+    if not logged_out and health.search_throttled() and not health.session_dead():
         try:
             probe_seen = _probe()
         except SessionExpired as exc:        # the login died too: logged out below
@@ -838,7 +853,7 @@ def main() -> dict:
         categories = sweep_categories()
 
     flag = {"throttled": True} if throttled else {}
-    if health.session_dead():
+    if logged_out or health.session_dead():
         flag["logged_out"] = True
     if not models["pairs"] and not categories["pairs"]:
         logger.warning("Nothing to sweep — check that models, categories and "
