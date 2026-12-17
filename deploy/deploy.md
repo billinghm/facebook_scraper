@@ -357,14 +357,16 @@ hold tens of MB after a large delete — reclaim it with:
 sqlite3 instance/marketplace.db "PRAGMA wal_checkpoint(TRUNCATE); VACUUM;"
 ```
 
+The photos can live on a bigger drive: move the folder there with no scrape
+running and leave a link called `static/listing_photos` in its place. While that
+drive isn't mounted, photos don't show and new ones aren't saved.
+
 ---
 
 ## Notes
 
 - **Use a dedicated Facebook account.** Scraping Marketplace breaches
   Facebook's terms; the realistic consequence is the account being restricted.
-- **nginx serves the images** on nexus, not Flask — `static/listing_photos/` is
-  under the blueprint's static folder for exactly that reason.
 - **Don't double-schedule.** Scraping lives only in this timer and the dashboard
   button. Any leftover cron entry would fight the same lock.
 - **`instance/` and `static/listing_photos/` are gitignored**, so a `git pull`

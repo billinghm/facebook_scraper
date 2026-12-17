@@ -227,7 +227,8 @@ storage_state.json
 gql_session.json
 
 # Downloaded listing images (regenerable, and large).
-static/listing_photos/
+# No slash at the end: it may be a link to a bigger drive.
+static/listing_photos
 
 logs/
 .claude/
