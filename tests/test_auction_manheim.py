@@ -190,17 +190,55 @@ class FetchTests(unittest.TestCase):
         self.assertFalse(any("NEE1226" in u for u in session.urls))   # TAS depot
         self.assertTrue(any("TCC0071" in u for u in session.urls))    # QLD depot
 
-    def test_max_pages_and_next_link(self):
-        lots, session, sleep = self.run_fetch(AuctionQuery(max_pages=2))
+    def test_a_sale_is_read_to_its_last_page_whatever_max_pages_says(self):
+        lots, session, sleep = self.run_fetch(AuctionQuery(max_pages=1))
         rep_urls = [u for u in session.urls if "REP054" in u]
         self.assertEqual(len(rep_urls), 2)       # page1 has rel=next, page2 doesn't
-        self.assertIn("rowsPerPage=120", rep_urls[0])
+        self.assertIn("rowsPerPage=100", rep_urls[0])
         self.assertIn("franchiseID=REP", rep_urls[0])
         self.assertGreater(sleep.call_count, 0)
         for call in sleep.call_args_list:
             self.assertTrue(2.0 <= call[0][0] <= 4.0)
-        _, session1, _ = self.run_fetch(AuctionQuery(max_pages=1))
-        self.assertEqual(len([u for u in session1.urls if "REP054" in u]), 1)
+
+    def test_an_empty_catalogue_or_lots_page_is_asked_for_again(self):
+        index, lots_page = _read("manheim_index.html"), _read("manheim_lots_damaged.html")
+        good, _, _ = self.run_fetch(AuctionQuery())
+        for hiccup in ("/damaged-vehicles/auction-catalogue", "/auctions/REP054/page1/P"):
+            routes, left = self.routes(), [1]
+            page = index if "catalogue" in hiccup else lots_page
+
+            class Flaky(FakeResponse):
+                @property
+                def text(self):
+                    if left:
+                        left.pop()
+                        return "<html><title>Manheim</title></html>"
+                    return page
+
+                @text.setter
+                def text(self, value):
+                    pass
+            routes[hiccup] = Flaky(text="")
+            lots, _, _ = self.run_fetch(AuctionQuery(), routes=routes)
+            self.assertEqual([l.source_id for l in lots], [l.source_id for l in good], hiccup)
+
+    def test_lots_that_stay_missing_are_reported(self):
+        routes = self.routes()
+        routes["/auctions/REP054/page1/P"] = FakeResponse(text="<html></html>")
+        with self.assertLogs("facebook_scraper", level="WARNING") as logs:
+            self.run_fetch(AuctionQuery(), routes=routes)
+        self.assertTrue(any("read 0 of the" in line and "REP054" in line for line in logs.output))
+
+    def test_one_run_reads_each_page_once_for_all_its_queries(self):
+        session = FakeSession(self.routes())
+        with mock.patch.object(manheim.time, "sleep"), mock.patch.object(manheim, "_site", None), \
+                mock.patch.object(manheim, "_new_session", return_value=session):
+            every = manheim.fetch(AuctionQuery())
+            first = [u for u in session.urls if "REP054" in u]
+            mazdas = manheim.fetch(AuctionQuery(make="Mazda"))
+        self.assertEqual([u for u in session.urls if "REP054" in u], first)
+        self.assertTrue(mazdas)
+        self.assertLess(len(mazdas), len(every))
 
     def test_duplicate_lots_collapsed(self):
         routes = self.routes()
@@ -216,7 +254,7 @@ class FetchTests(unittest.TestCase):
             lots, session, _ = self.run_fetch(AuctionQuery(max_pages=1))
         self.assertTrue(lots)
         self.assertTrue(any("/passenger-vehicles/auction-catalogue" in u for u in session.urls))
-        self.assertIn("passenger-vehicles section failed", logs.output[0])
+        self.assertTrue(any("passenger-vehicles section failed" in line for line in logs.output))
         # (Every catalogue down still raises: test_http_failure_raises.)
 
     def test_http_failure_raises(self):

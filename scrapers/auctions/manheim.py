@@ -6,13 +6,16 @@ Server-rendered HTML, no bot protection. Flow per fetch:
      current events (codes like ``REP054`` change every week, so they are
      discovered each time, never hard-coded).
   2. For each car event, GET ``/damaged-vehicles/auctions/{EVENT}/page{N}/P
-     ?franchiseID={FR}&rowsPerPage=120`` for N = 1..``query.max_pages`` (the
-     cap is per event), following the ``rel="next"`` link to know when to stop.
+     ?franchiseID={FR}&rowsPerPage=100`` until a page has no ``rel="next"`` link.
 
 Manheim's server-side make filter doesn't work, so make / model / state /
-max_price are applied client-side from each card. ``max_pages`` therefore bounds
-how much of each event is *seen*; callers wanting full coverage should leave it
-at 3+ (events are 10-300 lots, 120 per page).
+max_price are applied client-side from each card. Every event is therefore read
+to the end whatever ``query.max_pages`` says: stopping at 3 pages hid half the
+Queensland lots once sales grew to 600-800 (Dec 2026; the site gives at most 100
+a page). Every query needs the same pages, so a run reads each of them once.
+
+Now and then the site serves a page without its sales or lots. A page that
+should have some is asked for again before it is believed.
 
 The non-damaged catalogue (``/passenger-vehicles/...``: dealer simulcast,
 fleet, government and BidNow sales) uses the identical card markup and is
@@ -56,7 +59,10 @@ def sections_from_env() -> tuple[str, ...]:
 
 
 SECTIONS = DEFAULT_SECTIONS               # kept for callers/tests that read it
-ROWS_PER_PAGE = 120
+ROWS_PER_PAGE = 100                       # the most the site gives
+MAX_PAGES = 30                            # per event: a ceiling, never the normal stop
+TRIES = 3
+REUSE_S = 30 * 60                         # how long one run's pages serve its other queries
 TIMEOUT = 60
 DELAY_RANGE = (2.0, 4.0)
 HEADERS = {
@@ -354,17 +360,45 @@ def _get(session, url: str) -> str:
     return resp.text
 
 
+class _Site:
+    """The catalogue as read so far in this run."""
+
+    def __init__(self, session):
+        self.session, self.at, self.pages, self.asked = session, time.monotonic(), {}, False
+
+    def page(self, url: str, parse, wanted: bool):
+        """parse(page html), read once. ``wanted``: an empty result is asked for again."""
+        if url in self.pages:
+            return self.pages[url]
+        for attempt in range(TRIES):
+            if self.asked:
+                time.sleep(random.uniform(*DELAY_RANGE))
+            self.asked = True
+            page_html = _get(self.session, url)
+            got = parse(page_html)
+            if got[0] or not wanted:
+                self.pages[url] = got
+                return got
+            title = re.search(r"<title>(.*?)</title>", page_html, re.S)
+            logger.info("manheim: nothing on %s (try %d, %d characters, %r)", url, attempt + 1,
+                        len(page_html), _text(title.group(1))[:60] if title else "")
+        return got
+
+
+_site: _Site | None = None
+
+
+def _shared_site() -> _Site:
+    global _site
+    if _site is None or time.monotonic() - _site.at > REUSE_S:
+        _site = _Site(_new_session())
+    return _site
+
+
 def fetch(query: AuctionQuery, session=None, sections: tuple[str, ...] | None = None) -> list[AuctionLot]:
-    session = session or _new_session()
+    site = _Site(session) if session else _shared_site()
     lots: list[AuctionLot] = []
     seen: set[str] = set()
-    first_request = True
-
-    def pause():
-        nonlocal first_request
-        if not first_request:
-            time.sleep(random.uniform(*DELAY_RANGE))
-        first_request = False
 
     # Each catalogue on its own: a broken or moved passenger catalogue must not
     # cost the damaged lots (or vice versa). The fetch fails only when EVERY
@@ -373,7 +407,7 @@ def fetch(query: AuctionQuery, session=None, sections: tuple[str, ...] | None = 
     picked = sections or sections_from_env()
     for section in picked:
         try:
-            _fetch_section(session, section, query, pause, lots, seen)
+            _fetch_section(site, section, query, lots, seen)
         except AuctionSourceError as exc:
             errors.append(exc)
             logger.warning("manheim: %s section failed: %s", section, exc)
@@ -382,13 +416,12 @@ def fetch(query: AuctionQuery, session=None, sections: tuple[str, ...] | None = 
     return lots
 
 
-def _fetch_section(session, section: str, query: AuctionQuery, pause, lots: list[AuctionLot],
+def _fetch_section(site: _Site, section: str, query: AuctionQuery, lots: list[AuctionLot],
                    seen: set[str]) -> None:
     """Every matching lot of one catalogue, appended to ``lots``. Raises
     AuctionSourceError when the catalogue can't be read."""
-    pause()
-    index_html = _get(session, f"{BASE}/{section}/auction-catalogue")
-    events = parse_events(index_html, section)
+    events, _ = site.page(f"{BASE}/{section}/auction-catalogue",
+                          lambda page: (parse_events(page, section), None), wanted=True)
     if not events:
         raise AuctionSourceError(f"manheim: no events found in {section} catalogue (layout changed?)")
     for event in events:
@@ -398,18 +431,25 @@ def _fetch_section(session, section: str, query: AuctionQuery, pause, lots: list
             continue
         if query.state and event["state"] and event["state"] != query.state.upper():
             continue
-        for page in range(1, max(1, query.max_pages) + 1):
-            pause()
+        read = 0
+
+        def parse(page_html, event=event):
+            found = parse_lots_page(page_html, section, event)
+            if not found and 'class="vehicle-item' in page_html:
+                raise AuctionSourceError("manheim: lot cards present but none parsed (layout changed?)")
+            return found, has_next_page(page_html)
+
+        for page in range(1, MAX_PAGES + 1):
             url = (f"{BASE}/{section}/auctions/{event['code']}/page{page}/P"
                    f"?franchiseID={event['franchise']}&rowsPerPage={ROWS_PER_PAGE}")
-            page_html = _get(session, url)
-            page_lots = parse_lots_page(page_html, section, event)
-            if not page_lots and 'class="vehicle-item' in page_html:
-                raise AuctionSourceError("manheim: lot cards present but none parsed (layout changed?)")
+            page_lots, more = site.page(url, parse, wanted=read < (event["count"] or 0))
+            read += len(page_lots)
             for lot in page_lots:
                 if lot.source_id in seen or not matches_query(lot, query):
                     continue
                 seen.add(lot.source_id)
                 lots.append(lot)
-            if not has_next_page(page_html):
+            if not more:
                 break
+        if read < 0.9 * (event["count"] or 0):
+            logger.warning("manheim: read %d of the %d lots in %s", read, event["count"], event["code"])

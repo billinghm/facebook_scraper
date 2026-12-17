@@ -278,7 +278,7 @@ table says so.
 | `FB_MATCH_THRESHOLD` | 90 | Auto-assign at or above this score. |
 | `FB_REVIEW_THRESHOLD` | 80 | Send to the review queue at or above this score. |
 | `FB_AUCTION_BUDGET` | 40 | Auction queries (source x model/category) fetched per run, stalest first. Set in `fb-auctions.service`. 0 disables. |
-| `FB_AUCTION_MAX_PAGES` | 3 | Result pages per auction query. |
+| `FB_AUCTION_MAX_PAGES` | 3 | Result pages per auction query. Manheim's sales are always read to the end. |
 | `FB_AUCTION_SOURCES` | all four | Comma list of auction sources to run (`pickles,manheim,grays,slattery`). Drops a blocking site without a code change. |
 | `FB_AUCTION_PHOTO_BUDGET` | 60 | Thumbnails downloaded per auction run, for classified lots only. |
 | `SLATTERY_SOLD_BUDGET` | 30 | Slattery lot pages fetched per run to record sold prices of ended lots (the `slattery_sold` step of the `auctions` job). 0 disables. |
