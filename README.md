@@ -154,6 +154,18 @@ rechecks the shortlist, analyses new prospects (repairs, resale anchored on real
 comparable listings from `pricing.py`, margin), scores them in code, and emails a
 ranked digest. Both run on systemd timers (`deploy/fb-report-*`).
 
+The morning email also rates R33 Skylines (`analysis/skyline_r33.py`). Each
+report can be switched off on the Reports page, with no restart
+(`report_toggles.py`).
+
+## When Facebook blocks the account
+
+A dead or blocked login doesn't stop the scraping: searches run logged out
+instead (first page of results only, from the big-city anchors), and the login is
+tried again when a new one arrives or every 6 hours. To never touch the account
+at all, set `FB_LOGGED_OUT_ONLY=1` or use the switch on the portal's Ops page
+(`login_mode.py`).
+
 ## Getting started
 
 ```bash
