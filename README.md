@@ -166,6 +166,12 @@ tried again when a new one arrives or every 6 hours. To never touch the account
 at all, set `FB_LOGGED_OUT_ONLY=1` or use the switch on the portal's Ops page
 (`login_mode.py`).
 
+Even with a working login, the scraper keeps it for one thing: the report
+refreshes' look past the first page of a search, a few times a day. The sweep and
+every listing page run logged out, nothing is sent to Facebook overnight, and
+requests are a random few seconds apart (`pacing.py`; deploy/deploy.md, "How
+Facebook sees it").
+
 ## Getting started
 
 ```bash

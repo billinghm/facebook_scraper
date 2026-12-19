@@ -62,7 +62,7 @@ installs them, so the repo copies are never edited.
 ## How it works
 
 ```
-fb-scrape.timer  ──fires every 25-35 min──▶  fb-scrape.service
+fb-scrape.timer  ──fires every 45-75 min──▶  fb-scrape.service
                                                     │
                                           tasks.py all
                                                     │
@@ -98,14 +98,38 @@ That's why there is nothing to keep in sync between the UI and the server.
 
 ### Why the interval is irregular
 
-`OnUnitInactiveSec=25min` + `RandomizedDelaySec=10min` gives a real gap of
-**25-35 minutes, measured from when the previous run finished**.
+`OnUnitInactiveSec=45min` + `RandomizedDelaySec=30min` gives a real gap of
+**45-75 minutes, measured from when the previous run finished**.
 
 - *From the finish, not the start* — a slow run (waiting on the lock, or a
   deliberate backfill) can never queue up behind itself.
 - *Jittered* — a perfectly regular request pattern is a poor look from a
   personal account, and it stops this firing in lockstep with the
   `ct-scrape-*` timers on the same box every half hour.
+
+### How Facebook sees it (`pacing.py`)
+
+- **Quiet hours**, 23:30 to 06:30 server time (`FB_QUIET_HOURS`): no request to
+  Facebook at all. Each edge moves by up to 20 minutes, differently every day.
+  Timer runs still fire and do the steps that don't touch Facebook. A run
+  started with *Scrape now* ignores the quiet hours.
+- **Random gaps** of 3 to 12 seconds between requests, searches and listing
+  pages alike (`FB_MIN_INTERVAL`, `FB_MAX_INTERVAL`).
+- **Logged out for nearly everything.** The sweep searches logged out (first
+  page of each search), and listing pages are always fetched logged out: they
+  carry the same data. The login is used only by the report refreshes, to look
+  past the first page of a search whose first page came back full and mostly
+  new, and only `FB_LOGGED_IN_PER_DAY` (15) times a day. Logged-out-only mode
+  (the Ops switch) stops even that.
+- **Removed listings.** Logged out, Facebook answers a removed listing's page by
+  redirecting to its login page. A listing redirected twice, at least 20 hours
+  apart, that no search has seen for 3 days, is marked gone. If a listing a
+  search saw in the last day is redirected too, Facebook is walling everything,
+  and nothing is marked gone for the rest of that run.
+- **Searches right before each report.** The MX-5 report (07:00, 14:00,
+  19:00) and the fixer report (07:30, 12:30, 18:30, plus 00:30 for auction lots
+  only) first search what they read, enrich what that found
+  (`FB_REPORT_FILL_BUDGET`), re-match, and only then judge and email.
 
 ### One writer, always
 
@@ -262,14 +286,21 @@ table says so.
 
 | Variable | Default | Effect |
 |---|---|---|
-| `FB_SEARCHES_PER_DAY` | 80 | **The main dial.** Facebook search requests (one per results page) per day, topped up evenly between runs; each run spends what has built up on the stalest pairs of both axes, so the whole grid still comes round, just spread out. Searching the whole grid every run (~3,000 searches a day) got the scraper's account blocked from search on 2026-12-03. 0 = the old per-run budgets below. |
+| `FB_SEARCHES_PER_DAY` | 40 | **The main dial.** The report refreshes search on top of it. Facebook search requests (one per results page) per day, topped up evenly between runs; each run spends what has built up on the stalest pairs of both axes, so the whole grid still comes round, just spread out. Searching the whole grid every run (~3,000 searches a day) got the scraper's account blocked from search on 2026-12-03. 0 = the old per-run budgets below. |
 | `FB_SEARCH_BURST` | 4 | Most searches that can build up (e.g. after the server was off). |
 | `FB_SWEEP_BUDGET` | 60 | Model pairs per run, only when `FB_SEARCHES_PER_DAY=0`. |
 | `FB_CATEGORY_BUDGET` | 24 | Category pairs per run, only when `FB_SEARCHES_PER_DAY=0`. 0 disables the category axis either way. |
-| `FB_DETAIL_BUDGET` | 40 | Listings enriched per run. One request each. |
-| `FB_RECHECK_BUDGET` | 20 | Classified listings whose item page is re-fetched per run: still for sale, current price. One request each. 0 disables. |
+| `FB_DETAIL_BUDGET` | 15 | Listings enriched per sweep. One request each. |
+| `FB_REPORT_FILL_BUDGET` | 40 | Listings enriched right before a report, after its searches. |
+| `FB_RECHECK_BUDGET` | 8 | Classified listings whose item page is re-fetched per run: still for sale, current price. One request each. 0 disables. |
+| `FB_RECHECK_MIN_AGE_HOURS` | 48 | A listing is rechecked only when neither a recheck nor a search has seen it for this long. |
 | `FB_CONFIRM_MAX_AGE_HOURS` | 2 | Right before the fixer or MX-5/R33 email, each Facebook listing in it not checked within this many hours has its item page fetched again; sold or gone ones are left out. 0 disables. |
-| `FB_MIN_INTERVAL` | 1.5 | Seconds between requests. |
+| `FB_MIN_INTERVAL` | 3 | Shortest random gap between Facebook requests, in seconds. |
+| `FB_MAX_INTERVAL` | 12 | Longest; default 4x the shortest. |
+| `FB_QUIET_HOURS` | 23:30-06:30 | No Facebook requests (server time). Empty = none. `FB_QUIET_JITTER_MIN` (20) moves each edge. |
+| `FB_SWEEP_LOGGED_IN` | 0 | 1 = the sweep searches with the login, probing while search is blocked, as it used to. |
+| `FB_DETAIL_LOGGED_IN` | 0 | 1 = listing pages are fetched with the login. |
+| `FB_LOGGED_IN_PER_DAY` | 15 | Logged-in searches a day, for the report refreshes' deeper pages. `FB_LOGGED_IN_BURST` (6) is the most that builds up; `FB_TOPUP_PAGES` (4) the most pages one takes. |
 | `FB_LOOKBACK_PAGES` | 0 | 0 = stop at the first page with nothing new. N forces N pages, for a backfill. |
 | `FB_MAX_PAGES` | 10 | Hard ceiling per search. |
 | `COMPS_SOLD_MAX_PER_RUN` | 5 | Sold searches per fixer report: for each make/model the report prices, Marketplace's Sold filter around Brisbane (300 km), so the estimate's sold proxy sees what cars like it actually sold for. Sold rows are stored sold and inactive. 0 disables. |
@@ -418,13 +449,15 @@ CLI**, and email the results. One exception: `report-mx5` first searches
 Facebook afresh for exactly what it reads (MX-5s around Brisbane, the MX-5 Parts
 category, Skylines from Brisbane, Sydney, Melbourne, Townsville and Cairns, and
 the Sold search for those model pairs when due), outside `FB_SEARCHES_PER_DAY`,
-then re-matches. About 18 searches plus pages; logged out (first pages only)
-while `fb_search_throttled` is up.
+then enriches what it found and re-matches; `report-fixers` does the same with
+the Fixer Cars terms (14 searches). Logged out, first pages, with a logged-in
+look deeper where a first page was full of new listings (see "How Facebook
+sees it").
 
 | Unit | Runs | Command | Per-run cap |
 |---|---|---|---|
-| `fb-report-mx5` | daily, ~07:00 | `tasks.py report-mx5` | `MX5_MAX_PER_RUN=40` (unit) |
-| `fb-report-fixers` | 00:30, 06:30, 12:30, 18:30 | `tasks.py report-fixers` | `FIXER_MAX_PER_RUN=30` (unit) |
+| `fb-report-mx5` | 07:00, 14:00, 19:00 | `tasks.py report-mx5` | `MX5_MAX_PER_RUN=40` (unit) |
+| `fb-report-fixers` | 00:30 (auction lots only), 07:30, 12:30, 18:30 | `tasks.py report-fixers` | `FIXER_MAX_PER_RUN=30` (unit) |
 
 `server_setup.sh` installs these too. By hand, the same way as the scrape units
 (enable the **timers**):

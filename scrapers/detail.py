@@ -14,8 +14,8 @@ from __future__ import annotations
 import json
 import os
 import re
-import time
 
+from .. import pacing
 from ..db_instance import db
 from ..logging_setup import logger
 from ..models import (SOURCE_FACEBOOK, Listing, ListingPhoto, PriceHistory,
@@ -46,13 +46,63 @@ def _env_int(name: str, default: int) -> int:
 
 
 def detail_budget() -> int:
-    return _env_int("FB_DETAIL_BUDGET", 40)
+    return _env_int("FB_DETAIL_BUDGET", 15)
+
+
+def report_fill_budget() -> int:
+    """Listings enriched right before a report, after its searches."""
+    return _env_int("FB_REPORT_FILL_BUDGET", 40)
 
 
 def recheck_budget() -> int:
     """Classified listings whose item page is re-fetched per run to confirm they
     are still for sale. 0 disables rechecks."""
-    return _env_int("FB_RECHECK_BUDGET", 20)
+    return _env_int("FB_RECHECK_BUDGET", 8)
+
+
+def recheck_min_age_hours() -> int:
+    """A listing is rechecked only once this long has passed since it was last
+    checked AND since a search last saw it (a search sighting is as good as a
+    check: the listing was live and its price came with it)."""
+    return _env_int("FB_RECHECK_MIN_AGE_HOURS", 48)
+
+
+# ── Removed listings ──────────────────────────────────────────────────────────
+# Logged out, Facebook doesn't say a removed listing is gone: it redirects the
+# item page to its login page. Live listings load fine logged out, so a login
+# redirect for a listing no search has seen for WALL_UNSEEN_DAYS, seen again at
+# least WALL_REPEAT_HOURS after the first one, is taken as gone. If a listing a
+# search saw in the last day is redirected too, Facebook is walling everything,
+# and nothing is marked gone for the rest of the process.
+WALL_UNSEEN_DAYS = 3
+WALL_REPEAT_HOURS = 20
+_walls_unreliable = False
+
+
+def _login_wall(fb_id: str) -> bool:
+    """A login redirect for this listing: returns whether it now counts as
+    gone. Records the first redirect; the caller commits."""
+    global _walls_unreliable
+    from datetime import timedelta
+    listing = db.session.get(Listing, str(fb_id))
+    if listing is None:
+        return False
+    now = utcnow()
+    if listing.last_seen_at is not None and listing.last_seen_at > now - timedelta(days=1):
+        if not _walls_unreliable:
+            logger.warning("Listing %s, seen by a search in the last day, redirected to the "
+                           "login page: not marking any listing gone this run", fb_id)
+        _walls_unreliable = True
+        return False
+    if _walls_unreliable:
+        return False
+    first = listing.login_wall_at
+    if first is None:
+        listing.login_wall_at = now
+        return False
+    unseen = (listing.last_seen_at is None
+              or listing.last_seen_at < now - timedelta(days=WALL_UNSEEN_DAYS))
+    return unseen and now - first >= timedelta(hours=WALL_REPEAT_HOURS)
 
 
 def confirm_max_age_hours() -> int:
@@ -66,29 +116,24 @@ def max_gallery() -> int:
 
 
 def min_interval() -> float:
-    try:
-        return float(os.environ.get("FB_MIN_INTERVAL", 1.5))
-    except (TypeError, ValueError):
-        return 1.5
+    return pacing.min_interval()
 
 ITEM_URL = "https://www.facebook.com/marketplace/item/{}/"
 _JSON_BLOB = re.compile(r'<script type="application/json"[^>]*>(.*?)</script>', re.S)
 
-_last_request_at = 0.0
-
 
 def _throttle() -> None:
-    global _last_request_at
-    wait = min_interval() - (time.monotonic() - _last_request_at)
-    if wait > 0:
-        time.sleep(wait)
-    _last_request_at = time.monotonic()
+    pacing.wait()
 
 
 def _cookies() -> dict:
+    """Item pages carry the same data logged out, so they are fetched without
+    the login unless FB_DETAIL_LOGGED_IN=1 (and never in logged-out-only mode):
+    the account then only ever searches."""
     from ..login_mode import logged_out_only
-    if logged_out_only():
-        return {}       # item pages carry the same data logged out
+    on = os.environ.get("FB_DETAIL_LOGGED_IN", "0").strip().lower() in ("1", "true", "yes", "on")
+    if logged_out_only() or not on:
+        return {}
     session = load_gql_session()
     return (session or {}).get("cookies") or {}
 
@@ -122,6 +167,9 @@ def fetch_detail(fb_id: str) -> tuple[dict | None, bool]:
     """
     if not str(fb_id).isdigit():
         return None, False
+    if pacing.quiet_now():
+        logger.debug("Quiet hours: not fetching %s", fb_id)
+        return None, False
     _throttle()
     try:
         resp = _http.get(ITEM_URL.format(fb_id), cookies=_cookies(),
@@ -135,6 +183,9 @@ def fetch_detail(fb_id: str) -> tuple[dict | None, bool]:
     if resp.status_code != 200:
         logger.debug("Detail fetch for %s returned HTTP %s", fb_id, resp.status_code)
         return None, False
+
+    if "/login" in str(getattr(resp, "url", "") or ""):
+        return None, _login_wall(fb_id)
 
     html = resp.text
     blobs = extract_json_blobs(html)
@@ -161,6 +212,7 @@ def fetch_detail(fb_id: str) -> tuple[dict | None, bool]:
 def apply_detail(listing: Listing, parsed: dict) -> None:
     """Write parsed detail onto the listing. Facebook's own attributes win over
     the guesses the search sweep made from the title."""
+    listing.login_wall_at = None          # the page loads: not removed
     for field in ("description", "posted_at", "year", "make", "model", "variant",
                   "body_style", "transmission", "fuel_type", "odometer_km",
                   "condition", "colour_ext", "colour_int", "drivetrain", "engine",
@@ -250,8 +302,10 @@ def ensure_gallery(listing: Listing) -> int:
     return downloaded
 
 
-def main() -> dict:
-    """Enrich the newest un-enriched listings, up to the budget."""
+def main(budget: int | None = None) -> dict:
+    """Enrich the newest un-enriched listings, up to the budget (FB_DETAIL_BUDGET,
+    or ``budget``)."""
+    budget = detail_budget() if budget is None else budget
     # Listings you care about first, newest within each group.
     #
     # The queue is dominated by junk the searches dragged in — 4,000 tyre and
@@ -283,13 +337,13 @@ def main() -> dict:
                .filter(Listing.detail_fetched_at.is_(None), Listing.is_active.is_(True),
                        Listing.source == SOURCE_FACEBOOK)
                .order_by(tier, Listing.first_seen_at.desc())
-               .limit(detail_budget()).all())
+               .limit(budget).all()) if budget > 0 and not pacing.quiet_now() else []
 
     stats = {"attempted": len(pending), "enriched": 0, "gone": 0, "missed": 0}
     if not pending:
         return stats
 
-    logger.info("Enriching %d listings (budget %d)", len(pending), detail_budget())
+    logger.info("Enriching %d listings (budget %d)", len(pending), budget)
     for listing in pending:
         parsed, gone = fetch_detail(listing.fb_id)
         if gone:
@@ -305,6 +359,13 @@ def main() -> dict:
 
     logger.info("Enrichment complete: %s", stats)
     return stats
+
+
+def report_fill() -> dict:
+    """Right before a report, after its searches: enrich what they found, up to
+    FB_REPORT_FILL_BUDGET, so the report judges listings with their
+    descriptions and specs. Same queue and order as :func:`main`."""
+    return main(budget=report_fill_budget())
 
 
 def confirm_live(listings) -> dict:
@@ -384,8 +445,10 @@ def recheck() -> dict:
     """
     budget = recheck_budget()
     stats = {"checked": 0, "live": 0, "gone": 0, "sold": 0, "price_changes": 0, "missed": 0}
-    if budget <= 0:
+    if budget <= 0 or pacing.quiet_now():
         return stats
+    from datetime import timedelta
+    cutoff = utcnow() - timedelta(hours=recheck_min_age_hours())
 
     in_category = (db.session.query(listing_categories.c.listing_id)
                    .filter(listing_categories.c.listing_id == Listing.fb_id)
@@ -394,6 +457,9 @@ def recheck() -> dict:
                .filter(Listing.is_active.is_(True), Listing.is_sold.is_(False),
                        Listing.source == SOURCE_FACEBOOK,
                        Listing.detail_fetched_at.isnot(None),
+                       db.func.coalesce(Listing.last_checked_at,
+                                        Listing.detail_fetched_at) <= cutoff,
+                       db.or_(Listing.last_seen_at.is_(None), Listing.last_seen_at <= cutoff),
                        db.or_(Listing.car_model_id.isnot(None), in_category))
                .order_by(db.func.coalesce(Listing.last_checked_at,
                                           Listing.detail_fetched_at).asc())

@@ -29,6 +29,7 @@ import os
 import re
 from datetime import datetime, timedelta
 
+from .. import pacing
 from ..db_instance import db
 from ..logging_setup import logger
 from ..matcher import is_placeholder_price
@@ -231,8 +232,9 @@ def auction_max_resale() -> int:
 
 
 def run_interval() -> timedelta:
-    """How often the fixer report runs (the timer: every 6 hours)."""
-    return timedelta(hours=max(1, _env_int("FIXER_RUN_INTERVAL_HOURS", 6)))
+    """The longest gap between fixer reports (the timer: 00:30, 07:30, 12:30,
+    18:30, so 7 hours)."""
+    return timedelta(hours=max(1, _env_int("FIXER_RUN_INTERVAL_HOURS", 7)))
 
 
 def auction_overflow_hard_max() -> int:
@@ -1417,7 +1419,7 @@ def _live_lot():
                    db.or_(Listing.auction_end.is_(None), Listing.auction_end > now))
 
 
-def notify_pending(watch_only: bool = False) -> dict:
+def notify_pending(watch_only: bool = False, facebook: bool = True) -> dict:
     """Email new prospects (Facebook and auction, ranked), new Skylines/MX-5s
     at auction, plus the earlier Facebook prospects still on the market.
 
@@ -1429,6 +1431,8 @@ def notify_pending(watch_only: bool = False) -> dict:
     seller shows a real price. Nor is a car or lot scoring under
     FIXER_MIN_SCORE, nor a lot past the resale or max-bid caps. ``watch_only``
     (the fixer report switched off): just the new Skylines/MX-5s at auction.
+    Without ``facebook`` (quiet hours) no Facebook car is sent or checked: they
+    stay queued for the next run.
     """
     def pending(kind):
         return (ListingAnalysis.query.join(Listing, Listing.fb_id == ListingAnalysis.listing_id)
@@ -1448,13 +1452,15 @@ def notify_pending(watch_only: bool = False) -> dict:
                  .order_by(Listing.auction_end.asc()).all())
     if watch_only:
         new, auction_new = [], []
+    if not facebook:
+        new = []
     # Check the Facebook cars are still for sale right before mailing them: one
     # can sell between being found and the end of a long analysis run.
     detail.confirm_live([r.listing for r in new])
     new = [r for r in new if detail.still_for_sale(r.listing)]
     if not (new or auction_new or watch_new):
         return {"new": 0, "auction": 0, "watch": 0, "emailed": False, "paths": {}, "error": None}
-    still = [] if watch_only else [
+    still = [] if (watch_only or not facebook) else [
         r for r in live.filter(ListingAnalysis.notified_at.isnot(None))
         .order_by(ListingAnalysis.score.desc()).all()
         if not has_fake_price(r.listing)][:STILL_AVAILABLE_SHOWN]
@@ -1722,6 +1728,23 @@ def _analyse_auctions(candidates: list[Listing], stats: dict) -> bool:
     return False
 
 
+def refresh_searches() -> dict:
+    """Before the report: search the Fixer Cars terms now, from the category's
+    own anchor, so the report judges listings found minutes ago rather than
+    whenever the rotation last reached them. Outside the sweep's daily
+    allowance; logged out, with a logged-in look deeper only where a first page
+    was full of new listings (search.refresh). Skipped while the fixer report is
+    switched off. Called by runner.py as the 'fixers_refresh' step."""
+    from .. import report_toggles
+    from ..scrapers import search as fb_search
+    cat = _fixer_category()
+    if not report_toggles.enabled("fixers") or cat is None or not cat.enabled:
+        return {"pairs": 0, "seen": 0, "new": 0}
+    anchors = fb_search._category_locations(cat, [])
+    triples = [(cat, term, anchor) for anchor in anchors for term in cat.searchable_terms]
+    return fb_search.refresh([], triples)
+
+
 def main() -> dict:
     """One report run. Called by runner.py as the 'fixers_report' step, so it
     holds the scrape lock for every Facebook request it makes."""
@@ -1744,7 +1767,13 @@ def main() -> dict:
                     stats["watch_added"], stats["emailed_watch"])
         return stats
     started = utcnow()
-    stats["recheck"] = recheck_shortlist()
+    # Quiet hours (pacing.py): no Facebook request, so this run does auction
+    # lots only; Facebook prospects wait for the next run.
+    facebook = not pacing.quiet_now()
+    stats["recheck"] = (recheck_shortlist() if facebook
+                        else {"checked": 0, "gone": 0, "sold": 0, "price_changes": 0})
+    if not facebook:
+        stats["quiet"] = True
 
     # Paused (usage limit, logged out, overloaded): no CLI calls at all this
     # run, but the recheck above, the watch list and the digest below need no
@@ -1758,7 +1787,7 @@ def main() -> dict:
         # One comparables pool for the whole run, reloaded only after a search
         # adds listings: loading it takes seconds and every car needs it.
         with (pricing.cached_pool() if pricing is not None else contextlib.nullcontext()):
-            candidates = [] if paused else find_candidates()
+            candidates = [] if (paused or not facebook) else find_candidates()
             stats["candidates"] = len(candidates)
             stopped = paused or _analyse_facebook(candidates, stats)
 
@@ -1777,7 +1806,7 @@ def main() -> dict:
 
     stats["watch_added"] = record_watch_lots()
 
-    mail = notify_pending()
+    mail = notify_pending(facebook=facebook)
     stats["emailed_new"] = mail["new"] if mail["emailed"] else 0
     stats["emailed_auction"] = mail.get("auction", 0) if mail["emailed"] else 0
     stats["emailed_watch"] = mail.get("watch", 0) if mail["emailed"] else 0

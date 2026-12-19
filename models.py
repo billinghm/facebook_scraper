@@ -109,6 +109,7 @@ _ADDED_COLUMNS = [
     ("listing", "fb_category_id", "VARCHAR"),
     ("listing", "price_is_placeholder", "BOOLEAN DEFAULT 0"),
     ("listing", "last_checked_at", "DATETIME"),
+    ("listing", "login_wall_at", "DATETIME"),
     ("search_category", "location_id", "INTEGER"),
     ("search_category", "radius_km", "INTEGER"),
     ("search_category", "exclude_parts", "BOOLEAN DEFAULT 1"),
@@ -1119,6 +1120,9 @@ class Listing(db.Model):
     # for sale (scrapers/detail.py recheck). NULL: never rechecked; the
     # enrichment fetch counts as the first look.
     last_checked_at = db.Column(db.DateTime)
+    # The first time the item page, fetched logged out, redirected to the login
+    # page: how Facebook answers for a removed listing (scrapers/detail.py).
+    login_wall_at = db.Column(db.DateTime)
     is_sold = db.Column(db.Boolean, nullable=False, default=False)
     is_active = db.Column(db.Boolean, nullable=False, default=True)
 

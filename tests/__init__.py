@@ -28,3 +28,11 @@ _os.environ.setdefault("FB_CONFIRM_MAX_AGE_HOURS", "0")
 # The job tests' sample cars score about 50; they test the email, not the
 # cut, so they run with the old cut of 45 (test_fixer_rules checks the default).
 _os.environ.setdefault("FIXER_MIN_SCORE", "45")
+
+# Pacing (pacing.py): no quiet hours or waits unless a test asks for them, the
+# logged-in allowance in the throwaway directory, and rechecks of any age.
+from facebook_scraper import pacing as _pacing
+_pacing.LOGGED_IN_PATH = f"{_DIR}/logged_in_budget.json"
+_os.environ.setdefault("FB_QUIET_HOURS", "")
+_os.environ.setdefault("FB_MIN_INTERVAL", "0")
+_os.environ.setdefault("FB_RECHECK_MIN_AGE_HOURS", "0")

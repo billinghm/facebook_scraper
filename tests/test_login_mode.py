@@ -36,9 +36,11 @@ class LoginModeTests(unittest.TestCase):
 
     def test_detail_pages_drop_the_cookies(self):
         with mock.patch.object(detail, "load_gql_session", return_value={"cookies": {"xs": "secret"}}):
-            self.assertEqual(detail._cookies(), {"xs": "secret"})
-            login_mode.set_logged_out_only(True)
-            self.assertEqual(detail._cookies(), {})
+            self.assertEqual(detail._cookies(), {})                  # logged out by default
+            with mock.patch.dict(os.environ, {"FB_DETAIL_LOGGED_IN": "1"}):
+                self.assertEqual(detail._cookies(), {"xs": "secret"})
+                login_mode.set_logged_out_only(True)
+                self.assertEqual(detail._cookies(), {})
 
     def test_no_logged_in_search_or_capture(self):
         login_mode.set_logged_out_only(True)

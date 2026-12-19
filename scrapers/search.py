@@ -20,11 +20,11 @@ from __future__ import annotations
 
 import json
 import os
-import time
 from datetime import datetime, timedelta
 
 from sqlalchemy.orm import joinedload, selectinload
 
+from .. import pacing
 from ..db_instance import db
 from ..logging_setup import logger
 from ..models import (SOURCE_FACEBOOK, CarModel, CategoryPlace, CategoryScanState,
@@ -88,9 +88,9 @@ def searches_per_day() -> float:
     scraper's account blocked from search on 2026-12-03, so this is on by
     default. The refresh before the MX-5 report is outside it."""
     try:
-        return max(0.0, float(os.environ.get("FB_SEARCHES_PER_DAY", 80)))
+        return max(0.0, float(os.environ.get("FB_SEARCHES_PER_DAY", 40)))
     except (TypeError, ValueError):
-        return 80.0
+        return 40.0
 
 
 def search_burst() -> float:
@@ -108,24 +108,33 @@ def sold_pages() -> int:
 
 
 def min_interval() -> float:
-    """Minimum seconds between requests. Low volume is the whole safety argument."""
-    try:
-        return float(os.environ.get("FB_MIN_INTERVAL", 1.5))
-    except (TypeError, ValueError):
-        return 1.5
+    """Minimum seconds between requests (pacing.py: a random gap from here up
+    to FB_MAX_INTERVAL). Low volume is the whole safety argument."""
+    return pacing.min_interval()
 
 
-_last_request_at = 0.0
+def sweep_logged_in() -> bool:
+    """FB_SWEEP_LOGGED_IN=1: the sweep searches with the login. Off by default:
+    the sweep runs logged out (first pages) and the login is kept for the
+    report refreshes' deeper pages (see :func:`refresh`)."""
+    return os.environ.get("FB_SWEEP_LOGGED_IN", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def topup_pages() -> int:
+    """Most logged-in pages one top-up may fetch (its first repeats the
+    logged-out page, the rest are what logged out can't reach)."""
+    return max(2, _env_int("FB_TOPUP_PAGES", 4))
+
+
 # Search requests made by this process; the daily allowance is spent from it.
 _requests = 0
+# While set (the sweep, a refresh's first pass), a search that doesn't say
+# otherwise runs logged out.
+_force_public = False
 
 
 def _throttle() -> None:
-    global _last_request_at
-    wait = min_interval() - (time.monotonic() - _last_request_at)
-    if wait > 0:
-        time.sleep(wait)
-    _last_request_at = time.monotonic()
+    pacing.wait()
 
 
 # ── The daily search allowance ────────────────────────────────────────────────
@@ -313,7 +322,8 @@ def _scan_term(term: str, location: SearchLocation, *, price_min: int | None = N
                radius_km: int | None = None,
                category_ids: list[str] | None = None,
                sold: bool = False, pages: int | None = None,
-               public: bool | None = None, fallback: bool = True) -> tuple[int, int]:
+               public: bool | None = None, fallback: bool = True,
+               min_pages: int = 0) -> tuple[int, int]:
     """Page through one search term at one location.
 
     Takes the price bounds directly rather than a CarModel, because both axes
@@ -337,13 +347,20 @@ def _scan_term(term: str, location: SearchLocation, *, price_min: int | None = N
     login is dead. A logged-in search that finds the login dead raises that
     alert and, with ``fallback`` (the default), repeats this term logged out,
     so the run carries on instead of failing.
+
+    ``min_pages`` keeps a logged-in search going past pages with nothing new
+    until it has fetched that many (a top-up's first page repeats what the
+    logged-out search just stored). In quiet hours nothing is searched.
     """
     from .. import health
     from ..login_mode import logged_out_only
+    if pacing.quiet_now():
+        logger.debug("Quiet hours: not searching %r", term)
+        return 0, 0
     if logged_out_only():
         public = True
     elif public is None:
-        public = health.search_throttled() or health.session_dead()
+        public = _force_public or health.search_throttled() or health.session_dead()
     # Towns this local category already knows, keyed for comparison, so a page
     # of 24 listings costs no queries to learn from.
     known_places = ({place_key(p.label): p for p in category.places}
@@ -405,7 +422,7 @@ def _scan_term(term: str, location: SearchLocation, *, price_min: int | None = N
             forced_pages -= 1
             if forced_pages == 0:
                 break
-        elif page_new == 0:
+        elif page_new == 0 and page >= min_pages:
             break
 
         cursor = page_info.get("end_cursor")
@@ -744,24 +761,114 @@ def _probe() -> int:
 def refresh(model_pairs: list[tuple[CarModel, SearchLocation]],
             category_triples: list) -> dict:
     """Search these pairs now, whatever the rotation or the daily allowance
-    says: for a report that must see the latest listings (the MX-5 report).
+    says: for a report that must see the latest listings, run right before it.
     Each pair is stamped, so the rotation then leaves it alone for a while.
-    While the account's search is blocked this runs logged out (first page
-    only, big-city anchors only)."""
-    from .. import health
 
-    if health.search_throttled():
-        logger.warning("Facebook search is blocked for the account; refreshing logged out")
+    Every pair is searched logged out first (one page). A pair whose page came
+    back full and mostly new may have more behind it, which only the login can
+    reach, so it is searched again logged in, a few pages deep, while the
+    logged-in allowance (pacing.py) lasts: see :func:`_top_up`. Nothing in
+    quiet hours."""
+    global _force_public
+    if pacing.quiet_now():
+        logger.info("Quiet hours: report refresh skipped")
+        return {"pairs": 0, "seen": 0, "new": 0, "quiet": True}
     seen = new = 0
-    for model, location in model_pairs:
-        s, n = _run_model_pair(model, location)
-        seen, new = seen + s, new + n
-    for cat, term, location in category_triples:
-        s, n = _run_category_triple(cat, term, location)
-        seen, new = seen + s, new + n
-    logger.info("Refresh: %d pairs, %d seen, %d new",
-                len(model_pairs) + len(category_triples), seen, new)
-    return {"pairs": len(model_pairs) + len(category_triples), "seen": seen, "new": new}
+    full = []
+    _force_public = True
+    try:
+        for model, location in model_pairs:
+            s, n = _run_model_pair(model, location)
+            seen, new = seen + s, new + n
+            if _worth_topping_up(s, n):
+                full.append(("model", (model, location)))
+        for cat, term, location in category_triples:
+            s, n = _run_category_triple(cat, term, location)
+            seen, new = seen + s, new + n
+            if _worth_topping_up(s, n):
+                full.append(("category", (cat, term, location)))
+    finally:
+        _force_public = False
+    topped = _top_up(full)
+    seen, new = seen + topped["seen"], new + topped["new"]
+    logger.info("Refresh: %d pairs, %d seen, %d new; logged in: %d pair(s), %d request(s)",
+                len(model_pairs) + len(category_triples), seen, new,
+                topped["pairs"], topped["requests"])
+    return {"pairs": len(model_pairs) + len(category_triples), "seen": seen, "new": new,
+            "logged_in": topped}
+
+
+# A logged-out page holds 24; one this full and this new may have more behind it.
+TOPUP_MIN_SEEN = 20
+TOPUP_NEW_SHARE = 0.75
+
+
+def _worth_topping_up(seen: int, new: int) -> bool:
+    return seen >= TOPUP_MIN_SEEN and new >= TOPUP_NEW_SHARE * seen
+
+
+def _top_up(pairs: list) -> dict:
+    """Search these pairs logged in, past the first page, while the logged-in
+    allowance lasts. Not in logged-out-only mode; while the login is dead only
+    when health says to try it again; while search is blocked, one pair as a
+    probe. A logged-in search that sees nothing where the logged-out one saw a
+    full page means search is blocked: the alert goes up and no more are made."""
+    from .. import alerts, health
+    from ..login_mode import logged_out_only
+    stats = {"pairs": 0, "seen": 0, "new": 0, "requests": 0}
+    if not pairs or logged_out_only():
+        return stats
+    if health.session_dead() and not health.should_retry_login():
+        return stats
+    searches = []
+    for axis, item in pairs:
+        if axis == "model":
+            model, location = item
+            searches += [(term, location, dict(price_min=model.min_price,
+                                                price_max=model.max_price,
+                                                label=f"{model.display_name} (logged in)"))
+                         for term in model.search_terms]
+        else:
+            cat, term, location = item
+            searches.append((term.term, location, dict(
+                price_min=cat.min_price, price_max=cat.max_price,
+                label=f"{cat.name}/{term.term} (logged in)", category=cat,
+                radius_km=cat.effective_radius(location), category_ids=cat.fb_category_ids)))
+    if health.search_throttled() or health.session_dead():
+        searches = searches[:1]
+    for term, location, kwargs in searches:
+        tokens = int(pacing.logged_in_available())
+        if tokens < 2:
+            logger.info("Logged-in allowance spent; %d search(es) not taken deeper",
+                        len(searches) - stats["pairs"])
+            break
+        start = _requests
+        try:
+            s, n = _scan_term(term, location, pages=min(tokens, topup_pages()),
+                              public=False, fallback=False, min_pages=2, **kwargs)
+        except SessionExpired as exc:            # _scan_term raised the alert
+            logger.warning("Facebook login is dead (%s); no logged-in searches",
+                           str(exc)[:160])
+            break
+        finally:
+            used = _requests - start
+            pacing.spend_logged_in(used)
+            stats["requests"] += used
+        stats["pairs"] += 1
+        stats["seen"] += s
+        stats["new"] += n
+        if s == 0:
+            alerts.raise_alert(health.THROTTLE_KEY, alerts.CRITICAL,
+                               "Facebook search returns nothing for this login",
+                               "A logged-in search saw nothing where the same search "
+                               "logged out saw a full page.", health.THROTTLE_FIX)
+            logger.warning("Logged-in search saw nothing: search looks blocked for the "
+                           "account; no more logged-in searches this run")
+            break
+        health.session_recovered()
+        alerts.clear_alert(health.THROTTLE_KEY)
+        alerts.reset_counter("fb_search_empty_runs")
+    return stats
 
 
 def main() -> dict:
@@ -772,8 +879,9 @@ def main() -> dict:
     whole grid still comes round, just spread over the day. Without one (0) it
     scans FB_SWEEP_BUDGET model pairs and FB_CATEGORY_BUDGET category pairs.
 
-    While search is known to be blocked (health.search_throttled), a run first
-    sends one logged-in probe search. If it sees listings the alert is cleared
+    The sweep runs logged out unless FB_SWEEP_LOGGED_IN=1; nothing in quiet
+    hours. In a logged-in sweep, while search is known to be blocked
+    (health.search_throttled), a run first sends one logged-in probe search. If it sees listings the alert is cleared
     and the run sweeps as normal; if not, the run sweeps LOGGED OUT
     (scrapers.public_search: first pages, big-city anchors) and is flagged
     ``throttled`` so health ignores what it saw.
@@ -784,6 +892,9 @@ def main() -> dict:
     from .. import health
 
     empty = {"pairs": 0, "seen": 0, "new": 0}
+    if pacing.quiet_now():
+        logger.info("Quiet hours: no search this run")
+        return {**empty, "models": empty, "categories": empty, "quiet": True}
     rate = searches_per_day()
     now = utcnow()
     allowance = available_searches(now) if rate else None
@@ -799,9 +910,10 @@ def main() -> dict:
                     allowance, rate)
         return done({**empty, "models": empty, "categories": empty, "budget": True})
 
+    global _force_public
     from ..login_mode import logged_out_only
-    logged_out = logged_out_only()
-    if logged_out:
+    logged_out = logged_out_only() or not sweep_logged_in()
+    if logged_out_only():
         # The account isn't used, so alerts about it don't apply: no probe,
         # no login retry, and every search below runs logged out.
         from .. import alerts
@@ -810,6 +922,7 @@ def main() -> dict:
         alerts.reset_counter("fb_empty_runs")
         alerts.reset_counter("fb_search_empty_runs")
         logger.info("Logged-out-only mode: sweeping without the Facebook login")
+    _force_public = logged_out
 
     if not logged_out and health.session_dead() and health.should_retry_login():
         try:
@@ -845,12 +958,15 @@ def main() -> dict:
             alerts.clear_alert(health.THROTTLE_KEY)
             alerts.reset_counter("fb_search_empty_runs")
 
-    if allowance is not None:
-        result = sweep_rotation(allowance - (_requests - start))
-        models, categories = result["models"], result["categories"]
-    else:
-        models = sweep_models()
-        categories = sweep_categories()
+    try:
+        if allowance is not None:
+            result = sweep_rotation(allowance - (_requests - start))
+            models, categories = result["models"], result["categories"]
+        else:
+            models = sweep_models()
+            categories = sweep_categories()
+    finally:
+        _force_public = False
 
     flag = {"throttled": True} if throttled else {}
     if logged_out or health.session_dead():

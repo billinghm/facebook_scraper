@@ -22,10 +22,10 @@ import time
 from datetime import datetime, timezone
 
 from .analysis.fixers import backfill_and_rescore as run_fixer_rescore
-from .analysis.fixers import main as run_fixers_report
+from .analysis.fixers import main as run_fixers_report, refresh_searches as run_fixers_refresh
 from .analysis.mx5_parts import main as run_mx5_report, refresh_searches as run_mx5_refresh
 from .geo import main as run_geocode_places
-from . import health
+from . import health, pacing
 from .logging_setup import logger
 from .maintenance import run_backfill
 from .matcher import run_matching
@@ -34,6 +34,7 @@ from .scrapers.auctions.ingest import main as run_auctions, main_photos as run_a
 from .scrapers.auctions.slattery_sold import main as run_slattery_sold
 from .scrapers.auctions.last_bids import main as run_last_bids
 from .scrapers.detail import main as run_detail, recheck as run_recheck
+from .scrapers.detail import report_fill as run_report_fill
 from .scrapers.search import main as run_search
 
 # Cross-process lock. Imported defensively (this codebase keeps optional deps
@@ -87,6 +88,9 @@ STEPS = {
     # daily search allowance.
     "mx5_refresh": ("MX-5 / Skyline search refresh", run_mx5_refresh),
     "fixers_report": ("Fixer prospect report", run_fixers_report),
+    "fixers_refresh": ("Fixer Cars search refresh", run_fixers_refresh),
+    # Enrich what a report refresh just found, before matching and the report.
+    "report_fill": ("Listing enrichment before a report", run_report_fill),
     # One-off after a scoring change: the cheap model fills in the job type for
     # stored analyses that predate it, then every stored score is recomputed.
     "fixer_rescore": ("Fixer re-score", run_fixer_rescore),
@@ -125,11 +129,14 @@ JOBS = {
     # report-mx5: analyse unanalysed MX-5 candidates with the Claude CLI, then
     # email the matches. Deliberately NOT part of "all" — it costs usage, so it
     # runs on its own timer, capped by MX5_MAX_PER_RUN.
-    # mx5_refresh + match first, so the report sees today's listings.
-    "report-mx5": ["mx5_refresh", "match", "mx5_report"],
+    # Its searches and their fill-ins run first, so the report sees listings
+    # found minutes ago: search, match (a model match ranks a listing for
+    # enrichment), enrich, match again (descriptions sharpen it), report.
+    "report-mx5": ["mx5_refresh", "match", "report_fill", "match", "mx5_report"],
     # report-fixers: recheck the shortlist, analyse new Brisbane fixer prospects
-    # with the Claude CLI, email them. Not in "all" for the same reason.
-    "report-fixers": ["fixers_report"],
+    # with the Claude CLI, email them. Not in "all" for the same reason. The
+    # Fixer Cars searches and their fill-ins first, as for the MX-5 report.
+    "report-fixers": ["fixers_refresh", "match", "report_fill", "match", "fixers_report"],
     "fixer-rescore": ["fixer_rescore"],
     # auctions: fetch lots from the auction sites, classify them, then download
     # thumbnails for the ones that matched. Deliberately NOT part of "all": it
@@ -257,6 +264,7 @@ def run_job(job_name: str, source: str = "scheduled") -> dict:
         lock.acquire(timeout=LOCK_TIMEOUT)
         acquired = True
         logger.info("=== Scrape job '%s' started (%s) ===", job_name, source)
+        pacing.set_manual(source == "manual")      # quiet hours don't stop a hand-started run
         _write_status(running=True, job=job_name, source=source,
                       started_at=_now_iso(), result=None)
 

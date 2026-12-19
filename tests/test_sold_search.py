@@ -213,6 +213,7 @@ class SoldSearch(unittest.TestCase):
     def raise_throttle(self):
         alerts.raise_alert(health.THROTTLE_KEY, alerts.CRITICAL, "t", "d", "f")
 
+    @mock.patch.dict(os.environ, {"FB_SWEEP_LOGGED_IN": "1"})
     def test_blocked_search_probes_logged_in_then_sweeps_logged_out(self):
         self.raise_throttle()
         busy = {"pairs": 3, "seen": 40, "new": 2}
@@ -232,6 +233,7 @@ class SoldSearch(unittest.TestCase):
         health.check_session({"search": out})
         self.assertTrue(health.search_throttled())
 
+    @mock.patch.dict(os.environ, {"FB_SWEEP_LOGGED_IN": "1"})
     def test_a_probe_that_sees_listings_resumes_the_sweep(self):
         self.raise_throttle()
         busy = {"pairs": 12, "seen": 40, "new": 2}
@@ -294,6 +296,7 @@ class DeadLogin(unittest.TestCase):
         health.check_session({"search": out})
         self.assertTrue(health.session_dead())
 
+    @mock.patch.dict(os.environ, {"FB_SWEEP_LOGGED_IN": "1"})
     def test_a_due_retry_that_works_resumes_logged_in(self):
         health.session_failed("checkpoint")
         with mock.patch.object(health, "should_retry_login", return_value=True):
