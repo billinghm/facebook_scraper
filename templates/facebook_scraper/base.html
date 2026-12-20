@@ -1,6 +1,8 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
+    <meta name="color-scheme" content="light dark">
+    <script>(function(){var d=document.documentElement,q=window.matchMedia&&matchMedia("(prefers-color-scheme: dark)");function s(){var m=document.cookie.match(/(?:^|;\s*)theme=(light|dark)/);d.dataset.theme=m?m[1]:(q&&q.matches?"dark":"light")}s();if(q&&q.addEventListener)q.addEventListener("change",s)})();</script>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>{% block title %}Marketplace Scraper{% endblock %}</title>
@@ -20,15 +22,18 @@
     <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet">
 
     <style>
-        :root {
-            /* Facebook's own light palette — deliberately distinct from the
-               congressional_trading dark theme and the instagram gradient. */
+        /* Facebook's own palettes, light and dark. Every colour on these pages
+           lives in these two blocks; rules, templates and scripts use the names. */
+        :root, :root[data-theme="light"] {
+            color-scheme: light;
             --fb-blue:       #1877F2;
             --fb-blue-dark:  #166FE5;
             --fb-blue-soft:  #E7F3FF;
             --fb-green:      #42B72A;
             --fb-red:        #E41E3F;
             --fb-amber:      #F7B928;
+            --on-accent:     #FFFFFF;
+            --focus-ring:    rgba(24,119,242,.12);
 
             --bg-page:       #F0F2F5;
             --bg-card:       #FFFFFF;
@@ -41,13 +46,117 @@
             --text-secondary: #65676B;
             --text-muted:     #8A8D91;
 
+            /* Keyword chips, match bands, price moves */
+            --chip-pos-text:   #166FE5;
+            --chip-pos-border: #CCE0FF;
+            --chip-neg-bg:     #FFEBE9;
+            --chip-neg-text:   #B42318;
+            --chip-neg-border: #FFCDC9;
+            --band-match-bg:   #E3F7E8;
+            --band-match-text: #1A7F37;
+            --band-review-bg:  #FFF4D6;
+            --band-review-text:#9A6700;
+            --good:            #1A7F37;
+
+            /* Photos: letterbox behind a photo, the SOLD/GONE tag over one */
+            --photo-bg:      #000000;
+            --overlay-bg:    rgba(5,5,5,.75);
+            --overlay-text:  #FFFFFF;
+
+            --shadow: 0 1px 2px rgba(0,0,0,.10), 0 1px 3px rgba(0,0,0,.06);
+
+            /* Bootstrap pieces that draw their colour from an image or filter */
+            --select-arrow: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='%23343a40' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='m2 5 6 6 6-6'/%3e%3c/svg%3e");
+            --toggler-icon: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 30'%3e%3cpath stroke='rgba%2833, 37, 41, 0.75%29' stroke-linecap='round' stroke-miterlimit='10' stroke-width='2' d='M4 7h22M4 15h22M4 23h22'/%3e%3c/svg%3e");
+            --btn-close-filter: none;
+        }
+
+        :root[data-theme="dark"] {
+            color-scheme: dark;
+            --fb-blue:       #2D88FF;
+            --fb-blue-dark:  #1A74E8;
+            --fb-blue-soft:  #1D3352;
+            --fb-green:      #45BD62;
+            --fb-red:        #F02849;
+            --fb-amber:      #F7B928;
+            --on-accent:     #FFFFFF;
+            --focus-ring:    rgba(45,136,255,.30);
+
+            --bg-page:       #18191A;
+            --bg-card:       #242526;
+            --bg-hover:      #3A3B3C;
+            --bg-inset:      #2C2D2E;
+            --border:        #4A4C4F;
+            --border-subtle: #3A3B3C;
+
+            --text-primary:   #E4E6EB;
+            --text-secondary: #B0B3B8;
+            --text-muted:     #8F9297;
+
+            --chip-pos-text:   #8AB8FF;
+            --chip-pos-border: #2B4A75;
+            --chip-neg-bg:     #3D1F23;
+            --chip-neg-text:   #FF9C94;
+            --chip-neg-border: #6A2C33;
+            --band-match-bg:   #1C3A26;
+            --band-match-text: #6DD58C;
+            --band-review-bg:  #3D3218;
+            --band-review-text:#F2C14E;
+            --good:            #5DD37A;
+
+            --photo-bg:      #000000;
+            --overlay-bg:    rgba(0,0,0,.75);
+            --overlay-text:  #FFFFFF;
+
+            --shadow: 0 1px 2px rgba(0,0,0,.45), 0 1px 3px rgba(0,0,0,.30);
+
+            --select-arrow: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='%23b0b3b8' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='m2 5 6 6 6-6'/%3e%3c/svg%3e");
+            --toggler-icon: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 30 30'%3e%3cpath stroke='rgba%28228, 230, 235, 0.65%29' stroke-linecap='round' stroke-miterlimit='10' stroke-width='2' d='M4 7h22M4 15h22M4 23h22'/%3e%3c/svg%3e");
+            --btn-close-filter: invert(1) grayscale(100%) brightness(200%);
+
+            /* Bootstrap's own variables, so its inputs, toasts, alerts and links
+               follow (in light, Bootstrap's defaults are today's look). */
+            --bs-body-bg: var(--bg-card);
+            --bs-body-bg-rgb: 36,37,38;
+            --bs-body-color: var(--text-primary);
+            --bs-body-color-rgb: 228,230,235;
+            --bs-emphasis-color: #FFFFFF;
+            --bs-emphasis-color-rgb: 255,255,255;
+            --bs-secondary-color: var(--text-muted);
+            --bs-secondary-bg: var(--bg-hover);
+            --bs-tertiary-bg: var(--bg-inset);
+            --bs-border-color: var(--border);
+            --bs-border-color-translucent: rgba(255,255,255,.15);
+            --bs-heading-color: inherit;
+            --bs-link-color: #6AAEFF;
+            --bs-link-color-rgb: 106,174,255;
+            --bs-link-hover-color: #9CC9FF;
+            --bs-link-hover-color-rgb: 156,201,255;
+            --bs-success-text-emphasis: #75B798;
+            --bs-success-bg-subtle: #051B11;
+            --bs-success-border-subtle: #0F5132;
+            --bs-danger-text-emphasis: #EA868F;
+            --bs-danger-bg-subtle: #2C0B0E;
+            --bs-danger-border-subtle: #842029;
+            --bs-warning-text-emphasis: #FFDA6A;
+            --bs-warning-bg-subtle: #332701;
+            --bs-warning-border-subtle: #997404;
+            --bs-info-text-emphasis: #6EDFF6;
+            --bs-info-bg-subtle: #032830;
+            --bs-info-border-subtle: #087990;
+        }
+
+        :root {
             --font-body: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
             --font-mono: 'DM Mono', monospace;
 
             --radius:    10px;
             --radius-sm: 6px;
-            --shadow:    0 1px 2px rgba(0,0,0,.10), 0 1px 3px rgba(0,0,0,.06);
         }
+
+        .form-select  { --bs-form-select-bg-img: var(--select-arrow); }
+        .navbar       { --bs-navbar-toggler-icon-bg: var(--toggler-icon); }
+        .btn-close    { filter: var(--btn-close-filter); }
 
         * { box-sizing: border-box; }
 
@@ -60,10 +169,12 @@
         }
 
         /* ── Navbar ── */
+        /* The bar's contents sit in the same 1400px column, with the same side
+           padding, as the page below it. */
         .navbar {
             background-color: var(--bg-card) !important;
             border-bottom: 1px solid var(--border-subtle);
-            padding: 0.6rem 1.25rem;
+            padding: 0.6rem 0;
             box-shadow: var(--shadow);
         }
 
@@ -71,18 +182,16 @@
             display: inline-flex;
             align-items: center;
             gap: 0.4rem;
-            padding: 0.45rem 0.9rem;
-            margin-right: 1rem;
-            background: var(--fb-blue);
-            color: #fff !important;
-            font-weight: 600;
+            margin-right: 1.25rem;
+            color: var(--text-muted);
+            font-weight: 500;
             font-size: 0.85rem;
-            border-radius: var(--radius-sm);
             text-decoration: none;
             white-space: nowrap;
-            transition: background .12s ease, transform .12s ease;
+            transition: color .15s;
         }
-        .portal-btn:hover { background: var(--fb-blue-dark); transform: translateY(-1px); color:#fff !important; }
+        .portal-btn svg { width: 16px; height: 16px; fill: currentColor; }
+        .portal-btn:hover { color: var(--text-primary); }
 
         .navbar-brand {
             font-weight: 700;
@@ -98,7 +207,7 @@
             background: var(--fb-blue);
             border-radius: 50%;
             display: flex; align-items: center; justify-content: center;
-            color: #fff; font-size: 0.8rem;
+            color: var(--on-accent); font-size: 0.8rem;
         }
         .navbar-brand .brand-sub {
             color: var(--text-secondary);
@@ -144,12 +253,12 @@
 
         /* ── Buttons ── */
         .btn-fb {
-            background: var(--fb-blue); border: none; color: #fff;
+            background: var(--fb-blue); border: none; color: var(--on-accent);
             font-weight: 600; font-size: 0.82rem;
             padding: 0.4rem 0.9rem; border-radius: var(--radius-sm);
             transition: background .15s;
         }
-        .btn-fb:hover { background: var(--fb-blue-dark); color: #fff; }
+        .btn-fb:hover { background: var(--fb-blue-dark); color: var(--on-accent); }
         .btn-soft {
             background: var(--bg-inset); border: 1px solid var(--border);
             color: var(--text-secondary); font-weight: 500; font-size: 0.8rem;
@@ -172,15 +281,15 @@
             margin: 0 .25rem .35rem 0;
             border: 1px solid transparent;
         }
-        .chip-pos { background: var(--fb-blue-soft); color: var(--fb-blue-dark); border-color: #CCE0FF; }
-        .chip-neg { background: #FFEBE9; color: #B42318; border-color: #FFCDC9; }
+        .chip-pos { background: var(--fb-blue-soft); color: var(--chip-pos-text); border-color: var(--chip-pos-border); }
+        .chip-neg { background: var(--chip-neg-bg); color: var(--chip-neg-text); border-color: var(--chip-neg-border); }
         .chip .btn-icon { font-size: .7rem; }
 
         /* ── Bands ── */
         .band { font-family: var(--font-mono); font-size: .7rem; font-weight: 500;
                 padding: .15rem .5rem; border-radius: var(--radius-sm); letter-spacing: .04em; }
-        .band-match  { background: #E3F7E8; color: #1A7F37; }
-        .band-review { background: #FFF4D6; color: #9A6700; }
+        .band-match  { background: var(--band-match-bg); color: var(--band-match-text); }
+        .band-review { background: var(--band-review-bg); color: var(--band-review-text); }
         .band-none   { background: var(--bg-inset); color: var(--text-muted); }
 
         .score-bar { height: 4px; border-radius: 2px; background: var(--border-subtle); overflow: hidden; }
@@ -203,6 +312,8 @@
         .mono { font-family: var(--font-mono); font-size: 0.8rem; }
         .text-dim { color: var(--text-secondary); }
         .text-faint { color: var(--text-muted); }
+        .text-good  { color: var(--good); }
+        .photo-tag  { background: var(--overlay-bg); color: var(--overlay-text); }
 
         /* ── Empty state ── */
         .empty-state { text-align: center; padding: 3rem 1rem; color: var(--text-secondary); }
@@ -210,16 +321,18 @@
 
         /* ── Badge ── */
         .count-badge {
-            background: var(--fb-red); color: #fff;
+            background: var(--fb-red); color: var(--on-accent);
             font-size: .68rem; font-weight: 700;
             padding: .1rem .4rem; border-radius: 999px; margin-left: .3rem;
         }
 
         .form-control, .form-select {
             font-size: .84rem; border-color: var(--border); border-radius: var(--radius-sm);
+            background-color: var(--bg-card); color: var(--text-primary);
         }
+        .form-control::placeholder { color: var(--text-muted); }
         .form-control:focus, .form-select:focus {
-            border-color: var(--fb-blue); box-shadow: 0 0 0 3px rgba(24,119,242,.12);
+            border-color: var(--fb-blue); box-shadow: 0 0 0 3px var(--focus-ring);
         }
         .form-label { font-size: .78rem; font-weight: 600; color: var(--text-secondary); margin-bottom: .25rem; }
 
@@ -229,6 +342,32 @@
         ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
         ::-webkit-scrollbar-thumb:hover { background: var(--text-muted); }
 
+        /* Theme switch: Auto, Light, Dark. Sits outside the collapsing menu so it
+           stays beside the menu button on a phone; last in the bar on a desktop. */
+        .theme-switch {
+            display: inline-flex; align-items: center; gap: 0.35rem;
+            background: var(--bg-inset); border: 1px solid var(--border);
+            color: var(--text-secondary); font-weight: 500; font-size: 0.8rem;
+            padding: 0.35rem 0.75rem; border-radius: var(--radius-sm);
+            transition: background .15s, color .15s;
+        }
+        .theme-switch:hover { background: var(--bg-hover); color: var(--text-primary); }
+        .theme-switch__icon { width: 16px; height: 16px; display: none; }
+        .theme-switch[data-mode="auto"] .theme-switch__icon--auto,
+        .theme-switch[data-mode="light"] .theme-switch__icon--light,
+        .theme-switch[data-mode="dark"] .theme-switch__icon--dark { display: inline; }
+        .navbar .theme-slot { order: 1; margin-left: auto; margin-right: .5rem; }
+        @media (min-width: 992px) {
+            .navbar .theme-slot { order: 3; margin-left: .5rem; margin-right: 0; }
+        }
+        @media (max-width: 575.98px) {
+            .theme-switch { padding: 0.35rem 0.5rem; }
+            .theme-switch__label { display: none; }
+            .navbar-brand .brand-sub { display: none; }
+            .portal-btn { margin-right: .75rem; }
+            .navbar-toggler { padding: .25rem .5rem; }
+        }
+
         .htmx-indicator { opacity: 0; transition: opacity .2s; }
         .htmx-request .htmx-indicator { opacity: 1; }
     </style>
@@ -237,10 +376,11 @@
 <body>
 
 <nav class="navbar navbar-expand-lg">
-    <div class="container-fluid">
+    <div class="container-fluid px-3">
         {% if config.get('EMBEDDED') %}
         <a class="portal-btn" href="{{ url_for('index') }}" title="Back to Portal">
-            <i class="bi bi-house-fill"></i><span>Portal</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.2 2.6 11a1 1 0 0 0 1.3 1.5l.9-.8V20a1 1 0 0 0 1 1h4.2v-5.6h4v5.6h4.2a1 1 0 0 0 1-1v-8.3l.9.8a1 1 0 0 0 1.3-1.5Z"/></svg>
+            <span>Portal</span>
         </a>
         {% endif %}
         <a class="navbar-brand" href="{{ url_for('facebook.home') }}">
@@ -249,11 +389,13 @@
             <span class="brand-sub">/ scraper</span>
         </a>
 
-        <button class="navbar-toggler border-0" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav">
+        <div class="theme-slot">{% include "facebook_scraper/_theme_switch.html" %}</div>
+
+        <button class="navbar-toggler border-0 order-2" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav">
             <span class="navbar-toggler-icon"></span>
         </button>
 
-        <div class="collapse navbar-collapse" id="navbarNav">
+        <div class="collapse navbar-collapse order-2" id="navbarNav">
             <ul class="navbar-nav ms-3 gap-1">
                 <li class="nav-item">
                     <a class="nav-link {{ 'active' if request.endpoint == 'facebook.home' }}"

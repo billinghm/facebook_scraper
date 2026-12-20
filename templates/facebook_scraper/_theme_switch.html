@@ -1,0 +1,24 @@
+<button type="button" class="theme-switch" id="theme-switch" title="Theme" aria-label="Theme">
+    <svg class="theme-switch__icon theme-switch__icon--auto" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17Z" fill="currentColor"/></svg>
+    <svg class="theme-switch__icon theme-switch__icon--light" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2" fill="currentColor"/><path d="M12 2v2.5M12 19.5V22M2 12h2.5M19.5 12H22M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+    <svg class="theme-switch__icon theme-switch__icon--dark" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 14.5A8.5 8.5 0 0 1 9.5 3.5a8.5 8.5 0 1 0 11 11Z" fill="currentColor"/></svg>
+    <span class="theme-switch__label"></span>
+</button>
+<script>(function(){
+    var b = document.getElementById("theme-switch"), order = ["auto", "light", "dark"];
+    var names = {auto: "Auto", light: "Light", dark: "Dark"};
+    function current() { var m = document.cookie.match(/(?:^|;\s*)theme=(light|dark)/); return m ? m[1] : "auto"; }
+    function show(mode) { b.dataset.mode = mode; b.querySelector(".theme-switch__label").textContent = names[mode]; }
+    b.addEventListener("click", function () {
+        var next = order[(order.indexOf(current()) + 1) % order.length], d = document.documentElement;
+        if (next === "auto") {
+            document.cookie = "theme=; path=/; max-age=0; SameSite=Lax";
+            d.dataset.theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+        } else {
+            document.cookie = "theme=" + next + "; path=/; max-age=31536000; SameSite=Lax";
+            d.dataset.theme = next;
+        }
+        show(next);
+    });
+    show(current());
+})();</script>

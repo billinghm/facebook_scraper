@@ -6,7 +6,7 @@
     /* Tag input — a comma-separated field that behaves like the keyword chips
        rather than making you punctuate a list by hand. */
     .tag-input {
-        background: #fff;
+        background: var(--bg-card);
         border: 1px solid var(--border);
         border-radius: var(--radius-sm);
         padding: .2rem .3rem;
@@ -16,12 +16,12 @@
     }
     .tag-input:focus-within {
         border-color: var(--fb-blue);
-        box-shadow: 0 0 0 3px rgba(24,119,242,.12);
+        box-shadow: 0 0 0 3px var(--focus-ring);
     }
     .tag-input .chip { margin: 0; }
     .tag-input .tag-entry {
         border: none; outline: none; flex: 1; min-width: 88px;
-        font-size: .8rem; padding: .1rem .15rem; background: transparent;
+        font-size: .8rem; padding: .1rem .15rem; background: transparent; color: var(--text-primary);
     }
     .tag-input .tag-entry::placeholder { color: var(--text-muted); font-size: .76rem; }
     .tag-preview { font-size: .7rem; }

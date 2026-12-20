@@ -18,7 +18,7 @@
             {% set cached = listing.photos | selectattr('local_path') | list %}
             {% if cached %}
                 <img id="hero" src="{{ url_for('facebook.static', filename=cached[0].local_path) }}"
-                     alt="" style="width:100%;max-height:460px;object-fit:contain;background:#000;">
+                     alt="" style="width:100%;max-height:460px;object-fit:contain;background:var(--photo-bg);">
                 {% if cached|length > 1 %}
                 <div class="d-flex gap-1 p-2 flex-wrap">
                     {% for p in cached %}
@@ -30,7 +30,7 @@
                 {% endif %}
             {% elif listing.thumbnail_path %}
                 <img src="{{ url_for('facebook.static', filename=listing.thumbnail_path) }}"
-                     alt="" style="width:100%;max-height:460px;object-fit:contain;background:#000;">
+                     alt="" style="width:100%;max-height:460px;object-fit:contain;background:var(--photo-bg);">
             {% else %}
                 <div style="height:300px;background:var(--bg-inset);display:flex;align-items:center;
                             justify-content:center;color:var(--text-muted);"><i class="bi bi-image fs-1"></i></div>
@@ -76,7 +76,7 @@
                     </div>
                 {% endif %}
                 {% if listing.price_drop_summary %}
-                    <div class="mt-2" style="font-size:.82rem;color:var(--fb-green);font-weight:600;">
+                    <div class="mt-2 text-good" style="font-size:.82rem;font-weight:600;">
                         <i class="bi bi-graph-down-arrow me-1"></i>{{ listing.price_drop_summary }}
                     </div>
                 {% endif %}
