@@ -126,14 +126,13 @@ class Admission(unittest.TestCase):
 
 
 class Migration(unittest.TestCase):
-    """ensure_schema runs on the default engine, so this app has ONE database
-    (as the standalone app does) rather than make_app's separate bind."""
+    """As inside a host app: its own database is the default one, this app's is the bind."""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         uri = "sqlite:///" + os.path.join(self.tmp, "one.db").replace(os.sep, "/")
         self.app = Flask("migration_test")
-        self.app.config.update(SQLALCHEMY_DATABASE_URI=uri, SQLALCHEMY_BINDS={BIND_KEY: uri},
+        self.app.config.update(SQLALCHEMY_DATABASE_URI="sqlite://", SQLALCHEMY_BINDS={BIND_KEY: uri},
                                SQLALCHEMY_TRACK_MODIFICATIONS=False)
         db.init_app(self.app)
         self.ctx = self.app.app_context()
@@ -151,8 +150,8 @@ class Migration(unittest.TestCase):
         db.session.add_all([SearchCategory(name="MX-5 Parts"), SearchCategory(name="Fixer Cars")])
         db.session.commit()
         # The table as an old database has it: no such column.
-        db.session.execute(db.text("ALTER TABLE search_category DROP COLUMN allow_statutory_wo"))
-        db.session.commit()
+        with db.engines[BIND_KEY].begin() as conn:
+            conn.execute(db.text("ALTER TABLE search_category DROP COLUMN allow_statutory_wo"))
         self.assertIn("search_category.allow_statutory_wo", ensure_schema())
         flags = {c.name: c.allow_statutory_wo for c in SearchCategory.query.all()}
         self.assertEqual(flags, {"MX-5 Parts": True, "Fixer Cars": False})

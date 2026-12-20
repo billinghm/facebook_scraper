@@ -335,7 +335,8 @@ def ensure_schema() -> list[str]:
     from sqlalchemy.exc import OperationalError
 
     applied = []
-    inspector = inspect(db.engine)
+    engine = db.engines[BIND_KEY]       # not db.engine: inside a host app, that is the host's own database
+    inspector = inspect(engine)
     existing_tables = set(inspector.get_table_names())
     for table, column, ddl in _ADDED_COLUMNS:
         if table not in existing_tables:
@@ -343,12 +344,11 @@ def ensure_schema() -> list[str]:
         if column in {c["name"] for c in inspector.get_columns(table)}:
             continue
         try:
-            db.session.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
-            db.session.commit()
+            with engine.begin() as conn:
+                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
         except OperationalError:
             # Another gunicorn worker won the race and added it first. Harmless:
             # the column exists either way, which is all this function promises.
-            db.session.rollback()
             continue
         applied.append(f"{table}.{column}")
 
@@ -357,22 +357,22 @@ def ensure_schema() -> list[str]:
     # included (a bonnet and a door don't need a registrable car).
     if "search_category.allow_statutory_wo" in applied:
         try:
-            db.session.execute(text(
-                "UPDATE search_category SET allow_statutory_wo = 1 "
-                "WHERE lower(name) = 'mx-5 parts'"))
-            db.session.commit()
+            with engine.begin() as conn:
+                conn.execute(text(
+                    "UPDATE search_category SET allow_statutory_wo = 1 "
+                    "WHERE lower(name) = 'mx-5 parts'"))
         except OperationalError:
-            db.session.rollback()
+            pass
 
     # Indexes for columns added above (only once the column is really there).
     for index, table, column in _ADDED_INDEXES:
-        if table in existing_tables and column in {c["name"] for c in inspect(db.engine).get_columns(table)}:
+        if table in existing_tables and column in {c["name"] for c in inspect(engine).get_columns(table)}:
             try:
-                db.session.execute(text(
-                    f"CREATE INDEX IF NOT EXISTS {index} ON {table} ({column})"))
-                db.session.commit()
+                with engine.begin() as conn:
+                    conn.execute(text(
+                        f"CREATE INDEX IF NOT EXISTS {index} ON {table} ({column})"))
             except OperationalError:
-                db.session.rollback()
+                pass
     return applied
 
 
