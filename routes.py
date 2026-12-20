@@ -359,25 +359,26 @@ def verdicts_page():
                            verdicts=[verdicts.view(row) for row in pagination.items])
 
 
-# ── On a host's front page ────────────────────────────────────────────────────
+# ── For a host's list of notifications ────────────────────────────────────────
 NEW_FOR = timedelta(days=7)
 
 
-@facebook_bp.route("/api/front")
-def front_lines():
-    """A line or two for the app's card: strong buys judged this week and still for sale,
-    and the next watched auction to end within a day."""
-    now, lines = utcnow(), []
-    new = verdicts.query(show="strong_buy").filter(ListingAnalysis.analysed_at >= now - NEW_FOR).count()
-    if new:
-        lines.append({"text": f"{new} new strong buy{'s' * (new != 1)}",
-                      "url": url_for("facebook.verdicts", show="strong_buy", sort="newest")})
-    ending = (Listing.query.join(WatchedListing, WatchedListing.listing_id == Listing.fb_id)
-              .filter(Listing.is_active.is_(True), Listing.auction_end > now, Listing.auction_end < now + timedelta(days=1))
-              .order_by(Listing.auction_end).first())
-    if ending:
-        lines.append({"text": f"Watched auction {ending.auction_ends_in}", "url": url_for("facebook.watchlist"), "soon": True})
-    return jsonify(lines=lines)
+@facebook_bp.route("/api/notices")
+def notices():
+    """Strong buys judged this week and still for sale, and what has happened to the cars
+    being watched. A key stays the same for the same news, and changes with the price."""
+    now = utcnow()
+    out = watchlist.notices(now)
+    bought = (verdicts.query(show="strong_buy", sort="newest").options(joinedload(ListingAnalysis.listing))
+              .filter(ListingAnalysis.analysed_at >= now - NEW_FOR).limit(12).all())
+    for row in bought:
+        v, l = verdicts.view(row), row.listing
+        out.append({"fb_id": l.fb_id, "key": f"facebook:buy:{l.fb_id}", "text": l.title or "(untitled)",
+                    "detail": " · ".join(x for x in ("Strong buy", l.formatted_price, v["profit"] and f"{v['profit']} profit",
+                                                     l.auction_ends_in if l.is_auction else None) if x)})
+    for n in out:
+        n["url"] = url_for("facebook.listing_detail", fb_id=n.pop("fb_id"))
+    return jsonify(notices=out)
 
 
 # ── The watchlist ─────────────────────────────────────────────────────────────

@@ -211,18 +211,30 @@ class Watchlist(Own):
         self.assertEqual(recheck(), ["1"])
         self.assertEqual(recheck(), [])                                          # checked a moment ago
 
-    def test_the_front_page_lines(self):
-        front = lambda: self.page.get("/facebook/api/front").json["lines"]  # noqa: E731
-        self.assertEqual(front(), [])
+    def test_notices(self):
+        def get():
+            return {n["key"]: n for n in self.page.get("/facebook/api/notices").json["notices"]}
+        self.assertEqual(get(), {})
         for n, (verdict, age) in enumerate((("strong_buy", 1), ("strong_buy", 9), ("consider", 1))):
-            self.add(f"j{n}", "Project car", price_amount=2000.0)
-            db.session.add(ListingAnalysis(listing_id=f"j{n}", kind="fixer", status="ok", score=50,
+            self.add(f"site:j{n}", "Project car", price_amount=2000.0)
+            db.session.add(ListingAnalysis(listing_id=f"site:j{n}", kind="fixer", status="ok", score=50,
                                            analysed_at=utcnow() - timedelta(days=age), result_json=json.dumps({"verdict": verdict})))
-        self.run_it(source="pickles", auction_end=utcnow() + timedelta(hours=5, minutes=10))
-        self.assertEqual([l["text"] for l in front()], ["1 new strong buy"])
+        db.session.commit()
+        self.assertEqual({k: n["url"] for k, n in get().items()}, {"facebook:buy:site:j0": "/facebook/listing/site:j0"})
         watchlist.watch(self.car)
-        self.assertEqual([l["text"][:22] for l in front()], ["1 new strong buy", "Watched auction ends i"])
-        self.assertIn("sort=newest", front()[0]["url"])
+        self.assertEqual(len(get()), 1)                                          # nothing has happened to it
+        self.car.price_amount = 8200.0
+        db.session.commit()
+        self.assertEqual(get()["facebook:watch:1:drop:8200"]["detail"], "Dropped from $9,000 to $8,200")
+        self.car.source, self.car.auction_end = "pickles", utcnow() + timedelta(hours=30)
+        db.session.commit()
+        self.assertEqual(len(get()), 1)
+        self.car.auction_end = utcnow() + timedelta(hours=2, minutes=10)
+        db.session.commit()
+        self.assertTrue(get()["facebook:watch:1:ending"]["soon"])
+        self.car.is_sold = True
+        db.session.commit()
+        self.assertEqual(get()["facebook:watch:1:sold"]["detail"], "Sold")
 
     def test_the_scans_run_it_last(self):
         self.assertEqual(runner.JOBS["all"][-2:], ["market_prices", "watchlist"])

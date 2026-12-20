@@ -78,6 +78,25 @@ def rows() -> list[WatchedListing]:
     return sorted(_rows(), key=lambda w: (_over(w.listing), w.listing.auction_end is None, w.listing.auction_end or utcnow()))
 
 
+def notices(now) -> list[dict]:
+    """What is true of the watched cars now, for a host's notifications (routes.notices adds the links)."""
+    out = []
+    for w in _rows():
+        l, price = w.listing, _price(w.listing)
+        if _over(l):
+            what, soon = ("sold", "Sold") if l.is_sold else (("ended", "Auction ended") if l.is_auction else ("gone", "No longer listed")), False
+        elif l.is_auction:
+            if not l.auction_end or l.auction_end - now > timedelta(days=1):
+                continue
+            what, soon = ("ending", f"Auction {l.auction_ends_in}"), l.auction_end - now <= lead()
+        elif price is not None and w.price_added is not None and price < w.price_added:
+            what, soon = (f"drop:{price:.0f}", f"Dropped from {_usd(w.price_added)} to {_usd(price)}"), False
+        else:
+            continue
+        out.append({"fb_id": w.listing_id, "key": f"facebook:watch:{w.listing_id}:{what[0]}", "text": l.title or "(untitled)", "detail": what[1], "soon": soon})
+    return out
+
+
 # ── What to say ───────────────────────────────────────────────────────────────
 def _usd(value: float) -> str:
     return f"${value:,.0f}"
