@@ -283,8 +283,15 @@
         }
         .chip-pos { background: var(--fb-blue-soft); color: var(--chip-pos-text); border-color: var(--chip-pos-border); }
         .chip-neg { background: var(--chip-neg-bg); color: var(--chip-neg-text); border-color: var(--chip-neg-border); }
+        .chip-good { background: var(--band-match-bg); color: var(--band-match-text); font-weight: 500; }
         .chip-mute { background: var(--bg-inset); color: var(--text-secondary); }
         .chip .btn-icon { font-size: .7rem; }
+
+        .watch-star {
+            position: absolute; top: 138px; right: calc(var(--bs-gutter-x) * .5 + 8px); width: 36px; height: 36px;
+            border: 0; border-radius: 50%; background: var(--overlay-bg); color: var(--overlay-text); line-height: 1;
+        }
+        .watch-star.is-on, .watch-star:hover { color: var(--fb-amber); }
 
         /* ── Bands ── */
         .verdict-figures { display: grid; grid-template-columns: 1fr 1fr; gap: .45rem 1rem; margin: 0 0 .75rem; }
@@ -411,6 +418,10 @@
                 <li class="nav-item">
                     <a class="nav-link {{ 'active' if request.endpoint == 'facebook.verdicts' }}"
                        href="{{ url_for('facebook.verdicts') }}"><i class="bi bi-tools me-1"></i>Verdicts</a>
+                </li>
+                <li class="nav-item">
+                    <a class="nav-link {{ 'active' if request.endpoint == 'facebook.watchlist' }}"
+                       href="{{ url_for('facebook.watchlist') }}"><i class="bi bi-star me-1"></i>Watchlist</a>
                 </li>
                 <li class="nav-item">
                     <a class="nav-link {{ 'active' if request.endpoint == 'facebook.cars' }}"

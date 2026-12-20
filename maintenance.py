@@ -6,7 +6,7 @@ import json
 
 from .db_instance import db
 from .logging_setup import logger
-from .models import Listing, ListingAnalysis, ListingPhoto, PriceHistory, listing_categories
+from .models import Listing, ListingAnalysis, ListingPhoto, PriceHistory, WatchedListing, listing_categories
 
 BATCH = 1000
 
@@ -75,10 +75,12 @@ def unassigned_filter(query):
     Review-pending listings are deliberately excluded: those are queued for
     *your* judgement, and sweeping them up with the junk would throw away work
     you haven't done yet. Dismissed ones are fair game — you already said no.
+    Neither is anything on the watchlist, which you saved by hand.
     """
     return query.filter(
         Listing.car_model_id.is_(None),
         db.or_(Listing.review_state.is_(None), Listing.review_state != "pending"),
+        Listing.fb_id.notin_(db.session.query(WatchedListing.listing_id)),
     )
 
 

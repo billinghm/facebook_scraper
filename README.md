@@ -236,6 +236,30 @@ sorted by profit for the work. Cars ruled out by the owner's limits are hidden u
 *Include ruled out* is ticked, and one whose asking price has changed since says what
 it was judged at. A listing's own page shows the verdict in full, repair by repair.
 
+### Below market
+
+Every scan ends by pricing the cars for sale (`valuation.py`, with the estimator
+described next) and saving the result on the listing. A card says how far below the
+market a car is when its price is in the cheapest quarter of cars like it, at least
+10% under their median, and the estimate rests on enough of them (medium or high
+confidence). Under 40% of the median nothing is said: that's a deposit, a typo or a
+scam. Only a car that would count as a comparable is priced, so one described as
+damaged never shows as cheap; a marked one whose description hasn't been fetched yet
+is fetched ahead of the rest, since that's where the damage is admitted. *Most below
+market* sorts by it, and a listing's own page shows the market figure either way.
+Model and year are matched, trim isn't: a base model of a car that mostly sells in a
+dearer trim can look cheaper than it is.
+
+### Watchlist
+
+The star on a card, or *Watch* on a listing's page, saves a car with a note. After
+every scan (`watchlist.py`) one email covers whatever happened to the cars on it: a
+lower price, an auction ending within three hours, or sold, ended or no longer listed.
+Each is said once. A bid going up isn't reported, and neither is a price changed to a
+placeholder. Watched Marketplace cars are rechecked every three hours or so instead of
+every two days (not overnight), never deleted with the unmatched, and the email can be
+switched off on the Reports page.
+
 ### Resale prices come from real comparables, Brisbane first
 
 `pricing.py` estimates what a car is worth **once repaired**, from clean,
@@ -381,6 +405,7 @@ comparables or the 7% haggle.
 |---|---|
 | `models.py` | Schema + the LLM-facing render helpers |
 | `matcher.py` | Scoring and the full rebuild, both axes. Read the docstring for why it isn't `token_set_ratio`, and `phrase_score` for why categories need locality |
+| `valuation.py`, `watchlist.py` | What each car for sale is worth; the cars you're watching and their email |
 | `runner.py` | Single-writer job runner: file lock, status file, click coalescing |
 | `tasks.py` | CLI entry point for the timers and manual runs |
 | `scrapers/` | Session bootstrap, GraphQL client, sweep, enrichment, parsing |

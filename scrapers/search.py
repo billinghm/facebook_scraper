@@ -29,7 +29,7 @@ from ..db_instance import db
 from ..logging_setup import logger
 from ..models import (SOURCE_FACEBOOK, CarModel, CategoryPlace, CategoryScanState,
                       Listing, PriceHistory, ScanState, SearchCategory,
-                      SearchLocation, listing_categories, place_key, utcnow)
+                      SearchLocation, WatchedListing, listing_categories, place_key, utcnow)
 from . import images, public_search
 from .bootstrap import SessionExpired
 from .gql_client import GraphQLError, search as gql_search
@@ -654,6 +654,7 @@ def deactivate_stale(days: int = 14) -> int:
              .filter(Listing.source == SOURCE_FACEBOOK,   # auction lots expire by auction_end
                      Listing.is_active.is_(True), Listing.last_seen_at < cutoff,
                      Listing.car_model_id.is_(None), db.not_(in_category),
+                     Listing.fb_id.notin_(db.session.query(WatchedListing.listing_id)),
                      db.or_(Listing.review_state.is_(None),
                             Listing.review_state != "pending"))
              .all())

@@ -20,6 +20,7 @@ Usage:
     python tasks.py purge-unmatched --yes   # delete them (disk reclamation only), under the lock
     python tasks.py wait-idle        # block until no scrape is running, then exit
     python tasks.py price-snapshot   # record today's resale prices (also runs in "all")
+    python tasks.py market-prices    # what each car for sale is worth (also runs in "all")
     python tasks.py geocode-places [--limit N]   # geocode learned place labels, auto-disable far ones
     python tasks.py price honda jazz 2009   # resale estimate from Facebook comparables
     python tasks.py setup-mx5        # create the "MX-5 Parts" category (idempotent)

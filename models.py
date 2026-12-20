@@ -19,6 +19,8 @@ import json
 import os
 from datetime import datetime, timezone
 
+from sqlalchemy.ext.hybrid import hybrid_property
+
 from .db_instance import db, BIND_KEY
 
 # Global classification bands, overridable per CarModel. A listing scoring at or
@@ -125,6 +127,10 @@ _ADDED_COLUMNS = [
     ("listing", "driveable", "BOOLEAN"),
     ("listing", "starts", "BOOLEAN"),
     ("listing", "has_keys", "BOOLEAN"),
+    ("listing", "market_price", "FLOAT"),
+    ("listing", "market_low", "FLOAT"),
+    ("listing", "market_confidence", "VARCHAR"),
+    ("listing", "market_n", "INTEGER"),
     # Place geography: how far a learned place is from its category's anchor,
     # whether the geocoder switched it off, and whether the user has since
     # overruled that (after which automation never touches it again).
@@ -139,6 +145,10 @@ _ADDED_COLUMNS = [
 _ADDED_INDEXES = [
     ("ix_listing_source", "listing", "source"),
 ]
+
+# When a listing is marked below market (Listing.below_market)
+BADGE_CONFIDENCE = ("high", "medium")
+BADGE_MIN, BADGE_FLOOR = 0.10, 0.40
 
 SOURCE_FACEBOOK = "facebook"
 # Display names for the ``Listing.source`` filter and badges.
@@ -1126,6 +1136,15 @@ class Listing(db.Model):
     is_sold = db.Column(db.Boolean, nullable=False, default=False)
     is_active = db.Column(db.Boolean, nullable=False, default=True)
 
+    # ── Worth (valuation.py, after every scan) ──
+    # The median and lower quartile of what comparable cars ask, how far to trust
+    # it ("high", "medium", "low") and how many there were. NULL: not a car that
+    # can be priced, or too few like it.
+    market_price = db.Column(db.Float)
+    market_low = db.Column(db.Float)
+    market_confidence = db.Column(db.String)
+    market_n = db.Column(db.Integer)
+
     # ── Raw payloads ──
     # Facebook returns far more than we model. Keeping the raw JSON means a
     # field we didn't think to extract can be back-filled by re-parsing, without
@@ -1256,6 +1275,27 @@ class Listing(db.Model):
             return f"ends in {hours}h {rem // 60}m"
         return f"ends in {max(rem // 60, 1)}m"
 
+    @hybrid_property
+    def below_market(self) -> float | None:
+        """Per cent under the market, or None when it isn't worth saying: the price is
+        not in the cheapest quarter of cars like it, the estimate is a weak one, or it
+        is so low (under 40%) that it's a deposit, a typo or a scam, not a bargain."""
+        price, market, low = self.price_amount, self.market_price, self.market_low
+        if (price is None or market is None or low is None or self.price_is_placeholder or self.is_auction
+                or self.market_confidence not in BADGE_CONFIDENCE
+                or price >= low or price > market * (1 - BADGE_MIN) or price < market * BADGE_FLOOR):
+            return None
+        return (market - price) / market * 100
+
+    @below_market.inplace.expression
+    @classmethod
+    def _below_market_sql(cls):
+        return db.case((db.and_(
+            cls.market_price > 0, cls.price_is_placeholder.isnot(True), cls.source == SOURCE_FACEBOOK,
+            cls.market_confidence.in_(BADGE_CONFIDENCE), cls.price_amount < cls.market_low,
+            cls.price_amount <= cls.market_price * (1 - BADGE_MIN), cls.price_amount >= cls.market_price * BADGE_FLOOR),
+            (cls.market_price - cls.price_amount) / cls.market_price * 100), else_=None)
+
     @property
     def age_days(self) -> int | None:
         """Best-effort age: how long since the seller listed it, falling back to
@@ -1320,6 +1360,22 @@ class ListingPhoto(db.Model):
     __table_args__ = (
         db.UniqueConstraint("listing_id", "idx", name="uix_photo_listing_idx"),
     )
+
+
+class WatchedListing(db.Model):
+    """A car you're watching (watchlist.py). The last three columns are what you have
+    been told, so nothing is said twice however often the job runs."""
+    __bind_key__ = BIND_KEY
+
+    listing_id = db.Column(db.String, db.ForeignKey("listing.fb_id", ondelete="CASCADE"), primary_key=True)
+    note = db.Column(db.Text)
+    added_at = db.Column(db.DateTime, default=utcnow)
+    price_added = db.Column(db.Float)
+    price_told = db.Column(db.Float)          # the price a drop is measured from
+    ending_told = db.Column(db.DateTime)      # the auction end you were warned of
+    gone_told = db.Column(db.Boolean, nullable=False, default=False)
+
+    listing = db.relationship("Listing")
 
 
 class PriceHistory(db.Model):

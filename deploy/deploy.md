@@ -294,6 +294,8 @@ table says so.
 | `FB_REPORT_FILL_BUDGET` | 40 | Listings enriched right before a report, after its searches. |
 | `FB_RECHECK_BUDGET` | 8 | Classified listings whose item page is re-fetched per run: still for sale, current price. One request each. 0 disables. |
 | `FB_RECHECK_MIN_AGE_HOURS` | 48 | A listing is rechecked only when neither a recheck nor a search has seen it for this long. |
+| `FB_WATCHED_MIN_AGE_HOURS` | 3 | The same for a car on the watchlist. They go first, out of the same `FB_RECHECK_BUDGET`, so about 20 watched Marketplace cars use all of it. |
+| `WATCH_AUCTION_LEAD_HOURS` | 3 | How long before a watched auction ends to email about it. |
 | `FB_CONFIRM_MAX_AGE_HOURS` | 2 | Right before the fixer or MX-5/R33 email, each Facebook listing in it not checked within this many hours has its item page fetched again; sold or gone ones are left out. 0 disables. |
 | `FB_MIN_INTERVAL` | 3 | Shortest random gap between Facebook requests, in seconds. |
 | `FB_MAX_INTERVAL` | 12 | Longest; default 4x the shortest. |

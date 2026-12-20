@@ -19,7 +19,7 @@ from .. import pacing
 from ..db_instance import db
 from ..logging_setup import logger
 from ..models import (SOURCE_FACEBOOK, Listing, ListingPhoto, PriceHistory,
-                      listing_categories, utcnow)
+                      WatchedListing, listing_categories, utcnow)
 from . import images
 from .parse import parse_detail_payload
 from .session import INSTANCE_DIR, load_gql_session
@@ -65,6 +65,11 @@ def recheck_min_age_hours() -> int:
     checked AND since a search last saw it (a search sighting is as good as a
     check: the listing was live and its price came with it)."""
     return _env_int("FB_RECHECK_MIN_AGE_HOURS", 48)
+
+
+def watched_min_age_hours() -> int:
+    """The same for a car on the watchlist, which goes to the front of the queue."""
+    return _env_int("FB_WATCHED_MIN_AGE_HOURS", 3)
 
 
 # ── Removed listings ──────────────────────────────────────────────────────────
@@ -327,10 +332,11 @@ def main(budget: int | None = None) -> dict:
     # description, so they cannot even be classified until enriched, and a
     # local hunt is small enough to clear in a run or two. Model matches next:
     # already classified from the title, enrichment adds the listing date and
-    # the specs. Then the bulk, newest first.
+    # the specs. So are cars marked below market: the description is what says
+    # whether one is a bargain or a wreck. Then the bulk, newest first.
     tier = db.case(
         (db.or_(in_category, Listing.found_via_category_id.isnot(None)), 0),
-        (Listing.car_model_id.isnot(None), 1),
+        (db.or_(Listing.car_model_id.isnot(None), Listing.below_market.isnot(None)), 1),
         else_=2,
     )
     pending = (Listing.query
@@ -441,7 +447,8 @@ def recheck() -> dict:
     Least-recently-checked first, ``FB_RECHECK_BUDGET`` per run: a small local
     hunt is re-verified every few runs while a large model corpus cycles slowly.
     Listings never enriched are left to ``main``; that fetch is their first
-    check.
+    check. Watched ones (watchlist.py) come first, whatever they are, and far
+    more often: you asked to be told when the price moves.
     """
     budget = recheck_budget()
     stats = {"checked": 0, "live": 0, "gone": 0, "sold": 0, "price_changes": 0, "missed": 0}
@@ -453,16 +460,17 @@ def recheck() -> dict:
     in_category = (db.session.query(listing_categories.c.listing_id)
                    .filter(listing_categories.c.listing_id == Listing.fb_id)
                    .exists())
+    watched = Listing.fb_id.in_(db.session.query(WatchedListing.listing_id))
+    looked = db.func.coalesce(Listing.last_checked_at, Listing.detail_fetched_at)
+    soon = utcnow() - timedelta(hours=watched_min_age_hours())
     pending = (Listing.query
                .filter(Listing.is_active.is_(True), Listing.is_sold.is_(False),
                        Listing.source == SOURCE_FACEBOOK,
-                       Listing.detail_fetched_at.isnot(None),
-                       db.func.coalesce(Listing.last_checked_at,
-                                        Listing.detail_fetched_at) <= cutoff,
-                       db.or_(Listing.last_seen_at.is_(None), Listing.last_seen_at <= cutoff),
-                       db.or_(Listing.car_model_id.isnot(None), in_category))
-               .order_by(db.func.coalesce(Listing.last_checked_at,
-                                          Listing.detail_fetched_at).asc())
+                       db.or_(db.and_(watched, db.or_(looked.is_(None), looked <= soon)),
+                              db.and_(Listing.detail_fetched_at.isnot(None), looked <= cutoff,
+                                      db.or_(Listing.last_seen_at.is_(None), Listing.last_seen_at <= cutoff),
+                                      db.or_(Listing.car_model_id.isnot(None), in_category))))
+               .order_by(db.case((watched, 0), else_=1), looked.asc())
                .limit(budget).all())
     stats["checked"] = len(pending)
     if not pending:

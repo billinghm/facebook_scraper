@@ -1,8 +1,10 @@
+from datetime import timedelta
+
 from flask import flash, jsonify, redirect, render_template, request, url_for
 from sqlalchemy import func
 from sqlalchemy.orm import joinedload, selectinload
 
-from . import facebook_bp
+from . import facebook_bp, watchlist
 from .analysis import verdicts
 from .db_instance import db
 from .logging_setup import logger
@@ -11,7 +13,7 @@ from .matcher import normalize, score_title
 from .models import (DEFAULT_CATEGORIES, DEFAULT_PART_TERMS, CarBrand, CarModel, ListingAnalysis,
                      CategoryExclusion, CategoryPlace, CategoryTerm, FB_SCOPES, Listing,
                      ModelKeyword, PartTerm, SearchCategory, SearchLocation,
-                     SOURCE_FACEBOOK, SOURCE_LABELS, listing_categories, place_key,
+                     SOURCE_FACEBOOK, SOURCE_LABELS, WatchedListing, listing_categories, place_key,
                      utcnow)
 from .refresh import get_status, start_refresh
 from .runner import PAGE_JOBS
@@ -123,6 +125,7 @@ _SORTS = {
     "price_desc": lambda: Listing.price_amount.desc().nulls_last(),
     "km_asc":     lambda: Listing.odometer_km.asc().nulls_last(),
     "year_desc":  lambda: Listing.year.desc().nulls_last(),
+    "below":      lambda: Listing.below_market.desc().nulls_last(),
 }
 
 
@@ -264,6 +267,7 @@ def _listings_context() -> dict:
 
     return {
         "pagination": pagination, "filters": f, "states": states, "undated": undated,
+        "watched": watchlist.watched_ids(pagination.items),
         "source_labels": SOURCE_LABELS, "auction_sites": AUCTION_SITES,
         "brands": CarBrand.query.order_by(CarBrand.name).all(),
         "models": (CarModel.query.options(joinedload(CarModel.brand))
@@ -335,6 +339,7 @@ def listing_detail(fb_id):
     return render_template(
         "facebook_scraper/listing_detail.html",
         listing=listing, similar=similar, verdict=verdicts.for_listing(fb_id),
+        watched=db.session.get(WatchedListing, fb_id),
         models=(CarModel.query.options(joinedload(CarModel.brand))
                 .filter(CarModel.enabled.is_(True)).order_by(CarModel.name).all()),
     )
@@ -352,6 +357,51 @@ def verdicts_page():
                   .paginate(page=request.args.get("page", 1, type=int), per_page=VERDICTS_PER_PAGE, error_out=False))
     return render_template("facebook_scraper/verdicts.html", filters=filters, pagination=pagination,
                            verdicts=[verdicts.view(row) for row in pagination.items])
+
+
+# ── On a host's front page ────────────────────────────────────────────────────
+NEW_FOR = timedelta(days=7)
+
+
+@facebook_bp.route("/api/front")
+def front_lines():
+    """A line or two for the app's card: strong buys judged this week and still for sale,
+    and the next watched auction to end within a day."""
+    now, lines = utcnow(), []
+    new = verdicts.query(show="strong_buy").filter(ListingAnalysis.analysed_at >= now - NEW_FOR).count()
+    if new:
+        lines.append({"text": f"{new} new strong buy{'s' * (new != 1)}",
+                      "url": url_for("facebook.verdicts", show="strong_buy", sort="newest")})
+    ending = (Listing.query.join(WatchedListing, WatchedListing.listing_id == Listing.fb_id)
+              .filter(Listing.is_active.is_(True), Listing.auction_end > now, Listing.auction_end < now + timedelta(days=1))
+              .order_by(Listing.auction_end).first())
+    if ending:
+        lines.append({"text": f"Watched auction {ending.auction_ends_in}", "url": url_for("facebook.watchlist"), "soon": True})
+    return jsonify(lines=lines)
+
+
+# ── The watchlist ─────────────────────────────────────────────────────────────
+@facebook_bp.route("/watchlist", endpoint="watchlist")
+def watchlist_page():
+    return render_template("facebook_scraper/watchlist.html", rows=watchlist.rows())
+
+
+@facebook_bp.route("/listing/<path:fb_id>/watch", methods=["POST"])
+def listing_watch(fb_id):
+    """on=1 watches it (and saves the note, when one is sent); on=0 stops."""
+    listing = db.session.get(Listing, fb_id)
+    if listing is None:
+        return render_template("facebook_scraper/404.html"), 404
+    on = request.form.get("on") != "0"
+    if on:
+        watchlist.watch(listing, request.form.get("note"))
+    else:
+        watchlist.unwatch(fb_id)
+    if request.headers.get("HX-Request"):
+        return render_template("facebook_scraper/_watch_star.html", fb_id=fb_id, on=on)
+    if request.form.get("back") == "list":
+        return redirect(url_for("facebook.watchlist"))
+    return redirect(url_for("facebook.listing_detail", fb_id=fb_id))
 
 
 @facebook_bp.route("/listing/<path:fb_id>/assign", methods=["POST"])

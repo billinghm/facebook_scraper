@@ -56,7 +56,7 @@
 
 <div class="row g-3">
     {% for l in pagination.items %}
-    <div class="col-sm-6 col-lg-4 col-xxl-3">
+    <div class="col-sm-6 col-lg-4 col-xxl-3" style="position:relative;">
         {# An auction lot links straight to the auction site: the lot page is
            where you bid, and its photos and condition report are richer than
            anything stored here. Facebook listings open the local detail page. #}
@@ -110,6 +110,11 @@
                         {% if l.driveable is false or l.starts is false %} · non-runner{% endif %}
                     </div>
                 {% endif %}
+                {% if l.below_market is not none %}
+                    <span class="chip chip-good mt-2" title="Market about {{ '${:,.0f}'.format(l.market_price) }}, from {{ l.market_n }} like it · {{ l.market_confidence }} confidence">
+                        {{ l.below_market | round | int }}% below market
+                    </span>
+                {% endif %}
                 {% if l.car_model %}
                     <span class="chip chip-pos mt-2">
                         {{ l.car_model.display_name }}
@@ -125,6 +130,7 @@
                 {% endfor %}
             </div>
         </a>
+        {% with fb_id = l.fb_id, on = l.fb_id in watched %}{% include "facebook_scraper/_watch_star.html" %}{% endwith %}
     </div>
     {% endfor %}
 </div>

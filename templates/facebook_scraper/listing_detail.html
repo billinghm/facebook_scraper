@@ -80,8 +80,14 @@
                         <i class="bi bi-graph-down-arrow me-1"></i>{{ listing.price_drop_summary }}
                     </div>
                 {% endif %}
+                <div class="mt-1">{% with l = listing %}{% include "facebook_scraper/_market.html" %}{% endwith %}</div>
+                <form class="d-flex gap-1 mt-3" method="post" action="{{ url_for('facebook.listing_watch', fb_id=listing.fb_id) }}">
+                    <input class="form-control form-control-sm" name="note" value="{{ watched.note or '' if watched else '' }}" maxlength="500" placeholder="Note" aria-label="Note">
+                    <button class="btn btn-soft btn-sm" style="white-space:nowrap;" name="on" value="1">{% if watched %}Save{% else %}<i class="bi bi-star me-1"></i>Watch{% endif %}</button>
+                    {% if watched %}<button class="btn btn-soft btn-sm" style="white-space:nowrap;" name="on" value="0"><i class="bi bi-star-fill me-1"></i>Stop</button>{% endif %}
+                </form>
                 {% if listing.url %}
-                <a class="btn btn-fb w-100 mt-3" href="{{ listing.url }}" target="_blank" rel="noopener noreferrer">
+                <a class="btn btn-fb w-100 mt-2" href="{{ listing.url }}" target="_blank" rel="noopener noreferrer">
                     <i class="bi bi-box-arrow-up-right me-1"></i>Open on {{ listing.source_label }}
                 </a>
                 {% endif %}

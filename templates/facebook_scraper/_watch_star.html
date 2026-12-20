@@ -1,0 +1,5 @@
+{# The star on a listing's card. fb_id, on #}
+<button class="watch-star {{ 'is-on' if on }}" type="button" aria-pressed="{{ 'true' if on else 'false' }}"
+        title="{{ 'Stop watching' if on else 'Watch' }}" aria-label="{{ 'Stop watching' if on else 'Watch' }}"
+        hx-post="{{ url_for('facebook.listing_watch', fb_id=fb_id) }}" hx-vals='{"on": "{{ 0 if on else 1 }}"}'
+        hx-swap="outerHTML"><i class="bi bi-star{{ '-fill' if on }}"></i></button>

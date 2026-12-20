@@ -1,0 +1,7 @@
+{# What cars like this one ask, on its own page and the watchlist. l: the listing #}
+{% if l.market_price and not l.price_is_placeholder %}
+<div class="text-dim" style="font-size:.82rem;" title="{{ l.market_confidence }} confidence">
+    Market about {{ '${:,.0f}'.format(l.market_price) }} · {{ l.market_n }} like it{% if l.market_confidence == 'low' %} · rough{% endif %}
+</div>
+{% endif %}
+{% if l.below_market is not none %}<span class="chip chip-good mt-1">{{ l.below_market | round | int }}% below market</span>{% endif %}

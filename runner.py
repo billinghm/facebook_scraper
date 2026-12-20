@@ -27,6 +27,8 @@ from .analysis.mx5_parts import main as run_mx5_report, refresh_searches as run_
 from .geo import main as run_geocode_places
 from . import health, pacing
 from .logging_setup import logger
+from .valuation import main as run_market_prices
+from .watchlist import run as run_watchlist
 from .maintenance import purge_unmatched, purge_unmatched_anyway, run_backfill
 from .matcher import run_matching
 from .pricing import take_snapshot as run_price_snapshot
@@ -79,6 +81,10 @@ STEPS = {
     # Price history. DB-only and idempotent per day (a second run updates
     # that day's rows), so it can ride along with every scrape.
     "price_snapshot": ("Price history snapshot", run_price_snapshot),
+    # What each car for sale is worth, for the "below market" mark. DB-only.
+    "market_prices": ("Market prices", run_market_prices),
+    # The watchlist's email: price drops, auctions about to end, cars gone.
+    "watchlist": ("Watchlist", run_watchlist),
     # Not a scrape: it spends the owner's Claude usage on listings already in
     # the DB. It lives here anyway because it writes the DB, and everything that
     # writes the DB goes through the one lock.
@@ -125,7 +131,10 @@ JOBS = {
     # all: also snapshots prices. It is the job that runs whenever the server
     # is up, so history accrues on every day the box is on — a dedicated
     # daily timer would just miss the days it happened to be off.
-    "all":     ["backfill_categories", "search", "geocode_places", "detail", "recheck", "match", "price_snapshot"],
+    "all":     ["backfill_categories", "search", "geocode_places", "detail", "recheck", "match", "price_snapshot",
+                "market_prices", "watchlist"],
+    # market-prices: just the estimates (tasks.py market-prices).
+    "market-prices": ["market_prices"],
     # geocode-places: manual backfill (tasks.py geocode-places [--limit N]).
     "geocode-places": ["geocode_places"],
     "price-snapshot": ["price_snapshot"],
@@ -146,7 +155,7 @@ JOBS = {
     # has its own six-hourly timer and its own budget (FB_AUCTION_BUDGET), and
     # the Facebook pipeline must not wait on, or be slowed by, a third-party site.
     # slattery_sold records what the Slattery lots that have ended since sold for.
-    "auctions": ["auctions", "slattery_sold", "last_bids", "match", "auction_photos"],
+    "auctions": ["auctions", "slattery_sold", "last_bids", "match", "watchlist", "auction_photos"],
     # slattery-sold: manual run (tasks.py slattery-sold [--limit N] [--backfill N]).
     "slattery-sold": ["slattery_sold"],
     # purge: delete the listings matching no model (tasks.py purge-unmatched --yes).

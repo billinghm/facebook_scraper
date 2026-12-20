@@ -30,7 +30,7 @@ class Switches(unittest.TestCase):
         self.addCleanup(reset)
 
     def test_everything_is_on_until_switched_off(self):
-        self.assertEqual(report_toggles.states(), {"fixers": True, "mx5": True, "r33": True})
+        self.assertEqual(report_toggles.states(), {"fixers": True, "mx5": True, "r33": True, "watchlist": True})
         report_toggles.set_enabled("fixers", False)
         self.assertFalse(report_toggles.enabled("fixers"))
         self.assertTrue(report_toggles.enabled("mx5"))
@@ -82,16 +82,16 @@ class Page(unittest.TestCase):
         html = self.client.get("/facebook/reports").get_data(as_text=True)
         for label in ("Fixer report", "MX-5 parts", "R33 Skylines"):
             self.assertIn(label, html)
-        self.assertEqual(html.count("Switch off"), 3)
+        self.assertEqual(html.count("Switch off"), 4)
         r = self.client.post("/facebook/reports/fixers/toggle")
         self.assertEqual(r.status_code, 302)
         self.assertFalse(report_toggles.enabled("fixers"))
         html = self.client.get("/facebook/reports").get_data(as_text=True)
-        self.assertEqual((html.count("Switch off"), html.count("Switch on")), (2, 1))
+        self.assertEqual((html.count("Switch off"), html.count("Switch on")), (3, 1))
         self.client.post("/facebook/reports/fixers/toggle")
         self.assertTrue(report_toggles.enabled("fixers"))
         self.client.post("/facebook/reports/bogus/toggle")              # ignored
-        self.assertEqual(report_toggles.states(), {"fixers": True, "mx5": True, "r33": True})
+        self.assertEqual(report_toggles.states(), {"fixers": True, "mx5": True, "r33": True, "watchlist": True})
 
 
 class FixersOff(test_fixers.Base):
