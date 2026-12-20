@@ -228,6 +228,14 @@ once per listing, with all its photos, only for the judgement. See "Scope, and
 the MX-5 parts report" above, `analysis/fixers.py`, and `deploy/deploy.md`.
 If the CLI is out of usage, logged out or overloaded, both reports pause (`instance/claude_pause.json`, an alert in `instance/alerts.json`, no listing loses a retry); see `tasks.py claude-status` / `claude-resume` and deploy.md.
 
+### Verdicts on the pages
+
+**Verdicts** lists every project car still for sale that the fixer report has judged
+(`analysis/verdicts.py`, read-only): likely profit, hours, repairs, resale and risk,
+sorted by profit for the work. Cars ruled out by the owner's limits are hidden until
+*Include ruled out* is ticked, and one whose asking price has changed since says what
+it was judged at. A listing's own page shows the verdict in full, repair by repair.
+
 ### Resale prices come from real comparables, Brisbane first
 
 `pricing.py` estimates what a car is worth **once repaired**, from clean,

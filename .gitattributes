@@ -3,3 +3,5 @@
 deploy/*.service text eol=lf
 deploy/*.timer text eol=lf
 deploy/*.env.example text eol=lf
+# Browser libraries, byte for byte as published.
+static/vendor/** -text

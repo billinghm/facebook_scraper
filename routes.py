@@ -3,15 +3,18 @@ from sqlalchemy import func
 from sqlalchemy.orm import joinedload, selectinload
 
 from . import facebook_bp
+from .analysis import verdicts
 from .db_instance import db
 from .logging_setup import logger
+from .maintenance import purge_refusal, unassigned_filter
 from .matcher import normalize, score_title
-from .models import (DEFAULT_CATEGORIES, DEFAULT_PART_TERMS, CarBrand, CarModel,
+from .models import (DEFAULT_CATEGORIES, DEFAULT_PART_TERMS, CarBrand, CarModel, ListingAnalysis,
                      CategoryExclusion, CategoryPlace, CategoryTerm, FB_SCOPES, Listing,
                      ModelKeyword, PartTerm, SearchCategory, SearchLocation,
                      SOURCE_FACEBOOK, SOURCE_LABELS, listing_categories, place_key,
                      utcnow)
 from .refresh import get_status, start_refresh
+from .runner import PAGE_JOBS
 from .scrapers.search import category_budget
 
 
@@ -105,21 +108,6 @@ def _int_or_none(name: str):
 # ── Listings ──────────────────────────────────────────────────────────────────
 PER_PAGE = 48
 
-
-def unassigned_filter(query):
-    """Listings that resolved to no model AND aren't waiting on a decision.
-
-    One definition, shared by the grid, the delete button and the CLI, so they
-    can never disagree about what's about to be removed.
-
-    Review-pending listings are deliberately excluded: those are queued for
-    *your* judgement, and sweeping them up with the junk would throw away work
-    you haven't done yet. Dismissed ones are fair game — you already said no.
-    """
-    return query.filter(
-        Listing.car_model_id.is_(None),
-        db.or_(Listing.review_state.is_(None), Listing.review_state != "pending"),
-    )
 
 # Sort key → column expression. NULLs always last, so listings missing a field
 # sink rather than heading the list.
@@ -294,52 +282,24 @@ def home():
 
 @facebook_bp.route("/listings/purge-unmatched", methods=["POST"])
 def purge_unmatched():
-    """Delete every listing that resolved to no model.
+    """Delete every listing that resolved to no model (maintenance.purge_unmatched).
 
-    This is the one place the app deletes data — everywhere else a listing that
-    disappears just flips ``is_active``, because sold history is signal. Here
-    the rows are genuinely worthless: cars that aren't in your taxonomy at all.
-
-    Cached images are removed too; they live on disk, outside the cascade, and
-    would otherwise pile up as orphans forever.
-    """
-    from .scrapers.images import delete_images
-
-    doomed = unassigned_filter(Listing.query).all()
-    if not doomed:
+    It rewrites the database, so it runs as a job under the same lock as a scrape
+    rather than racing one."""
+    count = unassigned_filter(Listing.query).count()
+    if not count:
         flash("Nothing to delete — every listing is either matched or awaiting review.", "info")
         return redirect(request.referrer or url_for("facebook.home"))
-
-    # Guard against the taxonomy-collapse footgun. Deleting a brand unassigns
-    # every listing that matched it, so a mis-click on /cars can turn thousands
-    # of perfectly good rows "unmatched" — at which point this button looks
-    # entirely reasonable and would destroy the lot. A near-total wipe almost
-    # always means the taxonomy is broken, not that the data is junk.
-    total = Listing.query.count()
-    if total and len(doomed) / total > 0.8 and not request.form.get("force"):
-        flash(
-            f"Refusing to delete {len(doomed)} of {total} listings ({len(doomed) / total:.0%}) "
-            f"in one go. That usually means a brand or model was removed from the taxonomy "
-            f"rather than that the listings are junk — check the Cars page, re-add anything "
-            f"missing and rematch first. Re-submit to override if you're certain.",
-            "error",
-        )
+    force = bool(request.form.get("force"))
+    refusal = None if force else purge_refusal()
+    if refusal:
+        flash(refusal + " Re-submit to override if you're certain.", "error")
         return redirect(request.referrer or url_for("facebook.home", status="unmatched"))
-
-    paths = [l.thumbnail_path for l in doomed]
-    for listing in doomed:
-        paths.extend(p.local_path for p in listing.photos)
-
-    count = len(doomed)
-    for listing in doomed:
-        db.session.delete(listing)
-    db.session.commit()
-
-    files = delete_images(paths)
-    logger.info("Purged %d unmatched listings and %d cached images", count, files)
-    flash(f"Deleted {count} unmatched listing{'' if count == 1 else 's'} "
-          f"and {files} cached image{'' if files == 1 else 's'}. "
-          f"Review-pending listings were left alone.", "info")
+    if start_refresh("purge-anyway" if force else "purge"):
+        flash(f"Deleting {count} unmatched listing{'' if count == 1 else 's'}. "
+              f"Review-pending listings are left alone.", "info")
+    else:
+        flash("A run is already in progress; try again when it finishes.", "warning")
     return redirect(request.referrer or url_for("facebook.home"))
 
 
@@ -374,10 +334,24 @@ def listing_detail(fb_id):
 
     return render_template(
         "facebook_scraper/listing_detail.html",
-        listing=listing, similar=similar,
+        listing=listing, similar=similar, verdict=verdicts.for_listing(fb_id),
         models=(CarModel.query.options(joinedload(CarModel.brand))
                 .filter(CarModel.enabled.is_(True)).order_by(CarModel.name).all()),
     )
+
+
+# ── Claude's verdicts on project cars ─────────────────────────────────────────
+VERDICTS_PER_PAGE = 24
+
+
+@facebook_bp.route("/verdicts", endpoint="verdicts")
+def verdicts_page():
+    filters = {"show": request.args.get("show") or "good", "channel": request.args.get("channel") or "all",
+               "sort": request.args.get("sort") or "score", "ruled_out": bool(request.args.get("ruled_out"))}
+    pagination = (verdicts.query(**filters).options(joinedload(ListingAnalysis.listing))
+                  .paginate(page=request.args.get("page", 1, type=int), per_page=VERDICTS_PER_PAGE, error_out=False))
+    return render_template("facebook_scraper/verdicts.html", filters=filters, pagination=pagination,
+                           verdicts=[verdicts.view(row) for row in pagination.items])
 
 
 @facebook_bp.route("/listing/<path:fb_id>/assign", methods=["POST"])
@@ -890,7 +864,10 @@ def rematch():
 # ── Scrape control ────────────────────────────────────────────────────────────
 @facebook_bp.route("/refresh", methods=["POST"])
 def refresh():
-    started = start_refresh(request.form.get("job") or "all")
+    job = request.form.get("job") or "all"
+    if job not in PAGE_JOBS:
+        return jsonify({"started": False, "error": "unknown job"}), 400
+    started = start_refresh(job)
     if not started:
         return jsonify({"started": False, **get_status()}), 409
     return jsonify({"started": True, **get_status()})

@@ -88,6 +88,36 @@
             </div>
         </div>
 
+        {% if verdict %}{% set v = verdict %}
+        <div class="fb-card mb-3">
+            <div class="fb-card-header d-flex justify-content-between align-items-center">
+                <h2 class="fb-card-title">Claude's verdict</h2>
+                <span class="band {{ v.band }}">{{ v.label }}{% if v.score is not none %} · {{ v.score }}{% endif %}</span>
+            </div>
+            <div class="fb-card-body">
+                {% include "facebook_scraper/_verdict_figures.html" %}
+                {% if v.fault %}<p class="mb-2" style="font-size:.85rem;"><strong>{{ v.fault }}</strong></p>{% endif %}
+                {% if v.summary %}<p class="mb-2" style="font-size:.85rem;">{{ v.summary }}</p>{% endif %}
+                {% if v.repairs %}
+                <table class="fb-table mb-2"><tbody>
+                    {% for r in v.repairs %}
+                    <tr><td>{{ r.item }}<div class="text-dim" style="font-size:.74rem;">{{ r.why or '' }}{% if r.evidence %}: {{ r.evidence }}{% endif %}{% if r.difficulty %} · {{ r.difficulty }}{% endif %}</div></td>
+                        <td class="text-end" style="white-space:nowrap;">{{ r.cost or '' }}</td></tr>
+                    {% endfor %}
+                </tbody></table>
+                {% endif %}
+                {% if v.job %}<span class="chip chip-mute">{{ v.job }}</span>{% endif %}
+                {% if v.risk %}<span class="chip {{ 'chip-neg' if v.risk == 'high' else 'chip-mute' }}">{{ v.risk }} hidden risk</span>{% endif %}
+                {% if v.confidence %}<span class="chip chip-mute">{{ v.confidence }} confidence</span>{% endif %}
+                {% if v.out %}<span class="chip chip-neg">ruled out: {{ v.out }}</span>{% endif %}
+                {% if v.judged_price %}<span class="chip chip-neg">judged at {{ v.judged_price }}</span>{% endif %}
+                {% for f in v.flags %}<span class="chip chip-neg">{{ f }}</span>{% endfor %}
+                {% for n in v.notes %}<span class="chip chip-mute">{{ n }}</span>{% endfor %}
+                <div class="text-faint mt-2" style="font-size:.74rem;">{{ v.model or '' }}{% if v.analysed_at %} · {{ v.analysed_at.strftime('%d %b') }}{% endif %}{% if not v.resale_guess %} · {{ v.comps }} comparables{% endif %}</div>
+            </div>
+        </div>
+        {% endif %}
+
         <div class="fb-card mb-3">
             <div class="fb-card-header"><h2 class="fb-card-title">Vehicle</h2></div>
             <table class="fb-table">

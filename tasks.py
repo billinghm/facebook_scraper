@@ -17,7 +17,7 @@ Usage:
     python tasks.py all --manual     # also clears the dashboard marker
     python tasks.py all --limit 1    # scan a single pair, for a first smoke test
     python tasks.py purge-unmatched         # dry run: count listings matching no model
-    python tasks.py purge-unmatched --yes   # delete them (disk reclamation only)
+    python tasks.py purge-unmatched --yes   # delete them (disk reclamation only), under the lock
     python tasks.py wait-idle        # block until no scrape is running, then exit
     python tasks.py price-snapshot   # record today's resale prices (also runs in "all")
     python tasks.py geocode-places [--limit N]   # geocode learned place labels, auto-disable far ones
@@ -359,28 +359,17 @@ def main(argv=None) -> int:
     # only when explicitly told to.
     if cmd == "purge-unmatched":
         from facebook_scraper.app import app
-        from facebook_scraper.db_instance import db
+        from facebook_scraper.maintenance import unassigned_filter
         from facebook_scraper.models import Listing
-        from facebook_scraper.routes import unassigned_filter
-        from facebook_scraper.scrapers.images import delete_images
 
         with app.app_context():
-            doomed = unassigned_filter(Listing.query).all()
             pending = Listing.query.filter_by(review_state="pending").count()
-            print(f"{len(doomed)} unmatched listing(s) would be deleted "
+            print(f"{unassigned_filter(Listing.query).count()} unmatched listing(s) would be deleted "
                   f"({pending} awaiting review are excluded).")
-            if "--yes" not in argv:
-                print("Dry run. Re-run with --yes to delete.")
-                return 0
-
-            paths = [l.thumbnail_path for l in doomed]
-            for listing in doomed:
-                paths.extend(p.local_path for p in listing.photos)
-                db.session.delete(listing)
-            db.session.commit()
-            files = delete_images(paths)
-            print(f"Deleted {len(doomed)} listing(s) and {files} cached image(s).")
-        return 0
+        if "--yes" not in argv:
+            print("Dry run. Re-run with --yes to delete (--force if it's most of them).")
+            return 0
+        cmd = "purge-anyway" if "--force" in argv else "purge"      # below, under the lock
 
     from facebook_scraper.runner import JOBS, run_job
     if cmd not in JOBS:

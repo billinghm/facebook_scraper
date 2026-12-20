@@ -27,7 +27,7 @@ from .analysis.mx5_parts import main as run_mx5_report, refresh_searches as run_
 from .geo import main as run_geocode_places
 from . import health, pacing
 from .logging_setup import logger
-from .maintenance import run_backfill
+from .maintenance import purge_unmatched, purge_unmatched_anyway, run_backfill
 from .matcher import run_matching
 from .pricing import take_snapshot as run_price_snapshot
 from .scrapers.auctions.ingest import main as run_auctions, main_photos as run_auction_photos
@@ -104,6 +104,9 @@ STEPS = {
     # The last real bid seen on lots that have now closed (Grays shows bids;
     # nobody but Slattery shows a sale price). Lower-bound evidence; never raises.
     "last_bids": ("Auction last bids", run_last_bids),
+    # The one bulk delete. Rewrites the DB, hence the lock.
+    "purge": ("Delete unmatched listings", purge_unmatched),
+    "purge_anyway": ("Delete unmatched listings", purge_unmatched_anyway),
 }
 
 # Named jobs = ordered lists of steps.
@@ -146,7 +149,14 @@ JOBS = {
     "auctions": ["auctions", "slattery_sold", "last_bids", "match", "auction_photos"],
     # slattery-sold: manual run (tasks.py slattery-sold [--limit N] [--backfill N]).
     "slattery-sold": ["slattery_sold"],
+    # purge: delete the listings matching no model (tasks.py purge-unmatched --yes).
+    # purge-anyway skips its "that's nearly everything" check.
+    "purge": ["purge"],
+    "purge-anyway": ["purge_anyway"],
 }
+# What a page may start by name (/refresh). Not the reports, which spend the owner's
+# Claude usage, nor the deletes: those have their own buttons or the command line.
+PAGE_JOBS = ("all", "search", "detail", "recheck", "rematch")
 
 
 def _now_iso() -> str:
@@ -169,6 +179,26 @@ def _write_status(**fields) -> None:
         logger.exception("Failed to write scrape status file")
 
 
+def _run_died() -> bool:
+    """True when the status file says "running" but nobody holds the run lock: the run
+    was killed (a power cut, a restart) before it could write its ending. The holder
+    writes the file before letting go, so it is read again once the lock proves free."""
+    if not _HAVE_FILELOCK:
+        return False
+    lock = FileLock(LOCK_PATH)
+    try:
+        lock.acquire(timeout=0)
+    except (Timeout, OSError):
+        return False
+    try:
+        with open(STATUS_PATH, encoding="utf-8") as fh:
+            return bool(json.load(fh).get("running"))
+    except (OSError, ValueError, AttributeError):
+        return False
+    finally:
+        lock.release()
+
+
 def read_status() -> dict:
     """Current run state for the dashboard. Never raises."""
     try:
@@ -176,6 +206,10 @@ def read_status() -> dict:
             status = json.load(fh)
     except (FileNotFoundError, ValueError):
         status = {"running": False, "result": None}
+    if status.get("running") and _run_died():
+        status.update(running=False,
+                      result={"success": False, "new_listings": 0, "error": "The run stopped before it finished.",
+                                "warnings": [], "job": status.get("job"), "steps": {}})
     # A fresh manual marker means a run is queued even before its subprocess has
     # taken the lock and written running=True — reflect that so the UI keeps
     # spinning instead of briefly reporting idle.
@@ -204,12 +238,43 @@ def create_manual_marker() -> bool:
     return True
 
 
+def note_manual_pid(pid: int) -> None:
+    """Record which process the marker stands for, so it stops counting if that dies.
+    Only into an existing marker: a quick run may already have finished and cleared it."""
+    try:
+        with open(MARKER_PATH, "r+", encoding="utf-8") as fh:
+            fh.seek(0)
+            fh.write(str(int(pid)))
+            fh.truncate()
+    except OSError:
+        pass
+
+
+def _marker_process_gone() -> bool:
+    """True when the marker names a process that is no longer our job. Only where /proc
+    can say so (Linux); elsewhere the marker's age decides, as before."""
+    try:
+        with open(MARKER_PATH, encoding="utf-8") as fh:
+            pid = int(fh.read())                    # a date until the process is known
+    except (OSError, ValueError):
+        return False
+    if not os.path.isdir("/proc/self"):
+        return False
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            return b"tasks.py" not in fh.read()     # empty for a process that was killed
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+
+
 def manual_marker_active() -> bool:
     try:
         age = time.time() - os.path.getmtime(MARKER_PATH)
     except OSError:
         return False
-    if age > MARKER_STALE_AFTER:
+    if age > MARKER_STALE_AFTER or _marker_process_gone():
         clear_manual_marker()
         return False
     return True

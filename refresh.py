@@ -14,7 +14,7 @@ import subprocess
 import sys
 
 from .logging_setup import logger
-from .runner import JOBS, clear_manual_marker, create_manual_marker, read_status
+from .runner import JOBS, clear_manual_marker, create_manual_marker, note_manual_pid, read_status
 
 # tasks.py lives next to this file. Manual runs use sys.executable — the same
 # (shared) venv running the portal, which carries every scrape dependency.
@@ -64,7 +64,7 @@ def start_refresh(job: str = "all") -> bool:
     env["FB_LOOKBACK_PAGES"] = "0"
 
     try:
-        _spawn([sys.executable, _TASKS_PY, job, "--manual"], env)
+        note_manual_pid(_spawn([sys.executable, _TASKS_PY, job, "--manual"], env).pid)
         logger.info("Launched manual '%s' subprocess (%s)", job, _TASKS_PY)
         return True
     except Exception:

@@ -1,0 +1,9 @@
+{# The money, shared by the Verdicts page and a listing's own page. v: verdicts.view() #}
+<dl class="verdict-figures">
+    {% if v.profit %}<div><dt>Likely profit</dt><dd class="{{ 'is-loss' if v.loss else 'is-good' }}">{{ v.profit }}</dd></div>{% endif %}
+    {% if v.hours %}<div><dt>Work and selling</dt><dd>~{{ v.hours }} h{% if v.rate and not v.loss %} · {{ v.rate }}/h{% endif %}</dd></div>{% endif %}
+    {% if v.repair_cost %}<div><dt>Repairs</dt><dd>{{ v.repair_cost }}</dd></div>{% endif %}
+    {% if v.resale %}<div><dt>Resale{{ ' (guess)' if v.resale_guess }}</dt><dd>{{ v.resale }}</dd></div>{% endif %}
+    {% if v.max_bid %}<div><dt>Max bid</dt><dd>{{ v.max_bid }}</dd></div>{% endif %}
+    {% if v.break_even %}<div><dt>Worst-case break-even</dt><dd>{{ v.break_even }}</dd></div>{% endif %}
+</dl>

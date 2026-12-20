@@ -1,0 +1,101 @@
+{% extends "facebook_scraper/base.html" %}
+{% block title %}Verdicts — Marketplace Scraper{% endblock %}
+
+{% macro page_url(page) -%}
+{{ url_for('facebook.verdicts', page=page, show=filters.show, channel=filters.channel, sort=filters.sort, ruled_out=1 if filters.ruled_out else None) }}
+{%- endmacro %}
+
+{% block content %}
+<div class="page-header d-flex flex-wrap align-items-end justify-content-between gap-2">
+    <h1>Verdicts</h1>
+    <span class="mono text-dim" style="font-size:.78rem;">{{ pagination.total }} car{{ '' if pagination.total == 1 else 's' }}</span>
+</div>
+
+<form method="get" class="fb-card mb-3" onchange="this.submit()">
+    <div class="fb-card-body py-2 row g-2 align-items-end">
+        <div class="col-6 col-md-3 col-xl-2">
+            <label class="form-label" for="v-show">Verdict</label>
+            <select class="form-select form-select-sm" id="v-show" name="show">
+                {% for key, label in [('good', 'Worth a look'), ('strong_buy', 'Strong buy'), ('pass', 'Pass'), ('all', 'All')] %}
+                    <option value="{{ key }}" {{ 'selected' if filters.show == key }}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-6 col-md-3 col-xl-2">
+            <label class="form-label" for="v-channel">Listings</label>
+            <select class="form-select form-select-sm" id="v-channel" name="channel">
+                {% for key, label in [('all', 'All'), ('marketplace', 'Marketplace'), ('auction', 'Auctions')] %}
+                    <option value="{{ key }}" {{ 'selected' if filters.channel == key }}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-6 col-md-3 col-xl-2">
+            <label class="form-label" for="v-sort">Sort</label>
+            <select class="form-select form-select-sm" id="v-sort" name="sort">
+                {% for key, label in [('score', 'Profit for the work'), ('profit', 'Most profit'), ('newest', 'Newest verdict'), ('ending', 'Auction ending soonest')] %}
+                    <option value="{{ key }}" {{ 'selected' if filters.sort == key }}>{{ label }}</option>
+                {% endfor %}
+            </select>
+        </div>
+        <div class="col-6 col-md-3 col-xl-2">
+            <label class="form-check m-0" style="font-size:.85rem;">
+                <input class="form-check-input" type="checkbox" name="ruled_out" value="1" {{ 'checked' if filters.ruled_out }}>
+                Include ruled out
+            </label>
+        </div>
+        <noscript><div class="col-auto"><button class="btn btn-soft btn-sm">Show</button></div></noscript>
+    </div>
+</form>
+
+{% if not verdicts %}
+<div class="fb-card"><div class="empty-state"><i class="bi bi-inbox"></i><p class="mb-0">No verdicts match.</p></div></div>
+{% endif %}
+
+<div class="row g-3">
+    {% for v in verdicts %}{% set l = v.listing %}
+    <div class="col-md-6 col-xxl-4">
+        <div class="fb-card h-100 d-flex flex-column">
+            <a class="d-block" style="position:relative;" href="{{ url_for('facebook.listing_detail', fb_id=l.fb_id) }}">
+                {% if l.thumbnail_path %}
+                    <img src="{{ url_for('facebook.static', filename=l.thumbnail_path) }}" alt="" loading="lazy"
+                         style="width:100%;height:190px;object-fit:cover;">
+                {% else %}
+                    <div style="height:190px;background:var(--bg-inset);display:flex;align-items:center;justify-content:center;color:var(--text-muted);"><i class="bi bi-image fs-3"></i></div>
+                {% endif %}
+                <span class="band {{ v.band }}" style="position:absolute;top:8px;left:8px;">{{ v.label }}{% if v.score is not none %} · {{ v.score }}{% endif %}</span>
+                {% if v.auction %}<span class="band band-review" style="position:absolute;top:8px;right:8px;"><i class="bi bi-hammer me-1"></i>{{ l.source_label }}</span>{% endif %}
+            </a>
+            <div class="fb-card-body d-flex flex-column flex-grow-1">
+                <div class="d-flex justify-content-between gap-2">
+                    <a class="text-reset text-decoration-none" style="font-weight:700;line-height:1.3;"
+                       href="{{ url_for('facebook.listing_detail', fb_id=l.fb_id) }}">{{ l.title or '(untitled)' }}</a>
+                    <span style="font-weight:700;white-space:nowrap;">{{ l.formatted_price or '—' }}</span>
+                </div>
+                <div class="text-dim mb-2" style="font-size:.78rem;">
+                    {{ l.location_text or '—' }}
+                    {% if l.odometer_km %} · {{ '{:,}'.format(l.odometer_km) }} km{% endif %}
+                    {% if v.auction and l.auction_ends_in %} · {{ l.auction_ends_in }}
+                    {% elif l.listed_days_ago is not none %} · listed {{ l.listed_days_ago }}d ago{% endif %}
+                </div>
+                {% include "facebook_scraper/_verdict_figures.html" %}
+                {% if v.summary %}<p class="mb-2" style="font-size:.85rem;">{{ v.summary }}</p>{% endif %}
+                <div class="mt-auto">
+                    {% if v.job %}<span class="chip chip-mute">{{ v.job }}</span>{% endif %}
+                    {% if v.risk %}<span class="chip {{ 'chip-neg' if v.risk == 'high' else 'chip-mute' }}">{{ v.risk }} hidden risk</span>{% endif %}
+                    {% if v.out %}<span class="chip chip-neg">ruled out: {{ v.out }}</span>{% endif %}
+                    {% if v.judged_price %}<span class="chip chip-neg">judged at {{ v.judged_price }}</span>{% endif %}
+                </div>
+            </div>
+        </div>
+    </div>
+    {% endfor %}
+</div>
+
+{% if pagination.pages > 1 %}
+<div class="d-flex justify-content-center align-items-center gap-2 mt-3">
+    <a class="btn btn-soft btn-sm {{ 'disabled' if not pagination.has_prev }}" href="{{ page_url(pagination.prev_num or 1) }}">← Previous</a>
+    <span class="mono text-dim" style="font-size:.78rem;">{{ pagination.page }} / {{ pagination.pages }}</span>
+    <a class="btn btn-soft btn-sm {{ 'disabled' if not pagination.has_next }}" href="{{ page_url(pagination.next_num or pagination.pages) }}">Next →</a>
+</div>
+{% endif %}
+{% endblock %}
