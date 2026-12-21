@@ -4,7 +4,7 @@ from flask import flash, jsonify, redirect, render_template, request, url_for
 from sqlalchemy import func
 from sqlalchemy.orm import joinedload, selectinload
 
-from . import facebook_bp, watchlist
+from . import facebook_bp, trends, watchlist
 from .analysis import verdicts
 from .db_instance import db
 from .logging_setup import logger
@@ -339,7 +339,7 @@ def listing_detail(fb_id):
     return render_template(
         "facebook_scraper/listing_detail.html",
         listing=listing, similar=similar, verdict=verdicts.for_listing(fb_id),
-        watched=db.session.get(WatchedListing, fb_id),
+        watched=db.session.get(WatchedListing, fb_id), trend=trends.link_for(listing),
         models=(CarModel.query.options(joinedload(CarModel.brand))
                 .filter(CarModel.enabled.is_(True)).order_by(CarModel.name).all()),
     )
@@ -379,6 +379,26 @@ def notices():
     for n in out:
         n["url"] = url_for("facebook.listing_detail", fb_id=n.pop("fb_id"))
     return jsonify(notices=out)
+
+
+# ── Price trends ──────────────────────────────────────────────────────────────
+@facebook_bp.route("/trends", endpoint="trends")
+def trends_page():
+    index = trends.models_index()
+    make, model = (request.args.get("make") or "").lower(), (request.args.get("model") or "").lower()
+    chosen = next((m for m in index if (m["make"], m["model"]) == (make, model)), index[0] if index else None)
+    return render_template("facebook_scraper/trends.html", index=index, chosen=chosen,
+                           state=(request.args.get("state") or trends.NATIONAL).upper(),
+                           year=request.args.get("year", type=int))
+
+
+@facebook_bp.route("/api/trends", endpoint="trends_data")
+def trends_data():
+    data = trends.series(request.args.get("make"), request.args.get("model"),
+                         request.args.get("state") or trends.NATIONAL)
+    if data is None:
+        return jsonify(error="No price snapshots for that make and model"), 404
+    return jsonify(data)
 
 
 # ── The watchlist ─────────────────────────────────────────────────────────────

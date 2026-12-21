@@ -252,13 +252,39 @@ dearer trim can look cheaper than it is.
 
 ### Watchlist
 
-The star on a card, or *Watch* on a listing's page, saves a car with a note. After
-every scan (`watchlist.py`) one email covers whatever happened to the cars on it: a
-lower price, an auction ending within three hours, or sold, ended or no longer listed.
-Each is said once. A bid going up isn't reported, and neither is a price changed to a
-placeholder. Watched Marketplace cars are rechecked every three hours or so instead of
-every two days (not overnight), never deleted with the unmatched, and the email can be
-switched off on the Reports page.
+The star on a card, or *Watch* on a listing's page, saves a car with a note. What
+happens to the cars on it goes to the portal's notification bell only, never by email
+(`watchlist.notices`, served at `/api/notices`): a price under the one it had when you
+starred it, an auction ending within a day (marked as urgent in its last three hours,
+`WATCH_AUCTION_LEAD_HOURS`), or sold, ended or no longer listed. A notice describes
+the car as it is now, and its key changes only with new news, so the bell counts each
+event once: a drop's key is the lowest price since you starred it (a price that goes
+back up, or falls only part of the way back, is nothing new; a new low is), and an
+auction's key carries its end date (a late bid's extra minutes are the same news, a
+lot relisted for a later auction is new). A bid going up isn't news, and neither is a
+price changed to a placeholder; when a car was starred at a placeholder price, the
+first real price is where a drop is measured from. Watched Marketplace cars are
+rechecked every three hours or so instead of every two days (not overnight), and never
+deleted with the unmatched. Run on its own, the app has no bell: the Watchlist page
+shows each car's price then and now.
+
+### Price trends
+
+**Trends** charts what `take_snapshot` writes every day (see "Resale prices" below):
+for one make and model, the median asking price of clean comparables by date, one line
+per year of manufacture, for the whole country or one state. Models are listed by how
+many comparables their latest snapshot had, and the search box narrows the list. With
+no year picked it draws the six years with the most comparables in the period (each
+year keeps its colour when you pick it); a single year adds the middle half of prices
+(25th to 75th percentile) as a band. A day whose figure rests on fewer than 8
+comparables (`pricing.MIN_COMPS_HIGH`) has an open ring on its point, a gap of more
+than a week between snapshots (the server off) breaks the line, and the table gives
+every year's latest figures, the change since its first snapshot, how many days it has
+and since when. Make and model are the snapshots' own keys (`/trends?make=mazda&model=mx5`,
+from `/api/trends`, which returns the lines as JSON), so a trim is part of its model
+("Corolla Ascent" is the Corolla), and models are named from the Cars taxonomy where it
+has them. A listing's page links to its make and model's trend (and its year, if that
+year has one) when there is one.
 
 ### Resale prices come from real comparables, Brisbane first
 
@@ -274,7 +300,8 @@ placeholders, no "per week"), that isn't damaged or non-running — since what's
 wanted is the after-repair value. Because the data only covers what has been
 searched, `ensure_comps` fetches clean examples of a make/model on demand.
 `tasks.py price honda jazz 2009` prints an estimate; daily snapshots
-(`PriceSnapshot`) build history as part of every regular scrape. The 7%
+(`PriceSnapshot`) build history as part of every regular scrape, and the Trends page
+draws it. The 7%
 asking-to-sold haggle is an assumption, not a measurement — calibrate it from
 real buys and sells.
 `tasks.py price` also prints what the car has sold for at auction (see below) as
@@ -405,7 +432,8 @@ comparables or the 7% haggle.
 |---|---|
 | `models.py` | Schema + the LLM-facing render helpers |
 | `matcher.py` | Scoring and the full rebuild, both axes. Read the docstring for why it isn't `token_set_ratio`, and `phrase_score` for why categories need locality |
-| `valuation.py`, `watchlist.py` | What each car for sale is worth; the cars you're watching and their email |
+| `valuation.py`, `watchlist.py` | What each car for sale is worth; the cars you're watching and their notices |
+| `trends.py` | The Trends page's data: price snapshots as lines by year |
 | `runner.py` | Single-writer job runner: file lock, status file, click coalescing |
 | `tasks.py` | CLI entry point for the timers and manual runs |
 | `scrapers/` | Session bootstrap, GraphQL client, sweep, enrichment, parsing |

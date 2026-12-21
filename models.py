@@ -1363,16 +1363,17 @@ class ListingPhoto(db.Model):
 
 
 class WatchedListing(db.Model):
-    """A car you're watching (watchlist.py). The last three columns are what you have
-    been told, so nothing is said twice however often the job runs."""
+    """A car you're watching (watchlist.py). ``price_added`` is what a drop is measured
+    from. The three ``*_told`` columns are left from when the watchlist emailed: unused,
+    and kept so an existing database needs no change."""
     __bind_key__ = BIND_KEY
 
     listing_id = db.Column(db.String, db.ForeignKey("listing.fb_id", ondelete="CASCADE"), primary_key=True)
     note = db.Column(db.Text)
     added_at = db.Column(db.DateTime, default=utcnow)
     price_added = db.Column(db.Float)
-    price_told = db.Column(db.Float)          # the price a drop is measured from
-    ending_told = db.Column(db.DateTime)      # the auction end you were warned of
+    price_told = db.Column(db.Float)
+    ending_told = db.Column(db.DateTime)
     gone_told = db.Column(db.Boolean, nullable=False, default=False)
 
     listing = db.relationship("Listing")

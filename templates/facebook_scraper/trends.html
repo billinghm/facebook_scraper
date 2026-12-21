@@ -1,0 +1,360 @@
+{% extends "facebook_scraper/base.html" %}
+{% block title %}Price trends — Marketplace Scraper{% endblock %}
+
+{% block head_extra %}
+<style>
+    .trend-controls { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: 1rem; }
+    .trend-controls .form-control, .trend-controls .form-select { width: auto; }
+    .trend-controls #trend-search { flex: 0 1 220px; }
+    .trend-controls #trend-model { flex: 1 1 260px; max-width: 420px; }
+    @media (max-width: 575.98px) {
+        .trend-controls #trend-search, .trend-controls #trend-model { flex: 1 1 100%; max-width: none; }
+        .trend-controls #trend-state, .trend-controls #trend-year { flex: 1 1 0; }
+    }
+
+    .trend-chart { position: relative; }
+    .trend-chart svg { display: block; width: 100%; height: auto; overflow: visible; touch-action: pan-y; }
+    .tr-grid { stroke: var(--border-subtle); stroke-width: 1; }
+    .tr-axis { stroke: var(--border); stroke-width: 1; }
+    .tr-tick { fill: var(--text-secondary); font-family: var(--font-mono); font-size: 11px; font-variant-numeric: tabular-nums; }
+    .tr-line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+    .tr-band { stroke: none; fill-opacity: .16; }
+    .tr-thin { stroke-width: 2; fill: var(--bg-card); }
+    .tr-dot  { stroke: var(--bg-card); stroke-width: 2; }
+    .tr-cross { stroke: var(--text-muted); stroke-width: 1; stroke-dasharray: 3 3; }
+    .tr-hit { fill: transparent; cursor: crosshair; }
+    {% for i in range(1, 7) %}
+    .tr-s{{ i }} { stroke: var(--trend-{{ i }}); fill: var(--trend-{{ i }}); }
+    .tr-s{{ i }}.tr-line, .tr-s{{ i }}.tr-thin { fill: none; }
+    .tr-s{{ i }}.tr-thin { fill: var(--bg-card); }
+    .tr-key.tr-s{{ i }} { background: var(--trend-{{ i }}); }
+    {% endfor %}
+    .trend-chart .tr-band { stroke: none; }
+    .trend-chart .tr-dot { stroke: var(--bg-card); }
+    .tr-key { display: inline-block; width: 12px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: .35rem; }
+    .trend-legend { display: flex; flex-wrap: wrap; gap: .25rem 1rem; font-size: .8rem; color: var(--text-secondary); }
+
+    .trend-tip {
+        position: absolute; pointer-events: none; z-index: 5; min-width: 150px;
+        background: var(--bg-card); color: var(--text-primary); border: 1px solid var(--border);
+        border-radius: var(--radius-sm); box-shadow: var(--shadow); padding: .45rem .6rem; font-size: .78rem;
+    }
+    .trend-tip b { display: block; margin-bottom: .2rem; }
+    .trend-tip div { display: flex; align-items: center; gap: .4rem; white-space: nowrap; }
+    .trend-tip .mono { margin-left: auto; padding-left: .6rem; }
+
+    .trend-table td, .trend-table th { white-space: nowrap; }
+    .trend-table .num { text-align: right; font-variant-numeric: tabular-nums; }
+    .trend-table tr.is-thin td.n { color: var(--text-muted); }
+    .trend-year { background: none; border: 0; padding: 0; color: var(--fb-blue); font-weight: 600; }
+    .trend-year:hover { text-decoration: underline; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="page-header d-flex flex-wrap align-items-end justify-content-between gap-2">
+    <h1>Price trends</h1>
+    {% if index %}<span class="mono text-dim" style="font-size:.78rem;">{{ index | length }} model{{ '' if index | length == 1 else 's' }}</span>{% endif %}
+</div>
+
+{% if not index %}
+<div class="fb-card"><div class="empty-state"><i class="bi bi-graph-up"></i><p class="mb-0">No price snapshots yet.</p></div></div>
+{% else %}
+<form class="trend-controls" id="trend-form" onsubmit="return false">
+    <input class="form-control form-control-sm" id="trend-search" type="search" placeholder="Search models" aria-label="Search models" autocomplete="off">
+    <select class="form-select form-select-sm" id="trend-model" aria-label="Model">
+        {% for m in index %}
+        <option value="{{ m.make }}|{{ m.model }}" {{ 'selected' if m is sameas chosen }}>{{ m.label }} · {{ m.n }}</option>
+        {% endfor %}
+    </select>
+    <select class="form-select form-select-sm" id="trend-state" aria-label="State">
+        <option value="{{ state }}" selected>{{ 'All Australia' if state == 'AU' else state }}</option>
+    </select>
+    <select class="form-select form-select-sm" id="trend-year" aria-label="Year of manufacture">
+        <option value="">Main years</option>
+        {% if year %}<option value="{{ year }}" selected>{{ year }}</option>{% endif %}
+    </select>
+</form>
+
+<div class="fb-card mb-3">
+    <div class="fb-card-header flex-wrap">
+        <h2 class="fb-card-title" id="trend-title">{{ chosen.label }}</h2>
+        <div class="trend-legend" id="trend-legend"></div>
+    </div>
+    <div class="fb-card-body">
+        <div class="trend-chart" id="trend-chart"></div>
+    </div>
+</div>
+
+<div class="fb-card">
+    <div style="overflow-x:auto;">
+        <table class="fb-table trend-table">
+            <thead><tr>
+                <th>Year</th><th class="num">Median now</th><th class="num">Middle half</th><th class="num">Comparables</th>
+                <th class="num">Change</th><th class="num">Days</th><th>Since</th>
+            </tr></thead>
+            <tbody id="trend-rows"></tbody>
+        </table>
+    </div>
+</div>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+{% if index %}
+<script>
+(function () {
+    var DATA_URL = "{{ url_for('facebook.trends_data') }}";
+    var GAP_DAYS = 7;                 // a longer gap between snapshots breaks the line
+    var DAY = 86400000;
+    var MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    var NS = "http://www.w3.org/2000/svg";
+
+    var search = document.getElementById("trend-search"), modelSel = document.getElementById("trend-model");
+    var stateSel = document.getElementById("trend-state"), yearSel = document.getElementById("trend-year");
+    var chart = document.getElementById("trend-chart"), legend = document.getElementById("trend-legend");
+    var title = document.getElementById("trend-title"), rows = document.getElementById("trend-rows");
+    var allOptions = Array.prototype.map.call(modelSel.options, function (o) { return {value: o.value, text: o.textContent}; });
+    var data = null, year = yearSel.value ? +yearSel.value : null, request = 0;
+
+    function el(tag, attrs, text) {
+        var e = document.createElementNS(NS, tag);
+        for (var k in attrs) e.setAttribute(k, attrs[k]);
+        if (text != null) e.textContent = text;
+        return e;
+    }
+    function h(tag, attrs, children) {
+        var e = document.createElement(tag);
+        for (var k in attrs || {}) { if (k === "text") e.textContent = attrs[k]; else e.setAttribute(k, attrs[k]); }
+        (children || []).forEach(function (c) { if (c) e.appendChild(typeof c === "string" ? document.createTextNode(c) : c); });
+        return e;
+    }
+    function money(v) { return v == null ? "–" : "$" + Math.round(v).toLocaleString("en-AU"); }
+    function tickMoney(v) { return v >= 1000 ? "$" + (+(v / 1000).toFixed(1)) + "k" : "$" + v; }
+    function day(s) { var p = s.split("-"); return Date.UTC(+p[0], +p[1] - 1, +p[2]); }
+    function dateLabel(t, withYear) { var d = new Date(t); return d.getUTCDate() + " " + MON[d.getUTCMonth()] + (withYear ? " " + d.getUTCFullYear() : ""); }
+    function niceStep(raw) {
+        var p = Math.pow(10, Math.floor(Math.log10(raw))), n = raw / p;
+        return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * p;
+    }
+
+    // Colour follows the year: the main years take the slots in year order, and keep them when one is picked.
+    function slotOf(y) { var i = data.main.indexOf(y); return (i < 0 ? 0 : i) % 6 + 1; }
+    function shownYears() {
+        return data.years.filter(function (y) { return year ? y.year === year : data.main.indexOf(y.year) >= 0; });
+    }
+
+    function setUrl() {
+        var v = modelSel.value.split("|"), q = new URLSearchParams({make: v[0], model: v[1]});
+        if (stateSel.value && stateSel.value !== "AU") q.set("state", stateSel.value);
+        if (year) q.set("year", year);
+        history.replaceState(null, "", location.pathname + "?" + q.toString());
+    }
+
+    function load() {
+        var v = modelSel.value.split("|"), mine = ++request;
+        if (!v[0]) return;
+        var q = new URLSearchParams({make: v[0], model: v[1], state: stateSel.value || "AU"});
+        fetch(DATA_URL + "?" + q.toString()).then(function (r) { return r.json(); }).then(function (d) {
+            if (mine !== request) return;
+            if (d.error) { data = null; chart.textContent = d.error; rows.textContent = ""; legend.textContent = ""; return; }
+            data = d;
+            if (year && !d.years.some(function (y) { return y.year === year; })) year = null;
+            fillSelects();
+            setUrl();
+            draw();
+        }).catch(function () { if (mine === request) chart.textContent = "Couldn't load the prices."; });
+    }
+
+    function fillSelects() {
+        stateSel.textContent = "";
+        data.states.forEach(function (s) {
+            var o = h("option", {value: s, text: s === "AU" ? "All Australia" : s});
+            if (s === data.state) o.selected = true;
+            stateSel.appendChild(o);
+        });
+        yearSel.textContent = "";
+        yearSel.appendChild(h("option", {value: "", text: "Main years"}));
+        data.years.slice().reverse().forEach(function (y) {
+            var o = h("option", {value: y.year, text: String(y.year)});
+            if (y.year === year) o.selected = true;
+            yearSel.appendChild(o);
+        });
+    }
+
+    function draw() {
+        if (!data) return;
+        var shown = shownYears(), single = shown.length === 1;
+        title.textContent = data.label + (single ? " " + shown[0].year : "") + (data.state === "AU" ? "" : " · " + data.state);
+        drawLegend(shown);
+        drawChart(shown, single);
+        drawTable();
+    }
+
+    function drawLegend(shown) {
+        legend.textContent = "";
+        if (shown.length < 2) return;
+        shown.forEach(function (y) {
+            legend.appendChild(h("span", null, [h("i", {"class": "tr-key tr-s" + slotOf(y.year)}), String(y.year)]));
+        });
+    }
+
+    function drawChart(shown, single) {
+        chart.textContent = "";
+        var width = chart.clientWidth, narrow = width < 576;
+        var W = Math.max(300, width), H = narrow ? 230 : 320, L = 52, R = 14, T = 10, B = 26;
+        var pts = [];
+        shown.forEach(function (y) { y.points.forEach(function (p) { if (p.median != null) pts.push(p); }); });
+        if (!pts.length) { chart.textContent = "No prices."; return; }
+
+        var t0 = Infinity, t1 = -Infinity, lo = Infinity, hi = -Infinity;
+        pts.forEach(function (p) {
+            var t = day(p.date); t0 = Math.min(t0, t); t1 = Math.max(t1, t);
+            lo = Math.min(lo, single && p.p25 != null ? p.p25 : p.median);
+            hi = Math.max(hi, single && p.p75 != null ? p.p75 : p.median);
+        });
+        if (t0 === t1) { t0 -= 3 * DAY; t1 += 3 * DAY; }
+        if (lo === hi) { lo -= 500; hi += 500; }
+        var step = niceStep((hi - lo) / (narrow ? 4 : 5));
+        lo = Math.max(0, Math.floor(lo / step) * step); hi = Math.ceil(hi / step) * step;
+        function X(t) { return L + (W - L - R) * (t - t0) / (t1 - t0); }
+        function Y(v) { return T + (H - T - B) * (1 - (v - lo) / (hi - lo)); }
+
+        var svg = el("svg", {viewBox: "0 0 " + W + " " + H, role: "img", "aria-label": title.textContent + ": typical asking price by date"});
+        for (var v = lo; v <= hi + step / 100; v += step) {
+            svg.appendChild(el("line", {x1: L, x2: W - R, y1: Y(v), y2: Y(v), "class": v === lo ? "tr-axis" : "tr-grid"}));
+            svg.appendChild(el("text", {x: L - 8, y: Y(v) + 4, "class": "tr-tick", "text-anchor": "end"}, tickMoney(v)));
+        }
+        // Date ticks: weeks for a short span, months otherwise, thinned to fit.
+        var ticks = [], span = (t1 - t0) / DAY, d = new Date(t0);
+        if (span <= 70) {
+            for (var t = t0; t <= t1; t += 7 * DAY) ticks.push([t, dateLabel(t)]);
+        } else {
+            var m = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1));
+            for (; m.getTime() <= t1; m = new Date(Date.UTC(m.getUTCFullYear(), m.getUTCMonth() + 1, 1)))
+                ticks.push([m.getTime(), MON[m.getUTCMonth()] + (m.getUTCMonth() === 0 ? " " + m.getUTCFullYear() : "")]);
+        }
+        var every = Math.max(1, Math.ceil(ticks.length / Math.max(2, Math.floor((W - L - R) / 70))));
+        ticks.forEach(function (tk, i) {
+            if (i % every) return;
+            svg.appendChild(el("text", {x: X(tk[0]), y: H - 6, "class": "tr-tick", "text-anchor": "middle"}, tk[1]));
+        });
+
+        shown.forEach(function (y) {
+            var cls = "tr-s" + slotOf(y.year), segs = [[]], prev = null;
+            y.points.forEach(function (p) {
+                if (p.median == null) return;
+                var t = day(p.date);
+                if (prev !== null && t - prev > GAP_DAYS * DAY) segs.push([]);
+                segs[segs.length - 1].push(p); prev = t;
+            });
+            segs.forEach(function (seg) {
+                if (!seg.length) return;
+                if (single) {
+                    var band = seg.filter(function (p) { return p.p25 != null && p.p75 != null; });
+                    if (band.length > 1) {
+                        var dpath = band.map(function (p, i) { return (i ? "L" : "M") + X(day(p.date)).toFixed(1) + "," + Y(p.p75).toFixed(1); }).join("") +
+                            band.slice().reverse().map(function (p) { return "L" + X(day(p.date)).toFixed(1) + "," + Y(p.p25).toFixed(1); }).join("") + "Z";
+                        svg.appendChild(el("path", {d: dpath, "class": "tr-band " + cls}));
+                    }
+                }
+                if (seg.length > 1) {
+                    svg.appendChild(el("path", {d: seg.map(function (p, i) { return (i ? "L" : "M") + X(day(p.date)).toFixed(1) + "," + Y(p.median).toFixed(1); }).join(""),
+                                                "class": "tr-line " + cls}));
+                } else {
+                    svg.appendChild(el("circle", {cx: X(day(seg[0].date)), cy: Y(seg[0].median), r: 3.5, "class": "tr-dot " + cls}));
+                }
+            });
+            // Few comparables behind a day's figure: an open ring on it.
+            y.points.forEach(function (p) {
+                if (p.median != null && p.n < data.thin)
+                    svg.appendChild(el("circle", {cx: X(day(p.date)), cy: Y(p.median), r: narrow ? 2.5 : 3.5, "class": "tr-thin " + cls}));
+            });
+        });
+
+        // Hover: the nearest day, every line's figure on it.
+        var days = {};
+        shown.forEach(function (y) { y.points.forEach(function (p) { if (p.median != null) (days[p.date] = days[p.date] || []).push([y, p]); }); });
+        var keys = Object.keys(days).sort().map(function (k) { return [day(k), k]; });
+        var cross = el("line", {y1: T, y2: H - B, "class": "tr-cross", visibility: "hidden"});
+        var marks = el("g");
+        svg.appendChild(cross); svg.appendChild(marks);
+        var hit = el("rect", {x: L, y: T, width: W - L - R, height: H - T - B, "class": "tr-hit"});
+        svg.appendChild(hit);
+        chart.appendChild(svg);
+        var tip = h("div", {"class": "trend-tip", hidden: ""});
+        chart.appendChild(tip);
+
+        function show(evt) {
+            var box = svg.getBoundingClientRect(), scale = W / box.width;
+            var x = (evt.clientX - box.left) * scale, best = null;
+            keys.forEach(function (k) { if (!best || Math.abs(X(k[0]) - x) < Math.abs(X(best[0]) - x)) best = k; });
+            if (!best) return;
+            var cx = X(best[0]);
+            cross.setAttribute("x1", cx); cross.setAttribute("x2", cx); cross.setAttribute("visibility", "visible");
+            marks.textContent = "";
+            tip.textContent = "";
+            tip.appendChild(h("b", {text: dateLabel(best[0], true)}));
+            days[best[1]].slice().sort(function (a, b) { return b[1].median - a[1].median; }).forEach(function (yp) {
+                var y = yp[0], p = yp[1], cls = "tr-s" + slotOf(y.year);
+                marks.appendChild(el("circle", {cx: cx, cy: Y(p.median), r: 4.5, "class": "tr-dot " + cls}));
+                tip.appendChild(h("div", null, [h("i", {"class": "tr-key " + cls}), String(y.year),
+                    h("span", {"class": "mono", text: money(p.median) + " · " + p.n + (p.n === 1 ? " car" : " cars")})]));
+                if (single && p.p25 != null)
+                    tip.appendChild(h("div", {"class": "text-dim"}, [money(p.p25) + " – " + money(p.p75)]));
+            });
+            tip.hidden = false;
+            var left = cx / scale + 12, cw = chart.clientWidth;
+            if (left + tip.offsetWidth > cw) left = Math.max(0, cx / scale - tip.offsetWidth - 12);
+            tip.style.left = left + "px";
+            tip.style.top = "4px";
+        }
+        function hide() { cross.setAttribute("visibility", "hidden"); marks.textContent = ""; tip.hidden = true; }
+        hit.addEventListener("pointermove", show);
+        hit.addEventListener("pointerdown", show);
+        hit.addEventListener("pointerleave", hide);
+    }
+
+    function drawTable() {
+        rows.textContent = "";
+        var shown = shownYears().map(function (y) { return y.year; });
+        data.years.slice().reverse().forEach(function (y) {
+            var real = y.points.filter(function (p) { return p.median != null; });
+            if (!real.length) return;
+            var first = real[0], last = real[real.length - 1];
+            var change = real.length > 1 && first.median ? (last.median - first.median) / first.median * 100 : null;
+            var btn = h("button", {type: "button", "class": "trend-year", text: String(y.year)});
+            btn.addEventListener("click", function () { year = year === y.year ? null : y.year; fillSelects(); setUrl(); draw(); });
+            var on = shown.indexOf(y.year) >= 0;
+            rows.appendChild(h("tr", {"class": last.n < data.thin ? "is-thin" : ""}, [
+                h("td", null, [h("i", {"class": on ? "tr-key tr-s" + slotOf(y.year) : "tr-key invisible"}), btn]),
+                h("td", {"class": "num mono", text: money(last.median)}),
+                h("td", {"class": "num mono text-dim", text: last.p25 != null ? money(last.p25) + " – " + money(last.p75) : "–"}),
+                h("td", {"class": "num mono n", text: String(last.n)}),
+                h("td", {"class": "num mono text-dim", text: change == null ? "–" : (change > 0 ? "+" : change < 0 ? "−" : "") + Math.abs(change).toFixed(1) + "%"}),
+                h("td", {"class": "num mono text-dim", text: String(real.length)}),
+                h("td", {"class": "mono text-dim", text: dateLabel(day(first.date), true)})
+            ]));
+        });
+    }
+
+    var typing = null;
+    search.addEventListener("input", function () {
+        var words = search.value.toLowerCase().split(/\s+/).filter(Boolean), current = modelSel.value;
+        var hits = allOptions.filter(function (o) { var t = o.text.toLowerCase(); return words.every(function (w) { return t.indexOf(w) >= 0; }); });
+        modelSel.textContent = "";
+        hits.forEach(function (o) { var e = h("option", {value: o.value, text: o.text}); if (o.value === current) e.selected = true; modelSel.appendChild(e); });
+        if (!hits.length) modelSel.appendChild(h("option", {value: "", text: "No match"}));
+        clearTimeout(typing);
+        if (hits.length && modelSel.value !== current) typing = setTimeout(function () { year = null; stateSel.value = "AU"; load(); }, 300);
+    });
+    modelSel.addEventListener("change", function () { year = null; load(); });
+    stateSel.addEventListener("change", load);
+    yearSel.addEventListener("change", function () { year = yearSel.value ? +yearSel.value : null; setUrl(); draw(); });
+    var resizing = null;
+    window.addEventListener("resize", function () { clearTimeout(resizing); resizing = setTimeout(draw, 150); });
+    load();
+})();
+</script>
+{% endif %}
+{% endblock %}

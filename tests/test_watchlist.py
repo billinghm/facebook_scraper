@@ -1,8 +1,7 @@
-"""Market prices on listings, and the watchlist: what it says, once, and by email."""
+"""Market prices on listings, and the watchlist: what it says, once, and only in the notifications."""
 import glob
 import json
 import os
-import pathlib
 import sys
 import unittest
 from datetime import timedelta
@@ -13,7 +12,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(HERE)))          # apps/
 
 from facebook_scraper import maintenance, pricing, report_toggles, runner, valuation, watchlist
 from facebook_scraper.db_instance import db
-from facebook_scraper.models import Listing, ListingAnalysis, WatchedListing, utcnow
+from facebook_scraper.models import Listing, ListingAnalysis, PriceHistory, WatchedListing, utcnow
 from facebook_scraper.notify import mailer
 from facebook_scraper.scrapers import detail, search
 from facebook_scraper.tests.test_fixers import Base
@@ -105,22 +104,19 @@ class MarketPrices(Own):
 
 
 class Watchlist(Own):
-    def mails(self):
-        return [pathlib.Path(p).read_text(encoding="utf-8") for p in sorted(glob.glob(os.path.join(self.outbox, "*.txt")))]
-
-    def run_it(self, **changes):
-        """Change the listing, run the step, and return the new emails' text."""
-        for k, v in changes.items():
-            setattr(self.car, k, v)
-        db.session.commit()
-        for p in glob.glob(os.path.join(self.outbox, "*")):
-            os.remove(p)
-        self.stats = watchlist.run()
-        return "\n".join(self.mails())
-
     def setUp(self):
         super().setUp()
         self.car = self.add("1", "2005 Mazda MX-5", price_amount=9000.0, formatted_price="A$9,000", url="https://example.test/1")
+
+    def news(self, **changes):
+        """Change the listing the way a scan would (a new price goes in its history),
+        and return the watchlist's notices by key."""
+        for k, v in changes.items():
+            setattr(self.car, k, v)
+            if k == "price_amount":
+                db.session.add(PriceHistory(listing_id=self.car.fb_id, seen_at=utcnow(), price_amount=v))
+        db.session.commit()
+        return {n["key"]: n for n in watchlist.notices(utcnow())}
 
     def test_watching_from_the_pages(self):
         star = self.page.post("/facebook/listing/1/watch", data={"on": "1"}, headers={"HX-Request": "true"}).get_data(as_text=True)
@@ -137,61 +133,74 @@ class Watchlist(Own):
         self.assertIn("Nothing watched", self.get("/watchlist"))
         self.assertEqual(self.page.post("/facebook/listing/nope/watch", data={"on": "1"}).status_code, 404)
 
-    def test_a_drop_is_said_once(self):
+    def test_a_drop_is_news_once(self):
         watchlist.watch(self.car, "swap the hardtop")
-        self.assertEqual(self.run_it(), "")
-        mail = self.run_it(price_amount=8200.0, formatted_price="A$8,200")
-        self.assertIn("dropped from $9,000 to $8,200", mail)
-        self.assertIn("swap the hardtop", mail)
-        self.assertEqual(self.run_it(), "")
-        self.assertEqual(self.run_it(price_amount=8600.0), "")                   # up: nothing to say
-        self.assertIn("from $8,600 to $8,400", self.run_it(price_amount=8400.0))
-        self.assertEqual(self.run_it(price_amount=1.0), "")                      # "make an offer" isn't a drop
-        self.assertEqual(self.run_it(price_amount=8400.0), "")
+        self.assertEqual(self.news(), {})
+        drop = self.news(price_amount=8200.0)
+        self.assertEqual(list(drop), ["facebook:watch:1:drop:8200"])
+        self.assertEqual(drop["facebook:watch:1:drop:8200"]["detail"], "Dropped from $9,000 to $8,200")
+        self.assertEqual(list(self.news(price_amount=8600.0)), ["facebook:watch:1:drop:8200"])   # up: nothing new
+        self.assertEqual(list(self.news(price_amount=8400.0)), ["facebook:watch:1:drop:8200"])   # not a new low
+        self.assertEqual(list(self.news(price_amount=8000.0)), ["facebook:watch:1:drop:8000"])
+        self.assertEqual(self.news(price_amount=1.0), {})                       # "make an offer" isn't a drop
+        self.assertEqual(self.news(price_amount=9500.0), {})
         self.assertIn("was $9,000", self.get("/watchlist"))
 
+    def test_a_first_real_price_is_where_a_drop_starts(self):
+        self.car.price_amount = 1.0
+        watchlist.watch(self.car)
+        self.assertEqual(self.news(price_amount=7000.0), {})
+        self.assertEqual(list(self.news(price_amount=6500.0)), ["facebook:watch:1:drop:6500"])
+
     def test_an_auction_about_to_end_then_ended(self):
-        self.run_it(source="pickles", auction_end=utcnow() + timedelta(hours=9), price_kind="current_bid")
+        self.news(source="pickles", auction_end=utcnow() + timedelta(hours=30), price_kind="current_bid")
         watchlist.watch(self.car)
-        self.assertEqual(self.run_it(), "")
-        self.assertIn("ends in 2h", self.run_it(auction_end=utcnow() + timedelta(hours=2, minutes=30)))
-        self.assertEqual(self.run_it(price_amount=100.0), "")                    # a bid isn't a price
-        self.assertEqual(self.run_it(auction_end=utcnow() + timedelta(hours=2, minutes=40)), "")        # a late bid moved it
-        self.assertIn("auction ended", self.run_it(auction_end=utcnow() - timedelta(minutes=1)))
-        self.assertEqual(self.run_it(is_active=False), "")
+        self.assertEqual(self.news(), {})                                       # more than a day off
+        end = utcnow().replace(hour=12) + timedelta(days=1)
+        self.news(auction_end=end)
+        soon = {n["key"]: n for n in watchlist.notices(end - timedelta(hours=5))}
+        key = f"facebook:watch:1:ending:{end:%Y%m%d}"
+        self.assertEqual(list(soon), [key])
+        self.assertFalse(soon[key]["soon"])
+        self.assertTrue(watchlist.notices(end - timedelta(hours=2))[0]["soon"])
+        self.news(price_amount=100.0)                                           # a bid isn't a price
+        late = end + timedelta(minutes=4)                                       # a late bid moved it: the same news
+        self.news(auction_end=late)
+        self.assertEqual([n["key"] for n in watchlist.notices(late - timedelta(hours=2))], [key])
+        relisted = end + timedelta(days=7)                                      # a later auction: new news
+        self.news(auction_end=relisted)
+        self.assertEqual([n["key"] for n in watchlist.notices(relisted - timedelta(hours=2))],
+                         [f"facebook:watch:1:ending:{relisted:%Y%m%d}"])
+        self.assertEqual(list(self.news(auction_end=utcnow() - timedelta(minutes=1))), ["facebook:watch:1:ended"])
 
-    def test_gone_is_said_once_and_coming_back_resets_it(self):
+    def test_gone(self):
         watchlist.watch(self.car)
-        self.assertIn("sold", self.run_it(is_sold=True))
-        self.assertEqual(self.run_it(), "")
-        self.assertEqual(self.run_it(is_sold=False), "")
-        self.assertIn("no longer listed", self.run_it(is_active=False))
-        other = self.add("2", "Gone already", is_active=False)
-        watchlist.watch(other)
-        self.assertEqual(self.run_it(), "")
+        self.assertEqual(self.news(is_sold=True)["facebook:watch:1:sold"]["detail"], "Sold")
+        self.assertEqual(self.news(is_sold=False), {})
+        self.assertEqual(self.news(is_active=False)["facebook:watch:1:gone"]["detail"], "No longer listed")
 
-    def test_several_go_in_one_email(self):
+    def test_nothing_is_emailed(self):
+        """The bell is the only way the watchlist speaks: no runner step, no switch, no mail."""
+        self.assertFalse(hasattr(watchlist, "run"))
+        self.assertNotIn("watchlist", runner.STEPS)
+        for job, steps in runner.JOBS.items():
+            self.assertNotIn("watchlist", steps, job)
+        for _, fn in runner.STEPS.values():
+            self.assertNotEqual(getattr(fn, "__module__", ""), watchlist.__name__)
+        self.assertNotIn("watchlist", report_toggles.REPORTS)
+        self.assertNotIn("Watchlist:", self.get("/reports"))
         other = self.add("2", "2001 Honda S2000", price_amount=20000.0)
         watchlist.watch(self.car); watchlist.watch(other)
-        other.price_amount = 18000.0
-        self.run_it(price_amount=8000.0)
-        self.assertEqual(len(self.mails()), 1)
-        self.assertEqual(self.stats["news"], 2)
-
-    def test_a_failed_email_is_tried_again_and_switched_off_waits(self):
-        watchlist.watch(self.car)
-        with mock.patch.object(mailer, "send", return_value={"sent": False, "dry_run": False, "paths": {}, "error": "refused"}):
-            self.run_it(price_amount=8000.0)
-        self.assertEqual(self.stats["error"], "refused")
-        self.page.post("/facebook/reports/watchlist/toggle")
-        self.assertEqual(self.run_it(), "")
-        self.assertIn("skipped", self.stats)
-        self.page.post("/facebook/reports/watchlist/toggle")
-        self.assertIn("dropped from $9,000 to $8,000", self.run_it())
+        other.is_sold = True
+        with mock.patch.object(mailer, "send", side_effect=AssertionError("emailed")):
+            news = self.news(price_amount=8000.0)
+            self.page.get("/facebook/api/notices")
+        self.assertEqual(set(news), {"facebook:watch:1:drop:8000", "facebook:watch:2:sold"})
+        self.assertEqual(glob.glob(os.path.join(self.outbox, "*")), [])
 
     def test_a_watched_one_is_kept_and_looked_at_first(self):
-        self.run_it(found_via_category_id=None, last_seen_at=utcnow() - timedelta(days=60),
-                    detail_fetched_at=utcnow() - timedelta(hours=5), last_checked_at=None)
+        self.news(found_via_category_id=None, last_seen_at=utcnow() - timedelta(days=60),
+                  detail_fetched_at=utcnow() - timedelta(hours=5), last_checked_at=None)
         keep = maintenance.unassigned_filter(Listing.query).filter(Listing.fb_id == "1")
         self.assertEqual(keep.count(), 1)
         looked = []
@@ -231,18 +240,10 @@ class Watchlist(Own):
         self.assertEqual(len(get()), 1)
         self.car.auction_end = utcnow() + timedelta(hours=2, minutes=10)
         db.session.commit()
-        self.assertTrue(get()["facebook:watch:1:ending"]["soon"])
+        self.assertTrue(get()[f"facebook:watch:1:ending:{self.car.auction_end:%Y%m%d}"]["soon"])
         self.car.is_sold = True
         db.session.commit()
         self.assertEqual(get()["facebook:watch:1:sold"]["detail"], "Sold")
-
-    def test_the_scans_run_it_last(self):
-        self.assertEqual(runner.JOBS["all"][-2:], ["market_prices", "watchlist"])
-        auctions = runner.JOBS["auctions"]
-        self.assertLess(auctions.index("match"), auctions.index("watchlist"))
-        for job in ("all", "auctions"):
-            for step in runner.JOBS[job]:
-                self.assertIn(step, runner.STEPS)
 
 
 if __name__ == "__main__":

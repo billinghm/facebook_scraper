@@ -58,6 +58,10 @@
             --band-review-text:#9A6700;
             --good:            #1A7F37;
 
+            /* Price trends: one line per year of manufacture, in this order */
+            --trend-1: #257DE0; --trend-2: #F47230; --trend-3: #00B894;
+            --trend-4: #F2A600; --trend-5: #EE7FAC; --trend-6: #008A17;
+
             /* Photos: letterbox behind a photo, the SOLD/GONE tag over one */
             --photo-bg:      #000000;
             --overlay-bg:    rgba(5,5,5,.75);
@@ -103,6 +107,9 @@
             --band-review-bg:  #3D3218;
             --band-review-text:#F2C14E;
             --good:            #5DD37A;
+
+            --trend-1: #338CED; --trend-2: #E76624; --trend-3: #00A888;
+            --trend-4: #D28E05; --trend-5: #E24D8B; --trend-6: #0AAC23;
 
             --photo-bg:      #000000;
             --overlay-bg:    rgba(0,0,0,.75);
@@ -422,6 +429,10 @@
                 <li class="nav-item">
                     <a class="nav-link {{ 'active' if request.endpoint == 'facebook.watchlist' }}"
                        href="{{ url_for('facebook.watchlist') }}"><i class="bi bi-star me-1"></i>Watchlist</a>
+                </li>
+                <li class="nav-item">
+                    <a class="nav-link {{ 'active' if request.endpoint == 'facebook.trends' }}"
+                       href="{{ url_for('facebook.trends') }}"><i class="bi bi-graph-up me-1"></i>Trends</a>
                 </li>
                 <li class="nav-item">
                     <a class="nav-link {{ 'active' if request.endpoint == 'facebook.cars' }}"

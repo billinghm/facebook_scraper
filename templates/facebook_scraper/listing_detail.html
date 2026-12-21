@@ -81,6 +81,9 @@
                     </div>
                 {% endif %}
                 <div class="mt-1">{% with l = listing %}{% include "facebook_scraper/_market.html" %}{% endwith %}</div>
+                {% if trend %}
+                    <a class="d-inline-block mt-1" style="font-size:.82rem;" href="{{ url_for('facebook.trends', **trend) }}"><i class="bi bi-graph-up me-1"></i>Price trend</a>
+                {% endif %}
                 <form class="d-flex gap-1 mt-3" method="post" action="{{ url_for('facebook.listing_watch', fb_id=listing.fb_id) }}">
                     <input class="form-control form-control-sm" name="note" value="{{ watched.note or '' if watched else '' }}" maxlength="500" placeholder="Note" aria-label="Note">
                     <button class="btn btn-soft btn-sm" style="white-space:nowrap;" name="on" value="1">{% if watched %}Save{% else %}<i class="bi bi-star me-1"></i>Watch{% endif %}</button>

@@ -7,7 +7,6 @@ the next scheduled run reads the file.
   off, its job still sends the Skyline/MX-5 auction watch list (no Claude
   usage) as long as the MX-5 or R33 switch is on.
 * ``mx5``    – the MX-5 parts analysis and its part of the morning email.
-* ``watchlist`` – the email about cars on the watchlist (watchlist.py), after each scan.
 * ``r33``    – the R33 Skyline ratings and their part of the morning email.
 
 The MX-5 and R33 switches share one job (report-mx5); with both off the job is
@@ -28,7 +27,6 @@ REPORTS = {
               "(4 times a day)",
     "mx5": "MX-5 parts: parts listings for your NB, in the 07:00 email",
     "r33": "R33 Skylines: rated for buying, in the 07:00 email",
-    "watchlist": "Watchlist: price drops, auctions about to end and cars gone, after each scan",
 }
 # Which switches a scheduled job needs: the job is skipped when all are off.
 JOBS = {"report-fixers": ("fixers", "mx5", "r33"), "report-mx5": ("mx5", "r33")}
