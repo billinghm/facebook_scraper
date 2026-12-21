@@ -520,16 +520,10 @@ def section(rows: list[ListingAnalysis], locate=None) -> tuple[str, str]:
                     key=lambda t: -t[1]["rating"])
     good = [item(r, s) for r, s in scored if s["rating"] >= DETAIL_MIN]
     low = [item(r, s) for r, s in scored if s["rating"] < DETAIL_MIN]
-    note = (f"Rated for you out of 100: manual turbo, close to stock, sunroof a bonus, no engine "
-            f"problems, ${budget():,} budget (up to ${stretch_max():,} for a car rated "
-            f"{stretch_min_score()}+), and not in WA, SA, NT or north of Gladstone unless it's "
-            f"near perfect ({far_ok_score()}+). "
-            "The facts come from the photos and text, read by an AI model; check them yourself.")
-    html = (f"<h3 style='margin:18px 0 6px'>R33 Skylines, rated</h3>"
-            f"<p style='color:#666;margin:0 0 10px'>{_html.escape(note)}</p>"
+    html = ("<h3 style='margin:18px 0 6px'>R33 Skylines, rated</h3>"
             + "".join(h for h, _ in good)
             + (("<p style='margin:10px 0 4px'><b>Also listed, rated low:</b></p><ul>"
                 + "".join(h for h, _ in low) + "</ul>") if low else ""))
-    text = ("== R33 Skylines, rated ==\n" + note + "\n\n" + "\n".join(t for _, t in good)
+    text = ("== R33 Skylines, rated ==\n" + "\n".join(t for _, t in good)
             + (("\nAlso listed, rated low:\n" + "".join(t for _, t in low)) if low else ""))
     return html, text

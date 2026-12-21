@@ -733,26 +733,18 @@ def build_digest(rows: list[ListingAnalysis],
         titled = bool(facebook and auctions) or title == "At auction"
         items = [_item(r) for r in group]
         if titled:
-            note = (" Whole cars sold by auction, nationwide; check the end time, the yard "
-                    "and what the car would cost to collect." if title == "At auction" else "")
-            html_parts.append(f"<h3 style='margin:18px 0 6px'>{esc(title)}</h3>"
-                              + (f"<p style='color:#666;margin:0 0 10px'>{esc(note.strip())}</p>"
-                                 if note else ""))
-            text_parts.append(f"== {title} ==\n" + (note.strip() + "\n" if note else ""))
+            html_parts.append(f"<h3 style='margin:18px 0 6px'>{esc(title)}</h3>")
+            text_parts.append(f"== {title} ==\n")
         html_parts += [h for h, _ in items]
         text_parts.append("\n".join(t for _, t in items))
     if r33_html:
         html_parts.append(r33_html)
         text_parts.append(r33_text)
 
-    judged = ("Judged from the listing photos and text by an AI model, so check the photos "
-              "yourself before you drive anywhere." if rows else "")
     html = ("<html><body style='font-family:Arial,Helvetica,sans-serif;max-width:640px'>"
-            f"<h2 style='margin:0 0 4px'>{esc(subject)}</h2>"
-            f"<p style='color:#666;margin:0 0 14px'>{judged}</p>"
+            f"<h2 style='margin:0 0 14px'>{esc(subject)}</h2>"
             + "".join(html_parts) + "</body></html>")
-    text = (subject + "\n\n" + "\n".join(text_parts)
-            + f"\n{judged}\n")
+    text = subject + "\n\n" + "\n".join(text_parts)
     return subject, html, text
 
 

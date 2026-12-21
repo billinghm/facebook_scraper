@@ -1375,18 +1375,13 @@ def build_digest(new: list[ListingAnalysis], still: list[ListingAnalysis],
         html_parts += [h for h, _ in items]
         text_parts.append("\n".join(t for _, t in items))
     if auction_new:
-        note = ("QLD auction lots, salvage and clean. No asking price: the max bid is worked out "
-                "from resale minus repairs, with fees on top. Pickles never shows bids publicly.")
         items = [_prospect_item(r, images) for r in auction_new]
-        html_parts.append("<h3 style='margin:18px 0 6px'>At auction</h3>"
-                          f"<p style='color:#666;margin:0 0 10px'>{esc(note)}</p>")
+        html_parts.append("<h3 style='margin:18px 0 6px'>At auction</h3>")
         html_parts += [h for h, _ in items]
-        text_parts.append("== At auction ==\n" + note + "\n\n" + "\n".join(t for _, t in items))
+        text_parts.append("== At auction ==\n" + "\n".join(t for _, t in items))
     if watch_new:
         items = [_watch_item(r) for r in watch_new]
-        html_parts.append("<h3 style='margin:18px 0 6px'>Interesting at auction: Skylines and MX-5s</h3>"
-                          "<p style='color:#666;margin:0 0 10px'>Every one listed at any auction "
-                          "house in Australia, whatever its condition. Not analysed.</p><ul>"
+        html_parts.append("<h3 style='margin:18px 0 6px'>Interesting at auction: Skylines and MX-5s</h3><ul>"
                           + "".join(h for h, _ in items) + "</ul>")
         text_parts.append("== Interesting at auction: Skylines and MX-5s ==\n"
                           + "".join(t for _, t in items))
@@ -1402,13 +1397,9 @@ def build_digest(new: list[ListingAnalysis], still: list[ListingAnalysis],
                       + "".join(f"  {t} - {p} - score {s}\n    {u}\n" for t, p, s, u in lines))
 
     body = ("<html><body style='font-family:Arial,Helvetica,sans-serif;max-width:680px'>"
-            f"<h2 style='margin:0 0 4px'>{esc(subject)}</h2>"
-            "<p style='color:#666;margin:0 0 14px'>Ranked by profit for the work: cautious profit "
-            "per hour, with Japanese makes (and BMWs from 2009) preferred. Judged from photos and "
-            "text by an AI model; resale uses real comparable listings where any exist. Inspect "
-            "before you buy.</p>" + "".join(html_parts) + still_html + "</body></html>")
-    text = (subject + "\n\n" + "\n".join(text_parts) + still_text
-            + "\nJudged by an AI model; inspect before you buy.\n")
+            f"<h2 style='margin:0 0 14px'>{esc(subject)}</h2>"
+            + "".join(html_parts) + still_html + "</body></html>")
+    text = subject + "\n\n" + "\n".join(text_parts) + still_text
     return subject, body, text
 
 
