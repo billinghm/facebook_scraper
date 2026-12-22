@@ -181,7 +181,7 @@
         .navbar {
             background-color: var(--bg-card) !important;
             border-bottom: 1px solid var(--border-subtle);
-            padding: 0.6rem 0;
+            min-height: 56px; padding: 0;
             box-shadow: var(--shadow);
         }
 
@@ -233,6 +233,10 @@
         }
         .nav-link:hover { color: var(--fb-blue) !important; background: var(--bg-hover); }
         .nav-link.active { color: var(--fb-blue) !important; background: var(--fb-blue-soft); font-weight: 600; }
+
+        .dropdown-menu { --bs-dropdown-bg: var(--bg-card); --bs-dropdown-border-color: var(--border); --bs-dropdown-link-color: var(--text-primary);
+            --bs-dropdown-link-hover-color: var(--text-primary); --bs-dropdown-link-hover-bg: var(--bg-hover); --bs-dropdown-link-active-bg: var(--fb-blue-soft);
+            --bs-dropdown-link-active-color: var(--fb-blue); font-size: .85rem; box-shadow: var(--shadow); }
 
         /* ── Page header ── */
         .page-header { padding: 1.5rem 0 1rem; }
@@ -358,6 +362,8 @@
         .form-label { font-size: .78rem; font-weight: 600; color: var(--text-secondary); margin-bottom: .25rem; }
 
         .container-fluid { max-width: 1400px; }
+        .container-fluid.px-3 { padding-left: 1.5rem !important; padding-right: 1.5rem !important; }
+        @media (max-width: 575.98px) { .container-fluid.px-3 { padding-left: 1rem !important; padding-right: 1rem !important; } }
         ::-webkit-scrollbar { width: 8px; height: 8px; }
         ::-webkit-scrollbar-track { background: var(--bg-page); }
         ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
@@ -378,6 +384,7 @@
         .theme-switch[data-mode="light"] .theme-switch__icon--light,
         .theme-switch[data-mode="dark"] .theme-switch__icon--dark { display: inline; }
         .navbar .theme-slot { order: 1; margin-left: auto; margin-right: .5rem; }
+        @media (min-width: 992px) and (max-width: 1199.98px) { .navbar .nav-link i, .navbar-brand .brand-sub, .navbar .refresh-label { display: none; } }
         @media (min-width: 992px) {
             .navbar .theme-slot { order: 3; margin-left: .5rem; margin-right: 0; }
         }
@@ -435,27 +442,21 @@
                        href="{{ url_for('facebook.trends') }}"><i class="bi bi-graph-up me-1"></i>Trends</a>
                 </li>
                 <li class="nav-item">
-                    <a class="nav-link {{ 'active' if request.endpoint == 'facebook.cars' }}"
-                       href="{{ url_for('facebook.cars') }}"><i class="bi bi-tags me-1"></i>Cars</a>
-                </li>
-                <li class="nav-item">
-                    <a class="nav-link {{ 'active' if request.endpoint == 'facebook.categories' }}"
-                       href="{{ url_for('facebook.categories') }}"><i class="bi bi-collection me-1"></i>Categories</a>
-                </li>
-                <li class="nav-item">
                     <a class="nav-link {{ 'active' if request.endpoint == 'facebook.review' }}"
                        href="{{ url_for('facebook.review') }}">
                         <i class="bi bi-question-circle me-1"></i>Review
                         {% if pending_review_count %}<span class="count-badge">{{ pending_review_count }}</span>{% endif %}
                     </a>
                 </li>
-                <li class="nav-item">
-                    <a class="nav-link {{ 'active' if request.endpoint == 'facebook.locations' }}"
-                       href="{{ url_for('facebook.locations') }}"><i class="bi bi-geo-alt me-1"></i>Locations</a>
-                </li>
-                <li class="nav-item">
-                    <a class="nav-link {{ 'active' if request.endpoint == 'facebook.reports' }}"
-                       href="{{ url_for('facebook.reports') }}"><i class="bi bi-envelope me-1"></i>Reports</a>
+                <li class="nav-item dropdown">
+                    <a class="nav-link dropdown-toggle {{ 'active' if request.endpoint in ('facebook.cars', 'facebook.categories', 'facebook.locations', 'facebook.reports') }}"
+                       href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false"><i class="bi bi-sliders me-1"></i>Setup</a>
+                    <ul class="dropdown-menu">
+                        <li><a class="dropdown-item {{ 'active' if request.endpoint == 'facebook.cars' }}" href="{{ url_for('facebook.cars') }}"><i class="bi bi-tags me-2"></i>Cars</a></li>
+                        <li><a class="dropdown-item {{ 'active' if request.endpoint == 'facebook.categories' }}" href="{{ url_for('facebook.categories') }}"><i class="bi bi-collection me-2"></i>Categories</a></li>
+                        <li><a class="dropdown-item {{ 'active' if request.endpoint == 'facebook.locations' }}" href="{{ url_for('facebook.locations') }}"><i class="bi bi-geo-alt me-2"></i>Locations</a></li>
+                        <li><a class="dropdown-item {{ 'active' if request.endpoint == 'facebook.reports' }}" href="{{ url_for('facebook.reports') }}"><i class="bi bi-envelope me-2"></i>Reports</a></li>
+                    </ul>
                 </li>
             </ul>
             <div class="ms-auto d-flex align-items-center gap-2">
