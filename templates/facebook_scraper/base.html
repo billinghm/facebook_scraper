@@ -383,7 +383,7 @@
         .theme-switch[data-mode="auto"] .theme-switch__icon--auto,
         .theme-switch[data-mode="light"] .theme-switch__icon--light,
         .theme-switch[data-mode="dark"] .theme-switch__icon--dark { display: inline; }
-        .navbar .theme-slot { order: 1; margin-left: auto; margin-right: .5rem; }
+        .navbar .theme-slot { display: flex; align-items: center; order: 1; margin-left: auto; margin-right: .5rem; }
         @media (min-width: 992px) and (max-width: 1199.98px) { .navbar .nav-link i, .navbar-brand .brand-sub, .navbar .refresh-label { display: none; } }
         @media (min-width: 992px) {
             .navbar .theme-slot { order: 3; margin-left: .5rem; margin-right: 0; }
@@ -395,6 +395,7 @@
             .portal-btn { margin-right: .75rem; }
             .navbar-toggler { padding: .25rem .5rem; }
         }
+        @media (max-width: 400px) { .portal-btn span { display: none; } }
 
         .htmx-indicator { opacity: 0; transition: opacity .2s; }
         .htmx-request .htmx-indicator { opacity: 1; }
@@ -417,7 +418,7 @@
             <span class="brand-sub">/ scraper</span>
         </a>
 
-        <div class="theme-slot">{% include "facebook_scraper/_theme_switch.html" %}</div>
+        <div class="theme-slot">{% include "facebook_scraper/_theme_switch.html" %}{% include "_app_chat_link.html" ignore missing %}</div>
 
         <button class="navbar-toggler border-0 order-2" type="button" data-bs-toggle="collapse" data-bs-target="#navbarNav">
             <span class="navbar-toggler-icon"></span>
